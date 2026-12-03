@@ -1,0 +1,965 @@
+//! The API used by `gitlab-runner` 19.6 (contract from runner v19.6.1 `network/gitlab.go`),
+//! plus the admin runner endpoints of API v4.
+
+use axum::body::Body;
+use axum::extract::{Multipart, Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, patch, post, put};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use tokio::io::AsyncWriteExt;
+
+use super::pipeline::{self, JobRow};
+use crate::auth::Auth;
+use crate::auth::routes::ClientIp;
+use crate::crypto;
+use crate::db;
+use crate::entities;
+use crate::error::{ApiError, ApiResult};
+use crate::params::Params;
+use crate::state::{App, AppState};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/api/v4/runners/verify", post(verify))
+        .route("/api/v4/runners/managers", delete(unregister_manager))
+        .route("/api/v4/runners/router/discovery", get(discovery))
+        .route("/api/v4/jobs/request", post(request_job))
+        .route("/api/v4/jobs/{id}", put(update_job))
+        .route("/api/v4/jobs/{id}/trace", patch(patch_trace))
+        .route(
+            "/api/v4/jobs/{id}/artifacts",
+            post(upload_artifacts).get(download_artifacts),
+        )
+        .route("/api/v4/runners/all", get(admin_list))
+        .route(
+            "/api/v4/runners/{id}",
+            get(admin_get).put(admin_update).delete(admin_delete),
+        )
+        .route("/api/v4/user/runners", post(admin_create))
+        .layer(axum::extract::DefaultBodyLimit::disable())
+}
+
+const ONLINE_SECS: i64 = 7200;
+
+pub fn online(contacted: Option<&str>) -> bool {
+    contacted
+        .and_then(db::parse_time)
+        .is_some_and(|t| (chrono::Utc::now() - t).num_seconds() < ONLINE_SECS)
+}
+
+pub fn status(paused: bool, contacted: Option<&str>) -> &'static str {
+    if contacted.is_none() {
+        "never_contacted"
+    } else if online(contacted) {
+        if paused { "paused" } else { "online" }
+    } else {
+        "offline"
+    }
+}
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+struct Runner {
+    id: i64,
+    description: String,
+    tag_list: String,
+    run_untagged: bool,
+    paused: bool,
+    locked: bool,
+    access_level: String,
+    maximum_timeout: Option<i64>,
+    maintenance_note: Option<String>,
+    created_by_id: Option<i64>,
+    created_at: String,
+    contacted_at: Option<String>,
+}
+
+impl Runner {
+    fn tags(&self) -> Vec<String> {
+        serde_json::from_str(&self.tag_list).unwrap_or_default()
+    }
+}
+
+async fn runner_by_token(app: &App, token: &str) -> ApiResult<Option<Runner>> {
+    Ok(sqlx::query_as("SELECT * FROM runners WHERE token_hash = ?")
+        .bind(crypto::hash_token(token))
+        .fetch_optional(&app.db)
+        .await?)
+}
+
+fn runner_token(headers: &HeaderMap, body: &Value) -> Option<String> {
+    headers
+        .get("runner-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| body["token"].as_str().map(str::to_string))
+}
+
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"message": "403 Forbidden"})),
+    )
+        .into_response()
+}
+
+async fn touch_manager(
+    app: &App,
+    runner_id: i64,
+    body: &Value,
+    ip: std::net::IpAddr,
+) -> ApiResult<Option<i64>> {
+    let now = db::now();
+    sqlx::query("UPDATE runners SET contacted_at = ? WHERE id = ?")
+        .bind(&now)
+        .bind(runner_id)
+        .execute(&app.db)
+        .await?;
+    let Some(system_id) = body["system_id"].as_str().filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    let info = &body["info"];
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO runner_managers (runner_id, system_id, version, revision, platform, architecture, executor, ip_address, contacted_at, created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?) ON CONFLICT(runner_id, system_id) DO UPDATE SET version = excluded.version, revision = excluded.revision, \
+         platform = excluded.platform, architecture = excluded.architecture, executor = excluded.executor, ip_address = excluded.ip_address, \
+         contacted_at = excluded.contacted_at RETURNING id",
+    )
+    .bind(runner_id)
+    .bind(system_id)
+    .bind(info["version"].as_str())
+    .bind(info["revision"].as_str())
+    .bind(info["platform"].as_str())
+    .bind(info["architecture"].as_str())
+    .bind(info["executor"].as_str())
+    .bind(ip.to_string())
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&app.db)
+    .await?;
+    Ok(Some(id))
+}
+
+async fn verify(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let Some(token) = runner_token(&headers, &body) else {
+        return Ok(forbidden());
+    };
+    let Some(r) = runner_by_token(&app, &token).await? else {
+        return Ok(forbidden());
+    };
+    touch_manager(&app, r.id, &body, ip).await?;
+    Ok(Json(json!({"id": r.id, "token": token, "token_expires_at": null})).into_response())
+}
+
+async fn unregister_manager(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let Some(token) = runner_token(&headers, &body) else {
+        return Ok(forbidden());
+    };
+    let Some(r) = runner_by_token(&app, &token).await? else {
+        return Ok(forbidden());
+    };
+    sqlx::query("DELETE FROM runner_managers WHERE runner_id = ? AND system_id = ?")
+        .bind(r.id)
+        .bind(body["system_id"].as_str().unwrap_or(""))
+        .execute(&app.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn discovery() -> Response {
+    (
+        StatusCode::NOT_IMPLEMENTED,
+        Json(json!({"message": "501 Not Implemented"})),
+    )
+        .into_response()
+}
+
+fn last_update_header(r: &mut Response) {
+    let v = format!("{:x}", chrono::Utc::now().timestamp_millis());
+    if let Ok(h) = HeaderValue::from_str(&v) {
+        r.headers_mut().insert("x-gitlab-last-update", h);
+    }
+}
+
+async fn request_job(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let Some(token) = runner_token(&headers, &body) else {
+        return Ok(forbidden());
+    };
+    let Some(r) = runner_by_token(&app, &token).await? else {
+        return Ok(forbidden());
+    };
+    let manager = touch_manager(&app, r.id, &body, ip).await?;
+    let mut none = StatusCode::NO_CONTENT.into_response();
+    last_update_header(&mut none);
+    if r.paused {
+        return Ok(none);
+    }
+    let runner_tags = r.tags();
+    let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
+        "SELECT j.id, j.tags, p.protected FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id WHERE j.status = 'pending' ORDER BY j.id LIMIT 200",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    for (job_id, tags, protected) in candidates {
+        let tags: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
+        let fits = if tags.is_empty() {
+            r.run_untagged
+        } else {
+            tags.iter().all(|t| runner_tags.contains(t))
+        };
+        if !fits || (r.access_level == "ref_protected" && !protected) {
+            continue;
+        }
+        let job_token = crypto::new_token("glcbt-");
+        let now = db::now();
+        let claimed = sqlx::query(
+            "UPDATE jobs SET status = 'running', runner_id = ?, runner_manager_id = ?, token_hash = ?, started_at = ?, updated_at = ? WHERE id = ? AND status = 'pending'",
+        )
+        .bind(r.id)
+        .bind(manager)
+        .bind(crypto::hash_token(&job_token))
+        .bind(&now)
+        .bind(&now)
+        .bind(job_id)
+        .execute(&app.db)
+        .await?;
+        if claimed.rows_affected() != 1 {
+            continue;
+        }
+        let j = pipeline::job(&app, job_id)
+            .await?
+            .ok_or_else(|| ApiError::internal("job vanished"))?;
+        // Truncate any log left by a previous attempt with the same id (should not happen).
+        let log = pipeline::log_path(&app, &j);
+        if let Some(d) = log.parent() {
+            tokio::fs::create_dir_all(d).await?;
+        }
+        tokio::fs::write(&log, b"").await?;
+        pipeline::update_status(&app, j.pipeline_id).await?;
+        pipeline::job_hook(&app, j.id).await?;
+        let payload = job_payload(&app, &j, &job_token, &r).await?;
+        let mut resp = (StatusCode::CREATED, Json(payload)).into_response();
+        last_update_header(&mut resp);
+        return Ok(resp);
+    }
+    Ok(none)
+}
+
+fn var(key: &str, value: impl Into<String>, public: bool, masked: bool) -> Value {
+    json!({"key": key, "value": value.into(), "public": public, "masked": masked, "file": false, "raw": false})
+}
+
+fn image_payload(i: &Value) -> Value {
+    if i.is_null() {
+        return Value::Null;
+    }
+    let vars: Vec<Value> = i["variables"]
+        .as_array()
+        .map(|a| a.iter().map(|v| json!({"key": v["key"], "value": v["value"], "public": true, "masked": false, "file": false, "raw": v["raw"]})).collect())
+        .unwrap_or_default();
+    let mut o = json!({"name": i["name"], "ports": [], "variables": vars, "executor_opts": {}});
+    if let Some(a) = i["alias"].as_str() {
+        o["alias"] = json!(a);
+    }
+    if i["entrypoint"].is_array() {
+        o["entrypoint"] = i["entrypoint"].clone();
+    }
+    if i["command"].is_array() {
+        o["command"] = i["command"].clone();
+    }
+    o
+}
+
+async fn job_payload(app: &App, j: &JobRow, token: &str, r: &Runner) -> ApiResult<Value> {
+    let pl = pipeline::pipeline(app, j.pipeline_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("pipeline vanished"))?;
+    let p = crate::events::load_project(app, j.project_id)
+        .await?
+        .ok_or_else(|| ApiError::internal("project vanished"))?;
+    let def = j.def();
+    let host = url::Url::parse(&app.cfg.external_url).map_err(ApiError::internal)?;
+    let repo_url = format!(
+        "{}://gitlab-ci-token:{token}@{}{}/{}.git",
+        host.scheme(),
+        host.host_str().unwrap_or(""),
+        host.port().map(|p| format!(":{p}")).unwrap_or_default(),
+        p.full_path()
+    );
+    let timeout = match r.maximum_timeout {
+        Some(m) if m > 0 => j.timeout.min(m),
+        _ => j.timeout,
+    };
+    // Variables, lowest precedence first (the runner lets later entries win).
+    let mut vars: Vec<Value> =
+        pipeline::predefined(app, &p, &pl.r#ref, pl.tag, &pl.sha, &pl.source, Some(pl.id))
+            .into_iter()
+            .map(|(k, v)| var(&k, v, true, false))
+            .collect();
+    vars.push(var("CI_JOB_ID", j.id.to_string(), true, false));
+    vars.push(var("CI_JOB_NAME", j.name.clone(), true, false));
+    vars.push(var("CI_JOB_STAGE", j.stage.clone(), true, false));
+    vars.push(var("CI_JOB_TOKEN", token, false, true));
+    vars.push(var("CI_REPOSITORY_URL", repo_url.clone(), false, false));
+    for scope in ["global_variables", "variables"] {
+        for v in def[scope].as_array().into_iter().flatten() {
+            vars.push(json!({"key": v["key"], "value": v["value"], "public": true, "masked": false, "file": false, "raw": v["raw"]}));
+        }
+    }
+    for (k, v, file, masked, raw) in pipeline::project_variables(app, p.id, pl.protected).await? {
+        vars.push(json!({"key": k, "value": v, "public": false, "masked": masked, "file": file, "raw": raw}));
+    }
+    let pvars: Vec<(String, String, String)> = sqlx::query_as(
+        "SELECT key, value, variable_type FROM pipeline_variables WHERE pipeline_id = ?",
+    )
+    .bind(pl.id)
+    .fetch_all(&app.db)
+    .await?;
+    for (k, v, t) in pvars {
+        vars.push(json!({"key": k, "value": v, "public": false, "masked": false, "file": t == "file", "raw": false}));
+    }
+    let lines = |k: &str| def[k].as_array().cloned().unwrap_or_default();
+    let mut script = lines("before_script");
+    script.extend(lines("script"));
+    let mut steps = vec![
+        json!({"name": "script", "script": script, "timeout": timeout, "when": "on_success", "allow_failure": false}),
+    ];
+    let after = lines("after_script");
+    if !after.is_empty() {
+        steps.push(json!({"name": "after_script", "script": after, "timeout": timeout, "when": "always", "allow_failure": true}));
+    }
+    let artifacts: Vec<Value> = match def["artifacts"].as_object() {
+        Some(a) => vec![json!({
+            "name": a.get("name").and_then(Value::as_str).unwrap_or("artifacts"), "untracked": false,
+            "paths": a.get("paths").cloned().unwrap_or(json!([])), "exclude": a.get("exclude").cloned().unwrap_or(json!([])),
+            "when": a.get("when").and_then(Value::as_str).unwrap_or("on_success"), "artifact_type": "archive",
+            "artifact_format": "zip", "expire_in": a.get("expire_in").cloned().unwrap_or(Value::Null),
+        })],
+        None => vec![],
+    };
+    let refspecs = if pl.tag {
+        vec![format!("+refs/tags/{0}:refs/tags/{0}", pl.r#ref)]
+    } else {
+        vec![format!("+refs/heads/{0}:refs/remotes/origin/{0}", pl.r#ref)]
+    };
+    Ok(json!({
+        "id": j.id, "token": token, "allow_git_fetch": true,
+        "job_info": {"id": j.id, "name": j.name, "stage": j.stage, "tag_list": j.tag_list(), "pipeline_id": pl.id, "project_id": p.id,
+            "project_name": p.name, "project_full_path": p.full_path(), "user_id": j.user_id.unwrap_or(0),
+            "namespace_id": p.owner_id, "root_namespace_id": p.owner_id, "organization_id": 1},
+        "git_info": {"repo_url": repo_url, "ref": pl.r#ref, "sha": pl.sha, "before_sha": pl.before_sha,
+            "ref_type": if pl.tag { "tag" } else { "branch" }, "refspecs": refspecs, "depth": 20,
+            "repo_object_format": "sha1", "protected": pl.protected},
+        "runner_info": {"timeout": timeout},
+        "variables": vars, "steps": steps,
+        "image": image_payload(&def["image"]),
+        "services": def["services"].as_array().map(|s| s.iter().map(image_payload).collect::<Vec<_>>()).unwrap_or_default(),
+        "artifacts": artifacts, "cache": def["cache"].clone(),
+        "credentials": [], "dependencies": dependencies(app, j, token).await?,
+        "features": {"trace_sections": true, "token_mask_prefixes": ["glpat-", "glcbt-", "glrt-", "gmcp-"],
+            "failure_reasons": ["unknown_failure", "script_failure", "api_failure", "stuck_or_timeout_failure", "runner_system_failure",
+                "missing_dependency_failure", "runner_unsupported", "job_execution_timeout", "data_integrity_failure",
+                "runner_configuration_error", "image_pull_failure", "runner_external_dependency_failure", "runner_interrupted"]},
+    }))
+}
+
+/// Artifacts this job receives: `needs` with artifacts, else `dependencies`, else all earlier stages.
+async fn dependencies(app: &App, j: &JobRow, token: &str) -> ApiResult<Vec<Value>> {
+    let def = j.def();
+    let jobs = pipeline::latest_jobs(app, j.pipeline_id).await?;
+    let selected: Vec<&JobRow> = if let Some(needs) = def["needs"].as_array() {
+        needs
+            .iter()
+            .filter(|n| n["artifacts"].as_bool().unwrap_or(true))
+            .filter_map(|n| {
+                jobs.iter()
+                    .find(|o| Some(o.name.as_str()) == n["job"].as_str())
+            })
+            .collect()
+    } else if let Some(deps) = def["dependencies"].as_array() {
+        deps.iter()
+            .filter_map(|d| jobs.iter().find(|o| Some(o.name.as_str()) == d.as_str()))
+            .collect()
+    } else {
+        jobs.iter().filter(|o| o.stage_idx < j.stage_idx).collect()
+    };
+    let mut out = vec![];
+    for d in selected {
+        let art: Option<(String, i64)> =
+            sqlx::query_as("SELECT filename, size FROM job_artifacts WHERE job_id = ?")
+                .bind(d.id)
+                .fetch_optional(&app.db)
+                .await?;
+        if let Some((filename, size)) = art {
+            out.push(json!({"id": d.id, "token": token, "name": d.name, "artifacts_file": {"filename": filename, "size": size}}));
+        }
+    }
+    Ok(out)
+}
+
+/// The job behind a JOB-TOKEN; it must be the one addressed and still running.
+async fn job_for_token(
+    app: &App,
+    headers: &HeaderMap,
+    body_token: Option<&str>,
+    id: i64,
+) -> ApiResult<Option<JobRow>> {
+    let Some(token) = headers
+        .get("job-token")
+        .and_then(|v| v.to_str().ok())
+        .or(body_token)
+    else {
+        return Ok(None);
+    };
+    let j: Option<JobRow> = sqlx::query_as("SELECT * FROM jobs WHERE token_hash = ?")
+        .bind(crypto::hash_token(token))
+        .fetch_optional(&app.db)
+        .await?;
+    Ok(j.filter(|j| j.id == id))
+}
+
+fn with_job_status(mut r: Response, status: &str) -> Response {
+    let h = r.headers_mut();
+    if let Ok(v) = HeaderValue::from_str(status) {
+        h.insert("job-status", v);
+    }
+    h.insert(
+        "x-gitlab-trace-update-interval",
+        HeaderValue::from_static("5"),
+    );
+    r
+}
+
+async fn update_job(
+    State(app): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    Json(body): Json<Value>,
+) -> ApiResult<Response> {
+    let exists = pipeline::job(&app, id).await?;
+    let Some(j) = job_for_token(&app, &headers, body["token"].as_str(), id).await? else {
+        return Ok(if exists.is_none() {
+            StatusCode::NOT_FOUND.into_response()
+        } else {
+            forbidden()
+        });
+    };
+    let now = db::now();
+    sqlx::query("UPDATE jobs SET updated_at = ? WHERE id = ?")
+        .bind(&now)
+        .bind(j.id)
+        .execute(&app.db)
+        .await?;
+    let state = body["state"].as_str().unwrap_or("");
+    if !matches!(state, "success" | "failed") {
+        return Ok(with_job_status(StatusCode::OK.into_response(), &j.status));
+    }
+    // Trace integrity: the final update carries the byte size and CRC32 of the whole log.
+    if !j.trace_full {
+        let size_ok = body["output"]["bytesize"]
+            .as_i64()
+            .is_none_or(|b| b == j.trace_size);
+        let crc_ok = match body["output"]["checksum"].as_str() {
+            Some(c) => {
+                let data = tokio::fs::read(pipeline::log_path(&app, &j))
+                    .await
+                    .unwrap_or_default();
+                c == format!("crc32:{:08x}", crc32fast::hash(&data))
+            }
+            None => true,
+        };
+        if !(size_ok && crc_ok) {
+            // The runner resends the whole log from offset 0.
+            let _lock = app.trace_lock.lock().await;
+            tokio::fs::write(pipeline::log_path(&app, &j), b"").await?;
+            sqlx::query("UPDATE jobs SET trace_size = 0 WHERE id = ?")
+                .bind(j.id)
+                .execute(&app.db)
+                .await?;
+            return Ok(with_job_status(
+                StatusCode::PRECONDITION_FAILED.into_response(),
+                &j.status,
+            ));
+        }
+    }
+    let reason = body["failure_reason"].as_str().filter(|s| !s.is_empty());
+    let exit_code = body["exit_code"].as_i64();
+    let final_status = if state == "success" {
+        "success"
+    } else if j.status == "canceling" || reason == Some("job_canceled") {
+        "canceled"
+    } else {
+        "failed"
+    };
+    let reason = if final_status == "failed" {
+        Some(reason.unwrap_or("unknown_failure"))
+    } else {
+        None
+    };
+    pipeline::finish_job(&app, &j, final_status, reason, exit_code).await?;
+    Ok(with_job_status(
+        StatusCode::OK.into_response(),
+        final_status,
+    ))
+}
+
+async fn patch_trace(
+    State(app): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> ApiResult<Response> {
+    let Some(j) = job_for_token(&app, &headers, None, id).await? else {
+        return Ok(if pipeline::job(&app, id).await?.is_none() {
+            StatusCode::NOT_FOUND.into_response()
+        } else {
+            forbidden()
+        });
+    };
+    let _lock = app.trace_lock.lock().await;
+    let j = pipeline::job(&app, j.id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Job"))?;
+    let current = j.trace_size;
+    let range = |size: i64| format!("0-{size}");
+    let start = headers
+        .get("content-range")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|r| r.split('-').next())
+        .and_then(|s| s.trim().parse::<i64>().ok());
+    if let Some(s) = start
+        && s != current
+    {
+        let mut r = StatusCode::RANGE_NOT_SATISFIABLE.into_response();
+        r.headers_mut().insert(
+            header::RANGE,
+            HeaderValue::from_str(&range(current)).unwrap(),
+        );
+        return Ok(with_job_status(r, &j.status));
+    }
+    let new_size = current + body.len() as i64;
+    let limit = app.cfg.max_job_log_size as i64;
+    let mut full = j.trace_full;
+    if !full {
+        let path = pipeline::log_path(&app, &j);
+        if let Some(d) = path.parent() {
+            tokio::fs::create_dir_all(d).await?;
+        }
+        let mut f = tokio::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .await?;
+        if new_size <= limit {
+            f.write_all(&body).await?;
+        } else {
+            let keep = (limit - current).max(0) as usize;
+            f.write_all(&body[..keep.min(body.len())]).await?;
+            f.write_all(format!("\n\x1b[31;1mJob's log exceeded limit of {limit} bytes.\nJob execution will continue but no more output will be collected.\x1b[0;m\n").as_bytes()).await?;
+            full = true;
+        }
+        f.flush().await?;
+    }
+    sqlx::query("UPDATE jobs SET trace_size = ?, trace_full = ?, updated_at = ? WHERE id = ?")
+        .bind(new_size)
+        .bind(full)
+        .bind(db::now())
+        .bind(j.id)
+        .execute(&app.db)
+        .await?;
+    let mut r = StatusCode::ACCEPTED.into_response();
+    r.headers_mut().insert(
+        header::RANGE,
+        HeaderValue::from_str(&range(new_size)).unwrap(),
+    );
+    Ok(with_job_status(r, &j.status))
+}
+
+#[derive(Deserialize)]
+struct UploadQ {
+    artifact_format: Option<String>,
+    artifact_type: Option<String>,
+    expire_in: Option<String>,
+}
+
+async fn upload_artifacts(
+    State(app): State<AppState>,
+    Path(id): Path<i64>,
+    Query(q): Query<UploadQ>,
+    headers: HeaderMap,
+    mut mp: Multipart,
+) -> ApiResult<Response> {
+    let Some(j) = job_for_token(&app, &headers, None, id).await? else {
+        return Ok(forbidden());
+    };
+    if q.artifact_type.as_deref().is_some_and(|t| t != "archive")
+        || q.artifact_format.as_deref().is_some_and(|f| f != "zip")
+    {
+        return Err(ApiError::bad_request(
+            "only artifact_type=archive and artifact_format=zip are supported",
+        ));
+    }
+    let limit = app.cfg.max_artifact_size;
+    // Larger bodies are refused unread; smaller oversized ones are drained (params::drain_field).
+    if let Some(len) = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        && len > limit + crate::params::drain_cap(limit)
+    {
+        return Err(ApiError::too_large("413 Request Entity Too Large"));
+    }
+    let path = pipeline::artifact_path(&app, j.project_id, j.id);
+    if let Some(d) = path.parent() {
+        tokio::fs::create_dir_all(d).await?;
+    }
+    let tmp = path.with_extension("zip.part");
+    let mut written: u64 = 0;
+    let mut filename = "artifacts.zip".to_string();
+    let mut got_file = false;
+    while let Some(mut field) = mp
+        .next_field()
+        .await
+        .map_err(|e| ApiError::bad_request(e.to_string()))?
+    {
+        if field.name() != Some("file") {
+            continue;
+        }
+        if let Some(f) = field.file_name() {
+            filename = f.rsplit('/').next().unwrap_or(f).to_string();
+        }
+        let mut out = tokio::fs::File::create(&tmp).await?;
+        while let Some(chunk) = field
+            .chunk()
+            .await
+            .map_err(|e| ApiError::bad_request(e.to_string()))?
+        {
+            written += chunk.len() as u64;
+            if written > limit {
+                drop(out);
+                let _ = tokio::fs::remove_file(&tmp).await;
+                crate::params::drain_field(field, crate::params::drain_cap(limit)).await;
+                return Err(ApiError::too_large("413 Request Entity Too Large"));
+            }
+            out.write_all(&chunk).await?;
+        }
+        out.flush().await?;
+        got_file = true;
+    }
+    if !got_file {
+        return Err(ApiError::param("file is missing"));
+    }
+    tokio::fs::rename(&tmp, &path).await?;
+    let def = j.def();
+    let expire_in = q
+        .expire_in
+        .or_else(|| def["artifacts"]["expire_in"].as_str().map(str::to_string));
+    let expire_at = match expire_in.as_deref() {
+        Some("never") => None,
+        Some(e) => Some(
+            super::config::parse_duration(e)
+                .map(|s| db::in_secs(s as i64))
+                .unwrap_or_else(|| db::in_secs(app.cfg.default_artifact_expiry as i64)),
+        ),
+        None => Some(db::in_secs(app.cfg.default_artifact_expiry as i64)),
+    };
+    sqlx::query(
+        "INSERT INTO job_artifacts (job_id, project_id, filename, size, expire_at, created_at) VALUES (?,?,?,?,?,?) \
+         ON CONFLICT(job_id) DO UPDATE SET filename = excluded.filename, size = excluded.size, expire_at = excluded.expire_at",
+    )
+    .bind(j.id)
+    .bind(j.project_id)
+    .bind(&filename)
+    .bind(written as i64)
+    .bind(expire_at)
+    .bind(db::now())
+    .execute(&app.db)
+    .await?;
+    Ok((StatusCode::CREATED, Json(json!({}))).into_response())
+}
+
+async fn download_artifacts(
+    State(app): State<AppState>,
+    Path(id): Path<i64>,
+    headers: HeaderMap,
+) -> ApiResult<Response> {
+    let Some(token) = headers.get("job-token").and_then(|v| v.to_str().ok()) else {
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "401 Unauthorized"})),
+        )
+            .into_response());
+    };
+    let current: Option<JobRow> = sqlx::query_as(
+        "SELECT * FROM jobs WHERE token_hash = ? AND status IN ('running','canceling')",
+    )
+    .bind(crypto::hash_token(token))
+    .fetch_optional(&app.db)
+    .await?;
+    let Some(current) = current else {
+        return Ok((
+            StatusCode::UNAUTHORIZED,
+            Json(json!({"message": "401 Unauthorized"})),
+        )
+            .into_response());
+    };
+    let Some(dep) = pipeline::job(&app, id).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    if dep.project_id != current.project_id {
+        return Ok(forbidden());
+    }
+    serve_artifact(&app, &dep).await
+}
+
+pub async fn serve_artifact(app: &App, j: &JobRow) -> ApiResult<Response> {
+    let art: Option<(String, i64)> =
+        sqlx::query_as("SELECT filename, size FROM job_artifacts WHERE job_id = ?")
+            .bind(j.id)
+            .fetch_optional(&app.db)
+            .await?;
+    let Some((filename, size)) = art else {
+        return Err(ApiError::not_found("Artifact"));
+    };
+    let file = tokio::fs::File::open(pipeline::artifact_path(app, j.project_id, j.id))
+        .await
+        .map_err(|_| ApiError::not_found("Artifact"))?;
+    let mut r = Response::new(Body::from_stream(tokio_util::io::ReaderStream::new(file)));
+    let h = r.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/zip"),
+    );
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(size as u64));
+    let safe: String = filename
+        .chars()
+        .filter(|c| c.is_ascii_graphic() && *c != '"' && *c != '\\')
+        .collect();
+    if let Ok(v) = HeaderValue::from_str(&format!("attachment; filename=\"{safe}\"")) {
+        h.insert(header::CONTENT_DISPOSITION, v);
+    }
+    Ok(r)
+}
+
+// ---- Admin endpoints (API v4) ----
+
+async fn runner_json(app: &App, r: &Runner, details: bool) -> ApiResult<Value> {
+    let ip: Option<String> =
+        sqlx::query_scalar("SELECT ip_address FROM runner_managers WHERE runner_id = ? ORDER BY contacted_at DESC LIMIT 1")
+            .bind(r.id)
+            .fetch_optional(&app.db)
+            .await?
+            .flatten();
+    let created_by = match r.created_by_id {
+        Some(id) => crate::auth::user_by_id(app, id).await?,
+        None => None,
+    };
+    let busy: Option<(i64,)> = sqlx::query_as(
+        "SELECT id FROM jobs WHERE runner_id = ? AND status IN ('running','canceling') LIMIT 1",
+    )
+    .bind(r.id)
+    .fetch_optional(&app.db)
+    .await?;
+    let mut v = json!({
+        "id": r.id, "description": r.description, "ip_address": ip, "active": !r.paused, "paused": r.paused, "is_shared": true,
+        "runner_type": "instance_type", "name": "gitlab-runner", "online": online(r.contacted_at.as_deref()),
+        "created_by": entities::user_opt(app, created_by.as_ref()), "created_at": r.created_at,
+        "status": status(r.paused, r.contacted_at.as_deref()), "job_execution_status": if busy.is_some() { "active" } else { "idle" },
+    });
+    if details {
+        type Manager = (
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let m: Option<Manager> = sqlx::query_as(
+            "SELECT version, revision, platform, architecture FROM runner_managers WHERE runner_id = ? ORDER BY contacted_at DESC LIMIT 1",
+        )
+        .bind(r.id)
+        .fetch_optional(&app.db)
+        .await?;
+        let m = m.unwrap_or((None, None, None, None));
+        let o = v.as_object_mut().unwrap();
+        o.insert("tag_list".into(), json!(r.tags()));
+        o.insert("run_untagged".into(), json!(r.run_untagged));
+        o.insert("locked".into(), json!(r.locked));
+        o.insert("maximum_timeout".into(), json!(r.maximum_timeout));
+        o.insert("access_level".into(), json!(r.access_level));
+        o.insert("token_expires_at".into(), Value::Null);
+        o.insert("version".into(), json!(m.0));
+        o.insert("revision".into(), json!(m.1));
+        o.insert("platform".into(), json!(m.2));
+        o.insert("architecture".into(), json!(m.3));
+        o.insert("contacted_at".into(), json!(r.contacted_at));
+        o.insert("maintenance_note".into(), json!(r.maintenance_note));
+        o.insert("projects".into(), json!([]));
+        o.insert("groups".into(), json!([]));
+    }
+    Ok(v)
+}
+
+async fn admin_list(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<Response> {
+    auth.admin()?;
+    let page = p.page()?;
+    let runners: Vec<Runner> = sqlx::query_as("SELECT * FROM runners ORDER BY id LIMIT ? OFFSET ?")
+        .bind(page.limit())
+        .bind(page.offset())
+        .fetch_all(&app.db)
+        .await?;
+    let (total,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM runners")
+        .fetch_one(&app.db)
+        .await?;
+    let mut items = vec![];
+    for r in &runners {
+        let mut v = runner_json(&app, r, false).await?;
+        v["uuid"] = Value::Null;
+        items.push(v);
+    }
+    // `paused`, `status`, `tag_list` filters are applied after paging; instances have few runners.
+    if let Some(s) = p.str("status") {
+        items.retain(|v| v["status"] == s.as_str());
+    }
+    if let Some(t) = p.list("tag_list") {
+        items.retain(|v| {
+            let id = v["id"].as_i64();
+            runners
+                .iter()
+                .find(|r| Some(r.id) == id)
+                .is_some_and(|r| t.iter().all(|x| r.tags().contains(x)))
+        });
+    }
+    Ok(crate::params::paginated(
+        &app.cfg.external_url,
+        &p,
+        page,
+        items,
+        Some(total),
+    ))
+}
+
+async fn load_runner(app: &App, id: i64) -> ApiResult<Runner> {
+    sqlx::query_as("SELECT * FROM runners WHERE id = ?")
+        .bind(id)
+        .fetch_optional(&app.db)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Runner"))
+}
+
+async fn admin_get(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> ApiResult<Json<Value>> {
+    auth.admin()?;
+    let r = load_runner(&app, id).await?;
+    Ok(Json(runner_json(&app, &r, true).await?))
+}
+
+fn tag_list(p: &Params) -> Option<Vec<String>> {
+    p.list("tag_list")
+}
+
+async fn admin_update(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+    p: Params,
+) -> ApiResult<Json<Value>> {
+    auth.admin()?;
+    let r = load_runner(&app, id).await?;
+    let paused = match (p.bool("paused")?, p.bool("active")?) {
+        (Some(x), _) => x,
+        (None, Some(a)) => !a,
+        _ => r.paused,
+    };
+    let access = p.str("access_level").unwrap_or(r.access_level.clone());
+    if !matches!(access.as_str(), "not_protected" | "ref_protected") {
+        return Err(ApiError::param("access_level does not have a valid value"));
+    }
+    sqlx::query("UPDATE runners SET description = ?, tag_list = ?, run_untagged = ?, paused = ?, locked = ?, access_level = ?, maximum_timeout = ?, maintenance_note = ? WHERE id = ?")
+        .bind(p.str("description").unwrap_or(r.description.clone()))
+        .bind(serde_json::to_string(&tag_list(&p).unwrap_or(r.tags())).unwrap())
+        .bind(p.bool("run_untagged")?.unwrap_or(r.run_untagged))
+        .bind(paused)
+        .bind(p.bool("locked")?.unwrap_or(r.locked))
+        .bind(access)
+        .bind(if p.has("maximum_timeout") { p.i64("maximum_timeout")? } else { r.maximum_timeout })
+        .bind(p.str("maintenance_note").or(r.maintenance_note.clone()))
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    let r = load_runner(&app, id).await?;
+    Ok(Json(runner_json(&app, &r, true).await?))
+}
+
+async fn admin_delete(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    auth.admin()?;
+    load_runner(&app, id).await?;
+    sqlx::query("DELETE FROM runners WHERE id = ?")
+        .bind(id)
+        .execute(&app.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn admin_create(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<Response> {
+    let admin = auth.admin()?;
+    match p.str("runner_type").as_deref() {
+        Some("instance_type") | None => {}
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "only instance_type runners are supported",
+            ));
+        }
+    }
+    let token = crypto::new_token("glrt-");
+    let access = p
+        .str("access_level")
+        .unwrap_or_else(|| "not_protected".into());
+    if !matches!(access.as_str(), "not_protected" | "ref_protected") {
+        return Err(ApiError::param("access_level does not have a valid value"));
+    }
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO runners (token_hash, description, tag_list, run_untagged, paused, locked, access_level, maximum_timeout, maintenance_note, created_by_id, created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+    )
+    .bind(crypto::hash_token(&token))
+    .bind(p.str("description").unwrap_or_default())
+    .bind(serde_json::to_string(&tag_list(&p).unwrap_or_default()).unwrap())
+    .bind(p.bool("run_untagged")?.unwrap_or(true))
+    .bind(p.flag("paused")?)
+    .bind(p.flag("locked")?)
+    .bind(access)
+    .bind(p.i64("maximum_timeout")?)
+    .bind(p.str("maintenance_note"))
+    .bind(admin.id)
+    .bind(db::now())
+    .fetch_one(&app.db)
+    .await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"id": id, "token": token, "token_expires_at": null})),
+    )
+        .into_response())
+}

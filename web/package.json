@@ -1,0 +1,32 @@
+{
+  "name": "gitrs-web",
+  "version": "0.1.0",
+  "private": true,
+  "license": "GPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node scripts/compress.mjs",
+    "test": "node scripts/selftest.mjs && node scripts/contrast.mjs",
+    "check-licenses": "node scripts/check-licenses.mjs"
+  },
+  "dependencies": {
+    "@gitlab/svgs": "3.175.0",
+    "@gitlab/ui": "143.1.0",
+    "@serenity-kit/opaque": "1.1.0",
+    "dompurify": "3.5.1",
+    "emoji-regex": "11.0.0",
+    "highlight.js": "11.12.0",
+    "pikaday": "1.8.2",
+    "qrcode": "1.5.4",
+    "vue": "2.7.16",
+    "vue-router": "3.6.5"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-vue2": "2.3.4",
+    "lightningcss": "1.33.0",
+    "postcss": "8.5.34",
+    "tailwindcss": "3.4.19",
+    "vite": "7.3.8"
+  }
+}

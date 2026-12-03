@@ -1,0 +1,9 @@
+{
+  "name": "gitrs-e2e",
+  "private": true,
+  "type": "module",
+  "license": "GPL-3.0-or-later",
+  "dependencies": {
+    "@serenity-kit/opaque": "1.1.0"
+  }
+}

@@ -1,0 +1,58 @@
+# cargo-deny policy (spec §15): only the listed licenses, security advisories checked on every build.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-musl",
+]
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "0BSD",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Unicode-DFS-2016",
+    "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.9
+# gitrs itself is GPL-3.0-or-later; the allow list applies to dependencies.
+exceptions = [{ allow = ["GPL-3.0-or-later"], crate = "gitrs" }]
+
+[advisories]
+version = 2
+yanked = "deny"
+# Each ignore states why the advisory does not apply; revisit whenever the pinned crates move.
+ignore = [
+    # rsa 0.9 (Marvin timing attack on private-key operations). Only reachable through
+    # openidconnect, which verifies IdP ID-token signatures with public keys; gitrs never
+    # decrypts or signs with an RSA private key. No fixed 0.9 release exists.
+    { id = "RUSTSEC-2023-0071", reason = "public-key RSA verification only (openidconnect)" },
+    # crypto-bigint 0.5 timing variability. Pulled in by elliptic-curve 0.13 for opaque-ke =4.0.1
+    # (pinned by spec §8.1). gitrs uses the Ristretto255 suite, whose arithmetic is in
+    # curve25519-dalek; from elliptic-curve it only uses hash2curve::ExpandMsgXmd (hashing).
+    # The fix is in crypto-bigint 0.7, which elliptic-curve 0.13 cannot use.
+    { id = "RUSTSEC-2026-0387", reason = "not on the Ristretto255 code path; fix needs opaque-ke upgrade" },
+    # curve25519-dalek 4.0.0-4.1.3 AVX-512 backend bug: only affects builds made with a nightly
+    # compiler. gitrs is built with stable Rust.
+    { id = "RUSTSEC-2026-0620", reason = "stable toolchain only; AVX-512 backend not compiled" },
+    # chrono is unmaintained (no known vulnerability). It is required transitively by
+    # openidconnect/oauth2 (spec §5), so it stays in the build regardless of gitrs' own use.
+    { id = "RUSTSEC-2026-0543", reason = "unmaintained, no vulnerability; required by openidconnect" },
+]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]

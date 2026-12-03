@@ -1,0 +1,842 @@
+//! `/-/auth/*` and `/-/session`: login ceremonies (OPAQUE, passkeys, OIDC), second factor, enrollment.
+
+use std::net::IpAddr;
+
+use axum::extract::{Path, Query, State};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+use axum::response::{IntoResponse, Redirect, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use super::{
+    SESSION_COOKIE, cookie, create_session, csrf_for, load_session, user_by_id, user_by_username,
+};
+use crate::auth::opaque::{OpaqueServer, PendingLogin, server_confirmation};
+use crate::auth::{totp, webauthn};
+use crate::crypto;
+use crate::db;
+use crate::error::{ApiError, ApiResult};
+use crate::models::{User, valid_username};
+use crate::state::{App, AppState};
+
+pub fn router() -> Router<AppState> {
+    Router::new()
+        .route("/-/session", get(session))
+        .route("/-/auth/logout", post(logout))
+        .route("/-/auth/opaque/login/start", post(login_start))
+        .route("/-/auth/opaque/login/finish", post(login_finish))
+        .route("/-/auth/enroll/{token}", get(enroll_info))
+        .route("/-/auth/opaque/register/start", post(register_start))
+        .route("/-/auth/opaque/register/finish", post(register_finish))
+        .route("/-/auth/signup", post(signup))
+        .route("/-/auth/mfa/totp", post(mfa_totp))
+        .route("/-/auth/mfa/webauthn/start", post(mfa_webauthn_start))
+        .route("/-/auth/mfa/webauthn/finish", post(mfa_webauthn_finish))
+        .route("/-/auth/webauthn/login/start", post(passkey_login_start))
+        .route("/-/auth/webauthn/login/finish", post(passkey_login_finish))
+        .route("/-/auth/oidc/{provider}/start", get(oidc_start))
+        .route("/-/auth/oidc/{provider}/callback", get(oidc_callback))
+}
+
+/// Peer IP from ConnectInfo + trusted proxies.
+pub struct ClientIp(pub IpAddr);
+
+impl axum::extract::FromRequestParts<AppState> for ClientIp {
+    type Rejection = std::convert::Infallible;
+    async fn from_request_parts(
+        parts: &mut axum::http::request::Parts,
+        app: &AppState,
+    ) -> Result<Self, Self::Rejection> {
+        Ok(ClientIp(super::client_ip(app, parts)))
+    }
+}
+
+fn ua(h: &HeaderMap) -> Option<&str> {
+    h.get(header::USER_AGENT).and_then(|v| v.to_str().ok())
+}
+
+fn with_cookie(mut r: Response, cookie: String) -> Response {
+    if let Ok(v) = HeaderValue::from_str(&cookie) {
+        r.headers_mut().append(header::SET_COOKIE, v);
+    }
+    r
+}
+
+pub async fn registration_open(app: &App) -> bool {
+    let v: Option<(String,)> =
+        sqlx::query_as("SELECT value FROM instance_settings WHERE key = 'registration_open'")
+            .fetch_optional(&app.db)
+            .await
+            .ok()
+            .flatten();
+    v.map(|v| v.0 == "true")
+        .unwrap_or(app.cfg.registration_open)
+}
+
+pub async fn mfa_methods(app: &App, user_id: i64) -> ApiResult<Vec<&'static str>> {
+    let mut m = vec![];
+    if totp::is_enabled(app, user_id).await? {
+        m.push("totp");
+    }
+    if webauthn::has_passkeys(app, user_id).await? {
+        m.push("webauthn");
+    }
+    Ok(m)
+}
+
+pub fn user_brief(app: &App, u: &User) -> Value {
+    json!({"id": u.id, "username": u.username, "name": u.name, "is_admin": u.is_admin, "avatar_url": crate::avatars::user_url(app, u),
+           "web_url": app.url(&format!("/{}", u.username)), "state": u.state,
+           "theme_id": u.theme_id, "color_scheme_id": u.color_scheme_id, "color_mode_id": u.color_mode_id,
+           "ui_prefs": ui_prefs_json(u)})
+}
+
+pub fn ui_prefs_json(u: &User) -> Value {
+    serde_json::from_str(&u.ui_prefs).unwrap_or_else(|_| json!({}))
+}
+
+async fn session(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    let mut user = Value::Null;
+    let mut mfa_pending = false;
+    let mut methods: Vec<&str> = vec![];
+    let mut set_cookie = None;
+    let token = match cookie(&headers, SESSION_COOKIE) {
+        Some(t) => match load_session(&app, &t).await? {
+            Some((_, u, stage)) => {
+                if stage == "full" {
+                    user = user_brief(&app, &u);
+                } else {
+                    mfa_pending = true;
+                    methods = mfa_methods(&app, u.id).await?;
+                }
+                t
+            }
+            None => {
+                set_cookie = Some(super::clear_cookie_header());
+                String::new()
+            }
+        },
+        None => String::new(),
+    };
+    // Anonymous visitors get a CSRF token bound to nothing; it is only checked for cookie sessions.
+    let csrf = if token.is_empty() {
+        String::new()
+    } else {
+        csrf_for(&app, &token)
+    };
+    let providers: Vec<Value> = app
+        .cfg
+        .oidc
+        .iter()
+        .map(|p| json!({"name": p.name, "label": p.name}))
+        .collect();
+    let body = json!({
+        "user": user, "mfa_pending": mfa_pending, "mfa_methods": methods, "csrf_token": csrf,
+        "registration_open": registration_open(&app).await, "oidc_providers": providers,
+        "external_url": app.cfg.external_url, "version": crate::REVISION,
+        "mcp_enabled": app.cfg.mcp_enabled,
+    });
+    let mut r = Json(body).into_response();
+    r.headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    Ok(match set_cookie {
+        Some(c) => with_cookie(r, c),
+        None => r,
+    })
+}
+
+/// Session-cookie check for `/-/` POSTs: returns (token, session id, user, stage) and verifies CSRF.
+pub async fn current_session(
+    app: &App,
+    headers: &HeaderMap,
+) -> ApiResult<(String, i64, User, String)> {
+    let token = cookie(headers, SESSION_COOKIE).ok_or_else(ApiError::unauthorized)?;
+    let (id, user, stage) = load_session(app, &token)
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
+    let sent = headers
+        .get("x-csrf-token")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !crypto::constant_time_eq(sent.as_bytes(), csrf_for(app, &token).as_bytes()) {
+        return Err(ApiError::new(
+            StatusCode::FORBIDDEN,
+            "403 Forbidden - invalid CSRF token",
+        ));
+    }
+    Ok((token, id, user, stage))
+}
+
+async fn logout(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
+    if let Some(t) = cookie(&headers, SESSION_COOKIE) {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(crypto::hash_token(&t))
+            .execute(&app.db)
+            .await?;
+    }
+    Ok(with_cookie(
+        StatusCode::NO_CONTENT.into_response(),
+        super::clear_cookie_header(),
+    ))
+}
+
+/// After a successful first factor: full session, or an `mfa` session if a second factor is configured.
+async fn complete_first_factor(
+    app: &App,
+    user: &User,
+    ip: IpAddr,
+    ua: Option<&str>,
+    skip_mfa: bool,
+) -> ApiResult<(String, Vec<&'static str>)> {
+    let methods = if skip_mfa {
+        vec![]
+    } else {
+        mfa_methods(app, user.id).await?
+    };
+    let stage = if methods.is_empty() { "full" } else { "mfa" };
+    let token = create_session(app, user.id, stage, ip, ua).await?;
+    if stage == "full" {
+        super::touch_activity(app, user).await;
+    }
+    Ok((token, methods))
+}
+
+fn login_failed() -> ApiError {
+    ApiError::new(StatusCode::UNAUTHORIZED, "Invalid login or password")
+}
+
+#[derive(Deserialize)]
+struct LoginStart {
+    username: String,
+    #[serde(rename = "startLoginRequest")]
+    start_login_request: String,
+}
+
+async fn login_start(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(b): Json<LoginStart>,
+) -> ApiResult<Json<Value>> {
+    let username = b.username.trim().to_string();
+    if app.limiter.blocked(ip, Some(&username)) {
+        return Err(ApiError::too_many());
+    }
+    let user = user_by_username(&app, &username)
+        .await?
+        .filter(|u| u.active());
+    let record: Option<Vec<u8>> = match &user {
+        Some(u) => {
+            sqlx::query_scalar("SELECT record FROM opaque_records WHERE user_id = ?")
+                .bind(u.id)
+                .fetch_optional(&app.db)
+                .await?
+        }
+        None => None,
+    };
+    // Unknown users (or users without a password) get OPAQUE's fake response, keyed on the
+    // lower-cased username so repeated attempts look consistent.
+    let ident = match (&user, &record) {
+        (Some(u), Some(_)) => u.id.to_string(),
+        _ => format!("unknown:{}", username.to_lowercase()),
+    };
+    let (state, resp) = app
+        .opaque
+        .login_start(&ident, record.as_deref(), &b.start_login_request)
+        .map_err(ApiError::bad_request)?;
+    let login_id = crypto::b64url(&crypto::random_bytes::<16>());
+    let user_id = if record.is_some() {
+        user.map(|u| u.id)
+    } else {
+        None
+    };
+    app.ephemeral.opaque_login.insert(
+        login_id.clone(),
+        PendingLogin {
+            state,
+            user_id,
+            username,
+        },
+        std::time::Duration::from_secs(60),
+    );
+    Ok(Json(json!({"login_id": login_id, "loginResponse": resp})))
+}
+
+#[derive(Deserialize)]
+struct LoginFinish {
+    login_id: String,
+    #[serde(rename = "finishLoginRequest")]
+    finish_login_request: String,
+}
+
+async fn login_finish(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(b): Json<LoginFinish>,
+) -> ApiResult<Response> {
+    let pending = app
+        .ephemeral
+        .opaque_login
+        .take(&b.login_id)
+        .ok_or_else(login_failed)?;
+    let key = OpaqueServer::login_finish(pending.state, &b.finish_login_request);
+    let (Ok(key), Some(uid)) = (key, pending.user_id) else {
+        app.limiter.fail(ip, Some(&pending.username));
+        return Err(login_failed());
+    };
+    let user = user_by_id(&app, uid)
+        .await?
+        .filter(|u| u.active())
+        .ok_or_else(login_failed)?;
+    app.limiter.success(&user.username);
+    let (token, methods) = complete_first_factor(&app, &user, ip, ua(&headers), false).await?;
+    let status = if methods.is_empty() {
+        "ok"
+    } else {
+        "mfa_required"
+    };
+    let body = json!({"status": status, "mfa_methods": methods, "server_confirmation": server_confirmation(&key)});
+    let max_age = if methods.is_empty() {
+        super::SESSION_TTL_SECS
+    } else {
+        super::MFA_SESSION_TTL_SECS
+    };
+    Ok(with_cookie(
+        Json(body).into_response(),
+        super::session_cookie_header(&token, max_age),
+    ))
+}
+
+#[derive(sqlx::FromRow)]
+struct LinkRow {
+    id: i64,
+    user_id: i64,
+    purpose: String,
+}
+
+async fn valid_link(app: &App, token: &str) -> ApiResult<(LinkRow, User)> {
+    let row: Option<LinkRow> = sqlx::query_as(
+        "SELECT id, user_id, purpose FROM enrollment_links WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?",
+    )
+    .bind(crypto::hash_token(token))
+    .bind(db::now())
+    .fetch_optional(&app.db)
+    .await?;
+    let row = row.ok_or_else(|| ApiError::not_found("Link"))?;
+    let user = user_by_id(app, row.user_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Link"))?;
+    if user.state == "blocked" {
+        return Err(ApiError::not_found("Link"));
+    }
+    Ok((row, user))
+}
+
+async fn enroll_info(
+    State(app): State<AppState>,
+    Path(token): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let (link, user) = valid_link(&app, &token).await?;
+    Ok(Json(
+        json!({"username": user.username, "name": user.name, "purpose": link.purpose}),
+    ))
+}
+
+#[derive(Deserialize)]
+struct RegisterStart {
+    token: String,
+    #[serde(rename = "registrationRequest")]
+    registration_request: String,
+}
+
+async fn register_start(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(b): Json<RegisterStart>,
+) -> ApiResult<Json<Value>> {
+    if app.limiter.blocked(ip, None) {
+        return Err(ApiError::too_many());
+    }
+    let (_, user) = valid_link(&app, &b.token)
+        .await
+        .inspect_err(|_| app.limiter.fail(ip, None))?;
+    let resp = app
+        .opaque
+        .register_start(&user.id.to_string(), &b.registration_request)
+        .map_err(ApiError::bad_request)?;
+    Ok(Json(json!({"registrationResponse": resp})))
+}
+
+#[derive(Deserialize)]
+struct RegisterFinish {
+    token: String,
+    #[serde(rename = "registrationRecord")]
+    registration_record: String,
+}
+
+async fn register_finish(
+    State(app): State<AppState>,
+    Json(b): Json<RegisterFinish>,
+) -> ApiResult<Json<Value>> {
+    let (link, user) = valid_link(&app, &b.token).await?;
+    let record = app
+        .opaque
+        .register_finish(&b.registration_record)
+        .map_err(ApiError::bad_request)?;
+    let now = db::now();
+    let mut tx = app.db.begin().await?;
+    let used =
+        sqlx::query("UPDATE enrollment_links SET used_at = ? WHERE id = ? AND used_at IS NULL")
+            .bind(&now)
+            .bind(link.id)
+            .execute(&mut *tx)
+            .await?;
+    if used.rows_affected() != 1 {
+        return Err(ApiError::not_found("Link"));
+    }
+    sqlx::query("INSERT INTO opaque_records (user_id, record, created_at) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET record = excluded.record, created_at = excluded.created_at")
+        .bind(user.id)
+        .bind(record)
+        .bind(&now)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "UPDATE users SET state = 'active', updated_at = ? WHERE id = ? AND state = 'pending'",
+    )
+    .bind(&now)
+    .bind(user.id)
+    .execute(&mut *tx)
+    .await?;
+    if link.purpose == "reset" {
+        // A reset invalidates every existing session.
+        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    tracing::info!(user = %user.username, purpose = %link.purpose, "credentials enrolled");
+    Ok(Json(json!({"username": user.username})))
+}
+
+/// Creates an enrollment link for a user; returns the clear token.
+pub async fn new_enrollment_link(app: &App, user_id: i64, purpose: &str) -> ApiResult<String> {
+    let token = crypto::b64url(&crypto::random_bytes::<32>());
+    let now = db::now();
+    // Older unused links for the same user stop working.
+    sqlx::query("UPDATE enrollment_links SET used_at = ? WHERE user_id = ? AND used_at IS NULL")
+        .bind(&now)
+        .bind(user_id)
+        .execute(&app.db)
+        .await?;
+    sqlx::query("INSERT INTO enrollment_links (user_id, token_hash, purpose, expires_at, created_at) VALUES (?,?,?,?,?)")
+        .bind(user_id)
+        .bind(crypto::hash_token(&token))
+        .bind(purpose)
+        .bind(db::in_secs(86400))
+        .bind(&now)
+        .execute(&app.db)
+        .await?;
+    Ok(token)
+}
+
+pub fn enroll_url(app: &App, token: &str) -> String {
+    app.url(&format!("/users/enroll/{token}"))
+}
+
+/// Inserts a user row (state `pending` until credentials are enrolled, unless `active`).
+pub async fn insert_user(
+    app: &App,
+    username: &str,
+    name: &str,
+    is_admin: bool,
+    state: &str,
+) -> ApiResult<User> {
+    if !valid_username(username) {
+        return Err(ApiError::validation("username", "is invalid or reserved"));
+    }
+    let name = name.trim();
+    let name = if name.is_empty() { username } else { name };
+    let now = db::now();
+    let id: i64 = sqlx::query_scalar(
+        "INSERT INTO users (username, name, is_admin, state, webauthn_uuid, created_at, updated_at) VALUES (?,?,?,?,?,?,?) RETURNING id",
+    )
+    .bind(username)
+    .bind(name.chars().take(255).collect::<String>())
+    .bind(is_admin)
+    .bind(state)
+    .bind(uuid_v4())
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&app.db)
+    .await
+    .map_err(|e| match ApiError::from(e) {
+        e if e.status == StatusCode::CONFLICT => ApiError::validation("username", "has already been taken"),
+        e => e,
+    })?;
+    user_by_id(app, id)
+        .await?
+        .ok_or_else(|| ApiError::internal("user vanished"))
+}
+
+pub fn uuid_v4() -> String {
+    let mut b = crypto::random_bytes::<16>();
+    b[6] = (b[6] & 0x0f) | 0x40;
+    b[8] = (b[8] & 0x3f) | 0x80;
+    let h = hex::encode(b);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..32]
+    )
+}
+
+#[derive(Deserialize)]
+struct Signup {
+    username: String,
+    #[serde(default)]
+    name: String,
+}
+
+async fn signup(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    Json(b): Json<Signup>,
+) -> ApiResult<Json<Value>> {
+    if !registration_open(&app).await {
+        return Err(ApiError::forbidden_msg("Sign-up is disabled"));
+    }
+    if app.limiter.blocked(ip, None) {
+        return Err(ApiError::too_many());
+    }
+    app.limiter.fail(ip, None); // counts sign-ups per IP
+    let user = insert_user(&app, b.username.trim(), &b.name, false, "pending").await?;
+    let token = new_enrollment_link(&app, user.id, "signup").await?;
+    Ok(Json(json!({"enroll_token": token})))
+}
+
+/// The session must be in the `mfa` stage.
+async fn mfa_session(app: &App, headers: &HeaderMap) -> ApiResult<(String, i64, User)> {
+    let (token, id, user, stage) = current_session(app, headers).await?;
+    if stage != "mfa" {
+        return Err(ApiError::bad_request("no second factor pending"));
+    }
+    Ok((token, id, user))
+}
+
+async fn promote(app: &App, session_id: i64, user: &User) -> ApiResult<Response> {
+    sqlx::query("UPDATE sessions SET stage = 'full', expires_at = ? WHERE id = ?")
+        .bind(db::in_secs(super::SESSION_TTL_SECS))
+        .bind(session_id)
+        .execute(&app.db)
+        .await?;
+    super::touch_activity(app, user).await;
+    Ok(Json(json!({"status": "ok"})).into_response())
+}
+
+#[derive(Deserialize)]
+struct Code {
+    code: String,
+}
+
+async fn mfa_totp(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(b): Json<Code>,
+) -> ApiResult<Response> {
+    let (token, id, user) = mfa_session(&app, &headers).await?;
+    if app.limiter.blocked(ip, Some(&user.username)) {
+        return Err(ApiError::too_many());
+    }
+    let ok = totp::verify(&app, user.id, &b.code, true).await?
+        || totp::use_recovery_code(&app, user.id, &b.code).await?;
+    if !ok {
+        app.limiter.fail(ip, Some(&user.username));
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Invalid two-factor code",
+        ));
+    }
+    let r = promote(&app, id, &user).await?;
+    Ok(with_cookie(
+        r,
+        super::session_cookie_header(&token, super::SESSION_TTL_SECS),
+    ))
+}
+
+async fn mfa_webauthn_start(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
+    let (_, _, user) = mfa_session(&app, &headers).await?;
+    Ok(Json(webauthn::mfa_start(&app, user.id).await?))
+}
+
+#[derive(Deserialize)]
+struct Cred {
+    credential: Value,
+    #[serde(default)]
+    login_id: String,
+}
+
+async fn mfa_webauthn_finish(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(b): Json<Cred>,
+) -> ApiResult<Response> {
+    let (token, id, user) = mfa_session(&app, &headers).await?;
+    if !webauthn::mfa_finish(&app, user.id, b.credential).await? {
+        app.limiter.fail(ip, Some(&user.username));
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Passkey verification failed",
+        ));
+    }
+    let r = promote(&app, id, &user).await?;
+    Ok(with_cookie(
+        r,
+        super::session_cookie_header(&token, super::SESSION_TTL_SECS),
+    ))
+}
+
+async fn passkey_login_start(State(app): State<AppState>) -> ApiResult<Json<Value>> {
+    let (id, mut options) = webauthn::login_start(&app)?;
+    if let Value::Object(o) = &mut options {
+        o.insert("login_id".into(), Value::String(id));
+    }
+    Ok(Json(options))
+}
+
+async fn passkey_login_finish(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(b): Json<Cred>,
+) -> ApiResult<Response> {
+    if app.limiter.blocked(ip, None) {
+        return Err(ApiError::too_many());
+    }
+    let Some(user) = webauthn::login_finish(&app, &b.login_id, b.credential).await? else {
+        app.limiter.fail(ip, None);
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Passkey verification failed",
+        ));
+    };
+    // A discoverable passkey with user verification is already multi-factor.
+    let (token, _) = complete_first_factor(&app, &user, ip, ua(&headers), true).await?;
+    Ok(with_cookie(
+        Json(json!({"status": "ok"})).into_response(),
+        super::session_cookie_header(&token, super::SESSION_TTL_SECS),
+    ))
+}
+
+#[derive(Deserialize)]
+struct OidcStartQ {
+    redirect: Option<String>,
+    link: Option<String>,
+}
+
+/// Only same-site relative paths are accepted as post-login redirects.
+fn safe_redirect(r: Option<String>) -> String {
+    match r {
+        Some(r) if r.starts_with('/') && !r.starts_with("//") && !r.contains('\\') => r,
+        _ => "/".into(),
+    }
+}
+
+fn sign_in_error(msg: &str) -> Response {
+    let q = serde_urlencoded::to_string([("error", msg)]).unwrap_or_default();
+    Redirect::to(&format!("/users/sign_in?{q}")).into_response()
+}
+
+async fn oidc_start(
+    State(app): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    Query(q): Query<OidcStartQ>,
+) -> Response {
+    let redirect = safe_redirect(q.redirect);
+    let mut link_user = None;
+    if q.link.as_deref() == Some("1") {
+        // Linking needs a full session; GET navigation can't carry CSRF, but the OIDC state binds the flow.
+        match cookie(&headers, SESSION_COOKIE) {
+            Some(t) => match load_session(&app, &t).await {
+                Ok(Some((_, u, stage))) if stage == "full" => link_user = Some(u.id),
+                _ => return sign_in_error("Sign in first"),
+            },
+            None => return sign_in_error("Sign in first"),
+        }
+    }
+    match super::oidc::start(&app, &provider, redirect, link_user).await {
+        Ok(url) => Redirect::to(&url).into_response(),
+        Err(e) => sign_in_error(&e),
+    }
+}
+
+#[derive(Deserialize)]
+struct OidcCallbackQ {
+    state: Option<String>,
+    code: Option<String>,
+    error: Option<String>,
+    error_description: Option<String>,
+}
+
+async fn oidc_callback(
+    State(app): State<AppState>,
+    Path(provider): Path<String>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Query(q): Query<OidcCallbackQ>,
+) -> Response {
+    if let Some(e) = q.error {
+        return sign_in_error(&q.error_description.unwrap_or(e));
+    }
+    let (Some(state), Some(code)) = (q.state, q.code) else {
+        return sign_in_error("missing code");
+    };
+    let (pending, claims) = match super::oidc::finish(&app, &provider, &state, &code).await {
+        Ok(v) => v,
+        Err(e) => return sign_in_error(&e),
+    };
+    match oidc_complete(&app, &provider, pending, claims, ip, ua(&headers)).await {
+        Ok(r) => r,
+        Err(e) => sign_in_error(
+            &e.body["message"]
+                .as_str()
+                .map(str::to_string)
+                .unwrap_or_else(|| "login failed".into()),
+        ),
+    }
+}
+
+async fn oidc_complete(
+    app: &App,
+    provider: &str,
+    pending: super::oidc::PendingAuth,
+    c: super::oidc::Claims,
+    ip: IpAddr,
+    ua: Option<&str>,
+) -> ApiResult<Response> {
+    let existing: Option<(i64,)> =
+        sqlx::query_as("SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?")
+            .bind(&c.issuer)
+            .bind(&c.subject)
+            .fetch_optional(&app.db)
+            .await?;
+    if let Some(uid) = pending.link_user_id {
+        if let Some((other,)) = existing {
+            if other != uid {
+                return Err(ApiError::conflict(
+                    "This identity is linked to another account",
+                ));
+            }
+        } else {
+            sqlx::query("INSERT INTO oidc_identities (user_id, provider, issuer, subject, created_at) VALUES (?,?,?,?,?)")
+                .bind(uid)
+                .bind(provider)
+                .bind(&c.issuer)
+                .bind(&c.subject)
+                .bind(db::now())
+                .execute(&app.db)
+                .await?;
+        }
+        return Ok(Redirect::to(&pending.redirect).into_response());
+    }
+    let user = match existing {
+        Some((uid,)) => user_by_id(app, uid)
+            .await?
+            .ok_or_else(|| ApiError::forbidden_msg("Account not found"))?,
+        None => {
+            if !super::oidc::auto_create(app, provider) {
+                return Err(ApiError::forbidden_msg(
+                    "No account is linked to this identity",
+                ));
+            }
+            let base: String = c
+                .preferred_username
+                .clone()
+                .or_else(|| {
+                    c.email
+                        .as_ref()
+                        .and_then(|e| e.split('@').next().map(str::to_string))
+                })
+                .unwrap_or_else(|| "user".into())
+                .chars()
+                .filter(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'))
+                .collect::<String>()
+                .trim_matches(|ch: char| !ch.is_ascii_alphanumeric())
+                .to_string();
+            let base = if valid_username(&base) {
+                base
+            } else {
+                format!("user{}", crypto::random_alnum(6).to_lowercase())
+            };
+            let mut user = None;
+            for i in 0..20 {
+                let candidate = if i == 0 {
+                    base.clone()
+                } else {
+                    format!("{base}{i}")
+                };
+                match insert_user(
+                    app,
+                    &candidate,
+                    c.name.as_deref().unwrap_or(&candidate),
+                    false,
+                    "active",
+                )
+                .await
+                {
+                    Ok(u) => {
+                        user = Some(u);
+                        break;
+                    }
+                    Err(e) if e.status == StatusCode::BAD_REQUEST => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            let user = user.ok_or_else(|| ApiError::conflict("could not allocate a username"))?;
+            sqlx::query("INSERT INTO oidc_identities (user_id, provider, issuer, subject, created_at) VALUES (?,?,?,?,?)")
+                .bind(user.id)
+                .bind(provider)
+                .bind(&c.issuer)
+                .bind(&c.subject)
+                .bind(db::now())
+                .execute(&app.db)
+                .await?;
+            user
+        }
+    };
+    if !user.active() {
+        return Err(ApiError::forbidden_msg("Your account is blocked"));
+    }
+    let (token, methods) = complete_first_factor(app, &user, ip, ua, false).await?;
+    let target = if methods.is_empty() {
+        pending.redirect
+    } else {
+        format!(
+            "/users/sign_in?mfa=1&redirect={}",
+            percent_encoding::utf8_percent_encode(
+                &pending.redirect,
+                percent_encoding::NON_ALPHANUMERIC
+            )
+        )
+    };
+    let max_age = if methods.is_empty() {
+        super::SESSION_TTL_SECS
+    } else {
+        super::MFA_SESSION_TTL_SECS
+    };
+    Ok(with_cookie(
+        Redirect::to(&target).into_response(),
+        super::session_cookie_header(&token, max_age),
+    ))
+}

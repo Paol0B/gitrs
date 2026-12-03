@@ -1,0 +1,53 @@
+[package]
+name = "gitrs"
+version = "1.0.2"
+edition = "2024"
+license = "GPL-3.0-or-later"
+description = "Self-hosted GitLab-style git provider for personal use"
+rust-version = "1.95"
+
+[dependencies]
+axum = { version = "0.8.9", features = ["multipart"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "net", "fs", "io-util", "signal", "sync", "time"] }
+tower-http = { version = "0.7.1", features = ["decompression-gzip", "set-header", "limit"] }
+tower = "0.5"
+sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
+gix = { version = "0.91.0", default-features = false, features = ["revision", "blob-diff", "sha1", "parallel"] }
+opaque-ke = { version = "=4.0.1", features = ["ristretto255"] }
+webauthn-rs = { version = "0.6.2", features = ["conditional-ui"] }
+openidconnect = { version = "4.1.0", default-features = false }
+totp-rs = "6.0.0"
+comrak = { version = "1.2.0", default-features = false }
+serde-saphyr = "2.2.0"
+chacha20poly1305 = "0.11.0"
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
+rust-embed = "8.14.0"
+clap = { version = "4.6.10", features = ["derive", "env"] }
+tracing = "0.1.44"
+tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+toml = "0.9"
+sha2 = "0.10"
+hmac = "0.12"
+rand = "0.8"
+base64 = "0.22"
+hex = "0.4"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+futures-util = "0.3"
+tokio-util = { version = "0.7", features = ["io"] }
+bytes = "1"
+regex = "1"
+url = "2"
+percent-encoding = "2"
+http-body-util = "0.1"
+crc32fast = "1"
+glob = "0.3"
+serde_urlencoded = "0.7"
+mime_guess = "2"
+
+[profile.release]
+opt-level = "s"
+lto = "thin"
+codegen-units = 4
+strip = true

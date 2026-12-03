@@ -1,0 +1,86 @@
+pre code.hljs {
+  display: block;
+  overflow-x: auto;
+  padding: 1em
+}
+code.hljs {
+  padding: 3px 5px
+}
+/* Rider Dark: the default dark editor colors of JetBrains Rider (keywords blue, strings gold,
+   numbers pink, comments green, types purple, methods teal, fields cyan). */
+.hljs {
+  background: #262626;
+  color: #bdbdbd
+}
+.hljs-keyword,
+.hljs-literal,
+.hljs-meta .hljs-keyword,
+.hljs-selector-tag,
+.hljs-name,
+.hljs-section,
+.hljs-variable.language_ {
+  color: #6c95eb
+}
+.hljs-string,
+.hljs-regexp,
+.hljs-meta .hljs-string,
+.hljs-template-tag,
+.hljs-char.escape_,
+.hljs-addition {
+  color: #c9a26d
+}
+.hljs-number,
+.hljs-symbol,
+.hljs-bullet {
+  color: #ed94c0
+}
+.hljs-comment,
+.hljs-quote,
+.hljs-doctag {
+  color: #85c46c
+}
+.hljs-title.function_,
+.hljs-title.function_.invoke__ {
+  color: #39cc9b
+}
+.hljs-title,
+.hljs-title.class_,
+.hljs-title.class_.inherited__,
+.hljs-type,
+.hljs-built_in {
+  color: #c191ff
+}
+.hljs-variable,
+.hljs-template-variable,
+.hljs-property,
+.hljs-attr,
+.hljs-attribute,
+.hljs-selector-class,
+.hljs-selector-id {
+  color: #66c3cc
+}
+.hljs-meta,
+.hljs-selector-attr,
+.hljs-selector-pseudo {
+  color: #9b9b9b
+}
+.hljs-params,
+.hljs-subst,
+.hljs-punctuation,
+.hljs-operator {
+  color: #bdbdbd
+}
+.hljs-deletion {
+  color: #ff8080
+}
+.hljs-link {
+  color: #6c95eb;
+  text-decoration: underline
+}
+.hljs-emphasis {
+  font-style: italic
+}
+.hljs-strong,
+.hljs-section {
+  font-weight: bold
+}

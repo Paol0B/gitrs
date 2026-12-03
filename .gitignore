@@ -1,0 +1,5 @@
+/target
+/web/node_modules
+/web/dist
+/tests/e2e/node_modules
+/tests/openapi/.openapi_v3.yaml

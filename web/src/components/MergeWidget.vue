@@ -1,0 +1,172 @@
+<template>
+  <div class="gl-mb-5 gl-rounded-base gl-border-1 gl-border-solid gl-border-default">
+    <div v-if="pipeline" class="gl-flex gl-flex-wrap gl-items-center gl-gap-3 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-3">
+      <status-badge :status="pipeline.status" :to="url(`/-/pipelines/${pipeline.id}`)" />
+      <span>
+        Pipeline <router-link :to="url(`/-/pipelines/${pipeline.id}`)">#{{ pipeline.id }}</router-link>
+        {{ pipeline.status }} for <code>{{ (pipeline.sha || '').slice(0, 8) }}</code>
+      </span>
+    </div>
+
+    <div v-if="approvals" class="gl-flex gl-flex-wrap gl-items-center gl-gap-3 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-3">
+      <gl-icon :name="approvals.approved ? 'check-circle' : 'approval'" :variant="approvals.approved ? 'success' : 'subtle'" />
+      <span v-if="approvals.approvals_required">
+        {{ approvals.approvals_left ? `Requires ${approvals.approvals_left} more approval${approvals.approvals_left > 1 ? 's' : ''}.` : 'Approved.' }}
+      </span>
+      <span v-else>Approval is optional.</span>
+      <span v-if="approvedBy.length" class="gl-flex gl-items-center gl-gap-2">
+        Approved by <user-link v-for="a in approvedBy" :key="a.user.id" :user="a.user" :show-name="false" />
+      </span>
+      <div class="gl-grow"></div>
+      <gl-button v-if="approvals.user_has_approved" :loading="approving" @click="approve(false)">Revoke approval</gl-button>
+      <gl-button v-else-if="approvals.user_can_approve" variant="confirm" category="secondary" :loading="approving" @click="approve(true)">Approve</gl-button>
+    </div>
+
+    <div class="gl-px-4 gl-py-4">
+      <template v-if="mr.state === 'merged'">
+        <p class="gl-mb-0 gl-flex gl-flex-wrap gl-items-center gl-gap-2">
+          <gl-icon name="merge" variant="info" />
+          Merged by <user-link :user="mr.merged_by || mr.merge_user" /> <time-ago :date="mr.merged_at" />
+          <template v-if="mergeSha">· commit <router-link :to="url(`/-/commit/${mergeSha}`)" class="gl-font-monospace">{{ mergeSha.slice(0, 8) }}</router-link></template>
+        </p>
+      </template>
+      <template v-else-if="mr.state === 'closed'">
+        <p class="gl-mb-0">
+          Closed<template v-if="mr.closed_by"> by <user-link :user="mr.closed_by" /></template> <time-ago :date="mr.closed_at" />
+        </p>
+      </template>
+      <template v-else>
+        <p class="gl-mb-3 gl-flex gl-items-center gl-gap-2" :class="mergeable ? 'gl-text-success' : ''">
+          <gl-loading-icon v-if="checking" size="sm" />
+          <gl-icon v-else :name="mergeable ? 'check-circle' : 'warning'" :variant="mergeable ? 'success' : 'warning'" />
+          {{ statusText }}
+        </p>
+        <template v-if="canMerge">
+          <div class="gl-mb-3 gl-flex gl-flex-wrap gl-gap-4">
+            <gl-form-checkbox v-model="removeSource">Delete source branch</gl-form-checkbox>
+            <gl-form-checkbox v-if="project.squash_option !== 'never'" v-model="squash" :disabled="project.squash_option === 'always'">
+              Squash commits
+            </gl-form-checkbox>
+            <gl-form-checkbox v-if="project.merge_method !== 'ff'" v-model="editMessage">Edit merge commit message</gl-form-checkbox>
+          </div>
+          <gl-form-textarea v-if="editMessage && project.merge_method !== 'ff'" v-model="message" rows="5" class="gl-mb-3 gl-font-monospace" aria-label="Merge commit message" />
+          <p v-if="project.merge_method === 'ff'" class="gl-text-sm gl-text-subtle">Fast-forward merge without a merge commit.</p>
+          <gl-button variant="confirm" :disabled="!mergeable" :loading="merging" @click="merge">Merge</gl-button>
+        </template>
+        <p v-if="error" class="gl-mb-0 gl-mt-3 gl-text-danger">{{ error }}</p>
+      </template>
+    </div>
+  </div>
+</template>
+
+<script>
+import { GlButton, GlFormCheckbox, GlFormTextarea, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import { api } from '../api';
+import { projectApi, projectUrl } from '../utils';
+import StatusBadge from './StatusBadge.vue';
+import TimeAgo from './TimeAgo.vue';
+import UserLink from './UserLink.vue';
+
+export const CHECKING = ['checking', 'unchecked', 'preparing', 'approvals_syncing'];
+const MESSAGES = {
+  mergeable: 'Ready to merge!',
+  checking: 'Checking if the merge request can be merged…',
+  unchecked: 'Checking if the merge request can be merged…',
+  preparing: 'Preparing the merge request…',
+  approvals_syncing: 'Synchronizing approvals…',
+  not_open: 'The merge request is not open.',
+  draft_status: 'Merge blocked: the merge request is a draft. Mark it as ready first.',
+  discussions_not_resolved: 'Merge blocked: all threads must be resolved.',
+  ci_must_pass: 'Merge blocked: the pipeline must succeed.',
+  ci_still_running: 'Merge blocked: the pipeline is still running.',
+  not_approved: 'Merge blocked: all required approvals must be given.',
+  conflict: 'Merge blocked: the source branch has conflicts with the target branch. Resolve them locally and push.',
+  need_rebase: 'Merge blocked: fast-forward merge is not possible. Rebase the source branch locally and push.',
+  broken_status: 'Merge blocked: the source branch cannot be merged (missing or broken).',
+  commits_status: 'Merge blocked: the source branch has no new commits.',
+  blocked_status: 'Merge blocked by another merge request.',
+  merge_request_blocked: 'Merge blocked by another merge request.',
+  requested_changes: 'Merge blocked: a reviewer requested changes.',
+};
+
+// Pipeline, approvals and merge controls of a merge request. Emits "changed" after actions.
+export default {
+  name: 'MergeWidget',
+  components: { GlButton, GlFormCheckbox, GlFormTextarea, GlIcon, GlLoadingIcon, StatusBadge, TimeAgo, UserLink },
+  props: {
+    project: { type: Object, required: true },
+    mr: { type: Object, required: true },
+    approvals: { type: Object, default: null },
+    canMerge: { type: Boolean, default: false },
+  },
+  data() {
+    const opt = this.project.squash_option;
+    return {
+      removeSource: Boolean(this.mr.force_remove_source_branch ?? this.project.remove_source_branch_after_merge),
+      squash: opt === 'always' || (opt !== 'never' && Boolean(this.mr.squash)),
+      editMessage: false,
+      message: `Merge branch '${this.mr.source_branch}' into '${this.mr.target_branch}'\n\n${this.mr.title}\n\nSee merge request ${this.mr.references ? this.mr.references.full : `!${this.mr.iid}`}`,
+      merging: false,
+      approving: false,
+      error: '',
+    };
+  },
+  computed: {
+    pipeline() {
+      return this.mr.head_pipeline || this.mr.pipeline || null;
+    },
+    approvedBy() {
+      return (this.approvals && this.approvals.approved_by) || [];
+    },
+    status() {
+      return this.mr.has_conflicts && this.mr.detailed_merge_status !== 'mergeable' ? 'conflict' : this.mr.detailed_merge_status;
+    },
+    checking() {
+      return CHECKING.includes(this.status);
+    },
+    mergeable() {
+      return this.status === 'mergeable';
+    },
+    statusText() {
+      return MESSAGES[this.status] || `Merge blocked (${this.status}).`;
+    },
+    mergeSha() {
+      return this.mr.merge_commit_sha || this.mr.squash_commit_sha || null;
+    },
+    base() {
+      return projectApi(this.project, `/merge_requests/${this.mr.iid}`);
+    },
+  },
+  methods: {
+    url(s) {
+      return projectUrl(this.project, s);
+    },
+    async approve(yes) {
+      this.approving = true;
+      this.error = '';
+      try {
+        await api.post(`${this.base}/${yes ? 'approve' : 'unapprove'}`);
+        this.$emit('changed');
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.approving = false;
+      }
+    },
+    async merge() {
+      this.merging = true;
+      this.error = '';
+      const body = { should_remove_source_branch: this.removeSource, squash: this.project.squash_option === 'never' ? false : this.squash };
+      if (this.editMessage && this.project.merge_method !== 'ff') body.merge_commit_message = this.message;
+      try {
+        await api.put(`${this.base}/merge`, body);
+        this.$emit('changed');
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.merging = false;
+      }
+    },
+  },
+};
+</script>

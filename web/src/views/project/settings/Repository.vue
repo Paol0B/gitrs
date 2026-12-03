@@ -1,0 +1,103 @@
+<template>
+  <div>
+    <h1 class="gl-mt-0 gl-text-size-h1">Protected branches</h1>
+    <p class="gl-text-subtle">
+      Protected branches limit who can push and merge, and forbid force pushes unless allowed. Wildcards like <code>release/*</code> are supported.
+    </p>
+    <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
+    <div class="gl-mb-5 gl-flex gl-flex-wrap gl-items-end gl-gap-3 gl-rounded-base gl-border-1 gl-border-solid gl-border-default gl-p-4">
+      <gl-form-group label="Branch or wildcard" label-for="pb-name" class="gl-mb-0">
+        <gl-form-input id="pb-name" v-model="form.name" list="pb-branches" placeholder="main" autocomplete="off" />
+        <datalist id="pb-branches"><option v-for="b in branches" :key="b" :value="b"></option></datalist>
+      </gl-form-group>
+      <gl-form-group label="Allowed to merge" label-for="pb-merge" class="gl-mb-0">
+        <gl-form-select id="pb-merge" v-model="form.merge_access_level" :options="levels" />
+      </gl-form-group>
+      <gl-form-group label="Allowed to push" label-for="pb-push" class="gl-mb-0">
+        <gl-form-select id="pb-push" v-model="form.push_access_level" :options="levels" />
+      </gl-form-group>
+      <gl-form-checkbox v-model="form.allow_force_push" class="gl-mb-2">Allow force push</gl-form-checkbox>
+      <gl-button variant="confirm" :disabled="!form.name.trim()" :loading="saving" @click="protect">Protect</gl-button>
+    </div>
+    <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
+    <gl-table v-else :items="protectedBranches" :fields="fields" show-empty empty-text="No protected branches." stacked="md">
+      <template #cell(name)="{ item }"><code>{{ item.name }}</code></template>
+      <template #cell(merge)="{ item }">{{ describe(item.merge_access_levels) }}</template>
+      <template #cell(push)="{ item }">{{ describe(item.push_access_levels) }}</template>
+      <template #cell(force)="{ item }">{{ item.allow_force_push ? 'Allowed' : 'Not allowed' }}</template>
+      <template #cell(actions)="{ item }">
+        <gl-button size="small" variant="danger" category="secondary" @click="unprotect(item)">Unprotect</gl-button>
+      </template>
+    </gl-table>
+  </div>
+</template>
+
+<script>
+import { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable } from '@gitlab/ui';
+import { api } from '../../../api';
+import { confirmAction } from '../../../confirm';
+import { refNames } from '../../../refs';
+import { ACCESS_NAMES, projectApi } from '../../../utils';
+
+export default {
+  name: 'ProjectSettingsRepository',
+  components: { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable },
+  props: { project: { type: Object, required: true } },
+  data: () => ({
+    protectedBranches: [], branches: [], loading: true, saving: false, error: '',
+    form: { name: '', merge_access_level: 40, push_access_level: 40, allow_force_push: false },
+    levels: [
+      { value: 40, text: 'Maintainers' },
+      { value: 30, text: 'Developers + Maintainers' },
+      { value: 0, text: 'No one' },
+    ],
+    fields: [
+      { key: 'name', label: 'Branch' },
+      { key: 'merge', label: 'Allowed to merge' },
+      { key: 'push', label: 'Allowed to push' },
+      { key: 'force', label: 'Force push' },
+      { key: 'actions', label: '', tdClass: 'gl-text-right' },
+    ],
+  }),
+  created() {
+    this.load();
+    refNames(this.project).then((r) => { this.branches = r.branches; }).catch(() => {});
+  },
+  methods: {
+    describe(levels) {
+      return (levels || []).map((l) => l.access_level_description || ACCESS_NAMES[l.access_level]).join(', ') || '—';
+    },
+    async load() {
+      this.loading = true;
+      try {
+        this.protectedBranches = await api.all(projectApi(this.project, '/protected_branches'));
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.loading = false;
+      }
+    },
+    async protect() {
+      this.saving = true;
+      try {
+        await api.post(projectApi(this.project, '/protected_branches'), { ...this.form, name: this.form.name.trim() });
+        this.form.name = '';
+        await this.load();
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.saving = false;
+      }
+    },
+    async unprotect(pb) {
+      if (!(await confirmAction({ title: 'Unprotect branch', body: `Remove protection from "${pb.name}"? Developers will be able to push and force push to it.`, ok: 'Unprotect' }))) return;
+      try {
+        await api.del(projectApi(this.project, `/protected_branches/${encodeURIComponent(pb.name)}`));
+        await this.load();
+      } catch (e) {
+        this.error = e.message;
+      }
+    },
+  },
+};
+</script>
