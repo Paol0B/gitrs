@@ -3,7 +3,7 @@ name = "gitrs"
 version = "1.0.2"
 edition = "2024"
 license = "GPL-3.0-or-later"
-description = "Self-hosted GitLab-style git provider for personal use"
+description = "Self-hosted git provider compatible with the GitLab API, for personal use"
 rust-version = "1.95"
 
 [dependencies]

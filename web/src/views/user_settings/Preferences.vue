@@ -156,7 +156,7 @@ export default {
   computed: {
     themeGroups() {
       return [
-        { title: 'GitLab themes', themes: NAV_THEMES.filter((t) => t.group === 'gitlab') },
+        { title: 'Standard themes', themes: NAV_THEMES.filter((t) => t.group === 'gitlab') },
         { title: 'More themes', themes: NAV_THEMES.filter((t) => !t.group) },
         { title: 'Your own', themes: NAV_THEMES.filter((t) => t.group === 'custom') },
       ];

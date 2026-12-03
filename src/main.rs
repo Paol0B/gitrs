@@ -33,7 +33,7 @@ pub const REVISION: &str = env!("CARGO_PKG_VERSION");
 #[command(
     name = "gitrs",
     version,
-    about = "Self-hosted GitLab-style git provider"
+    about = "Self-hosted git provider compatible with the GitLab API"
 )]
 struct Cli {
     /// Path of the TOML configuration file (default: $GITRS_CONFIG, else environment only).

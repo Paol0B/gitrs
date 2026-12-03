@@ -98,7 +98,7 @@ export default {
   methods: {
     providerIcon(p) {
       const n = `${p.name} ${p.label || ''}`.toLowerCase();
-      return ['github', 'google', 'bitbucket'].find((k) => n.includes(k)) || (n.includes('gitlab') ? 'tanuki' : 'key');
+      return ['github', 'google', 'bitbucket'].find((k) => n.includes(k)) || 'key';
     },
     async finish() {
       await loadSession();

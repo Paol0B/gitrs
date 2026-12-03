@@ -5,9 +5,13 @@
 <h1 align="center">gitrs</h1>
 
 <p align="center">
-  <b>Your own GitLab-style forge in a single 23 MB binary.</b><br>
+  <b>Your own forge, compatible with GitLab&trade;, in a single 23 MB binary.</b><br>
   Git hosting, merge requests, issues and CI for homelabs and small teams.<br>
   It speaks the GitLab API, works with <code>glab</code> and the official <code>gitlab-runner</code>, and is at home on a Raspberry Pi.
+</p>
+
+<p align="center">
+  <sub>GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions. gitrs is an independent project, not affiliated with, endorsed, sponsored or approved by GitLab Inc.</sub>
 </p>
 
 <p align="center">
@@ -235,5 +239,5 @@ The `release` GitHub Action does the same on demand, but QEMU makes it slow, so 
 
 ## License
 
-GPL-3.0-or-later, see [LICENSE](LICENSE). gitrs is an independent project, not affiliated with or endorsed by GitLab Inc.;
-"GitLab" is a trademark of GitLab Inc.
+GPL-3.0-or-later, see [LICENSE](LICENSE). gitrs is an independent project, not affiliated with, endorsed, sponsored or approved by GitLab Inc.
+GITLAB is a trademark of GitLab Inc. in the United States and other countries and regions.
