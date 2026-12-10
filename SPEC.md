@@ -1,6 +1,6 @@
 # gitrs — Specifica tecnica
 
-Stato: 1.0 · 2026-12-02
+Stato: 1.0.3 · 2026-12-10 (evoluzioni in `SPEC-EVOLUTIVA.md`)
 
 ## 1. Obiettivo
 
@@ -24,24 +24,38 @@ Principi, in ordine di priorità:
 ### 2.1 Dentro la v1
 
 - Hosting repository via HTTPS (smart HTTP), navigazione codice, commit, diff, blame, confronto.
-- Utenti, progetti sotto namespace utente, membri con ruoli, branch protetti.
-- Issue con label, milestone, assegnatari, commenti.
-- Merge request con diff, commenti inline, discussioni risolvibili, approvazioni, merge.
+- Utenti, progetti sotto namespace utente e, dalla 2.0, gruppi e sottogruppi (fino a 8 livelli);
+  membri con ruoli, branch protetti.
+- Issue con label (anche scoped e prioritarie), milestone, assegnatari, commenti in thread, reazioni,
+  issue collegate, task cliccabili, quick action, template, cronologia della descrizione, board
+  Kanban, filtri con negazione (dalla 1.1).
+- Merge request con diff, commenti inline, discussioni risolvibili, approvazioni, merge. Dalla 1.3:
+  suggerimenti applicabili, review in bozza con esito, risoluzione dei conflitti in UI, rebase,
+  cherry-pick e revert lato server (senza working copy), auto-merge, pipeline di MR, regole di
+  approvazione e CODEOWNERS.
 - CI/CD con `gitlab-runner` e un sottoinsieme dichiarato di `.gitlab-ci.yml`.
 - Release legate a tag, con note e file allegati.
-- Webhook di progetto, lista todo in-app, ricerca base (progetti, issue, MR per titolo).
+- Webhook di progetto, lista todo in-app (con posticipo, todo manuali, `build_failed`,
+  `unmergeable`), ricerca base (progetti, issue, MR per titolo).
 - API compatibile con un sottoinsieme della GitLab REST API v4.
 - Autenticazione: OPAQUE, passkey/WebAuthn, TOTP, login OIDC esterno, token personali.
+- Identità (dalla 1.2): più email di commit (confermate via OIDC, dall'amministratore o
+  automaticamente), commit firmati SSH/GPG verificati nel processo, stato e profilo utente.
+- Codice (dalla 1.4): ricerca nel codice e nei commit di un progetto (`git grep` / `git log` a
+  richiesta), ultimo commit per voce dell'albero, grafo dei commit, contributori, fork con MR tra
+  progetti, Git LFS (batch API, trasferimento `basic`), mirror push e pull via HTTPS.
+- CI/CD (dalla 1.5): pipeline pianificate, report JUnit, copertura, browser degli artefatti,
+  environment e deploy, pipeline figlie e multi-progetto, `parallel`/`matrix`, `rules:changes` ed
+  `exists`, `include` da progetto e remoto, `!reference`, runner di progetto.
+- Piattaforma (dalla 2.0): gruppi e sottogruppi con membri, label, milestone, variabili CI e runner
+  ereditati; wiki di progetto (anche via git); snippet personali e di progetto.
 
 ### 2.2 Fuori dalla v1
 
-SSH · gruppi e sottogruppi · fork e MR tra progetti · email (notifiche e reset) · container e
-package registry · Git LFS · mirror · wiki · pages · snippet · ricerca nel codice · editor web ·
+SSH · email (notifiche e reset) · pages ·
 GraphQL · gitrs come provider OAuth2 · PostgreSQL · alta affidabilità e clustering · TLS/ACME
-integrato · board, epic, time tracking · pipeline di MR, pipeline pianificate, pipeline figlie ·
-runner di progetto · risoluzione conflitti in UI · rebase lato server · import da altri provider ·
-metriche Prometheus · traduzioni (UI solo in inglese) · ultimo commit per ogni file nella vista
-albero · migrazione a Vue 3.
+integrato · epic, time tracking · import da altri provider ·
+metriche Prometheus · traduzioni (UI solo in inglese) · migrazione a Vue 3.
 
 ## 3. Decisioni prese
 
@@ -57,7 +71,7 @@ albero · migrazione a Vue 3.
 | Password | OPAQUE (RFC 9807) | Il server non vede né conserva la password |
 | Altri fattori | OIDC esterno, TOTP, passkey/WebAuthn | Richiesti |
 | SSH | Assente | Meno codice e meno superficie d'attacco |
-| Namespace | Solo utenti (`/utente/progetto`) | Il più semplice |
+| Namespace | Utenti e, dalla 2.0, gruppi annidati (`/gruppo/sottogruppo/progetto`); gli URL `/utente/progetto` restano validi | Richiesto dalla 2.0; i namespace utente non cambiano |
 | Email | Assenti | Nessun SMTP; reset tramite link dell'amministratore |
 | Licenza | GPL-3.0-or-later | Copyleft come il kernel Linux, ma compatibile con le dipendenze Apache-2.0 |
 
@@ -87,7 +101,7 @@ Versioni e licenze lette da crates.io e npm il 2026-12-02.
 | HTTP server | `axum`, `tokio`, `tower-http` | 0.8.9, 1.54.1, 0.7.1 | MIT |
 | Database | `sqlx` (driver SQLite, pool, migrazioni) | 0.9.1 | MIT OR Apache-2.0 |
 | Git, lettura | `gix` | 0.91.0 | MIT OR Apache-2.0 |
-| Git, trasporto e merge | binario `git` ≥ 2.38 | — | GPL-2.0, processo separato |
+| Git, trasporto e merge | binario `git` ≥ 2.40 | — | GPL-2.0, processo separato |
 | OPAQUE, server | `opaque-ke` | 4.0.1 | Apache-2.0 OR MIT |
 | OPAQUE, browser | `@serenity-kit/opaque` (WASM dello stesso `opaque-ke` 4.0) | 1.1.0 | MIT |
 | WebAuthn | `webauthn-rs` | 0.6.2 | MPL-2.0 |
@@ -95,6 +109,8 @@ Versioni e licenze lette da crates.io e npm il 2026-12-02.
 | TOTP | `totp-rs` | 6.0.0 | MIT |
 | Markdown | `comrak` (GFM) | 1.2.0 | BSD-2-Clause |
 | YAML per la CI | `serde-saphyr` | 2.2.0 | MIT OR Apache-2.0 |
+| Pianificazioni CI (1.5) | `croner` (cron), `jiff` (fusi IANA, database tz incorporato) | 5.0.1, 1.1.0 | MIT; Unlicense OR MIT |
+| Report JUnit e artefatti (1.5) | `quick-xml`, `zip`, `flate2` | 0.42.0, 9.9.0, 1.1.11 | MIT; MIT; MIT OR Apache-2.0 |
 | Cifratura a riposo | `chacha20poly1305` | 0.11.0 | Apache-2.0 OR MIT |
 | HTTP client (webhook, OIDC) | `reqwest` con `rustls` e backend di default `aws-lc-rs` | 0.13.5, 0.23.46 | MIT OR Apache-2.0; `aws-lc-sys` in parte Apache-2.0 |
 | Asset incorporati | `rust-embed` | 8.14.0 | MIT |
@@ -103,6 +119,10 @@ Versioni e licenze lette da crates.io e npm il 2026-12-02.
 | UI | `vue` 2.7, `vue-router` 3, `@gitlab/ui`, `@gitlab/svgs`, Tailwind 3 | 143.1.0, 3.175.0 | MIT |
 | Build UI | `vite` + `@vitejs/plugin-vue2` | 2.3.4 | MIT |
 | Evidenziazione sintassi | `highlight.js`, nel browser | 11.12.0 | BSD-3-Clause |
+
+Per i fusi orari delle pianificazioni la specifica evolutiva indicava `chrono-tz`: è stato
+sostituito da `jiff` perché l'advisory RUSTSEC-2026-0555 segnala `chrono-tz` come non più
+mantenuto (`cargo deny` lo rifiuta).
 
 `serde-saphyr` espande le merge key `<<` e ha limiti configurabili (`Budget`) contro l'esaurimento
 di risorse: serve perché `.gitlab-ci.yml` è input non fidato. Scartati: `serde_yaml` (deprecato,
@@ -136,15 +156,18 @@ Entità principali:
 
 | Entità | Note |
 |---|---|
-| `user` | Username (= namespace), flag admin, stato |
+| `user` | Username, flag admin, stato |
+| `namespace` | Utente o gruppo (2.0): path, path completo, genitore, `traversal` (gli id dalla radice) |
+| `group_member` | Ruolo in un gruppo, ereditato dai progetti e sottogruppi sottostanti |
 | `opaque_record`, `webauthn_credential`, `totp_secret`, `recovery_code`, `oidc_identity` | Credenziali, una riga per metodo |
 | `session`, `access_token`, `enrollment_link` | Solo hash SHA-256 del segreto |
-| `project` | Id numerico, proprietario, path, visibilità (`private`, `internal`, `public`), impostazioni merge |
+| `project` | Id numerico, namespace, path, visibilità (`private`, `internal`, `public`), impostazioni merge |
 | `project_member` | `access_level` 10/20/30/40 come GitLab |
 | `protected_branch` | Nome o glob, livello push, livello merge, force push |
 | `issue`, `merge_request` | `iid` progressivo per progetto, come GitLab |
 | `note`, `discussion` | Commenti su issue, MR e commit; posizione nel diff per i commenti inline; note di sistema |
-| `label`, `milestone`, `approval`, `todo` | A livello di progetto |
+| `label`, `milestone`, `approval`, `todo` | A livello di progetto; label e milestone anche di gruppo (2.0) |
+| `snippet`, `snippet_file` | Snippet personali e di progetto, file nel database (2.0) |
 | `pipeline`, `job`, `job_artifact`, `runner`, `ci_variable` | CI/CD |
 | `release`, `release_link` | Release e file allegati |
 | `webhook`, `webhook_delivery` | Configurazione e storico consegne |
@@ -185,9 +208,10 @@ Tutti i comandi e le opzioni di questa sezione sono stati provati con git 2.53.
   | Archivi zip e tar.gz di un ref | `git archive`, in streaming |
   | Trasporto e manutenzione | `git upload-pack`, `git receive-pack`, `git maintenance run --auto` |
 
-- **Merge.** `git merge-tree --write-tree` (git ≥ 2.38) stampa l'albero risultante ed esce con 0,
+- **Merge.** `git merge-tree --write-tree` (git ≥ 2.40, per `--merge-base`) stampa l'albero risultante ed esce con 0,
   oppure esce con 1 ed elenca i file in conflitto. Seguono `commit-tree` e `update-ref`: nessuna
-  working copy. Metodi: merge commit, squash, fast-forward.
+  working copy. Metodi: merge commit, squash, fast-forward, merge commit con sorgente aggiornato
+  (`rebase_merge`). Rebase, cherry-pick e revert usano `--merge-base` (vedi `SPEC-EVOLUTIVA.md`).
 - **Ref delle MR.** `refs/merge-requests/<iid>/head` resta aggiornato, così la MR è scaricabile e
   i commit sopravvivono alla cancellazione del branch sorgente.
 - **Manutenzione.** `git maintenance run --auto` accodato dopo i push.
@@ -253,7 +277,12 @@ Conseguenze da accettare:
 ## 9. Autorizzazione
 
 Visibilità del progetto: `private` (solo membri), `internal` (ogni utente autenticato), `public`
-(anche anonimi). Il proprietario del namespace è Owner; gli altri utenti entrano come membri.
+(anche anonimi). Il proprietario di un namespace utente è Owner dei suoi progetti; gli altri utenti
+entrano come membri. Dalla 2.0 il ruolo su un progetto è il massimo tra quello diretto e quelli sui
+gruppi che lo contengono; la visibilità di un progetto o sottogruppo non supera quella del gruppo
+genitore. Un gruppo di primo livello lo crea ogni utente o solo un amministratore
+(`groups.creation`); un sottogruppo un Maintainer del genitore; un progetto in un gruppo un
+Maintainer di quel gruppo.
 
 | Azione | Guest 10 | Reporter 20 | Developer 30 | Maintainer 40 | Owner 50 |
 |---|---|---|---|---|---|
@@ -277,11 +306,15 @@ amministratori gestiscono utenti, runner e impostazioni d'istanza.
 - Prefisso `/api/v4`, stessi path, parametri e nomi di campo di GitLab per le risorse implementate.
 - Autenticazione con header `PRIVATE-TOKEN`, `Authorization: Bearer`, oppure cookie di sessione
   più token CSRF (usato dal frontend).
-- `:id` di progetto accetta l'id numerico o il path codificato (`utente%2Fprogetto`).
+- `:id` di progetto accetta l'id numerico o il path codificato (`utente%2Fprogetto`,
+  `gruppo%2Fsottogruppo%2Fprogetto`); `:id` di gruppo l'id o il path completo codificato.
 - Paginazione a offset con `page`, `per_page` (massimo 100) e header `X-Total`, `X-Page`,
   `X-Per-Page`, `X-Next-Page`, `Link`.
 - Errori nel formato GitLab (`{"message": …}`), date ISO 8601 UTC.
 - Endpoint non implementati: 404. Campi non supportati: assenti o `null`.
+- Un solo campo in più rispetto a GitLab: `author` e `committer` (utente o `null`) nell'oggetto
+  commit, trovati per `public_email` o per l'indirizzo `<utente>@users.noreply.<host>` con una
+  query per pagina. I client GitLab lo ignorano.
 - Niente GraphQL: i comandi dei client che lo richiedono non funzionano.
 - Il frontend usa la stessa API v4. Gli endpoint che GitLab non ha (OPAQUE, cerimonie WebAuthn,
   sessione) stanno sotto `/-/` e non sono un'API pubblica.
@@ -291,17 +324,19 @@ amministratori gestiscono utenti, runner e impostazioni d'istanza.
 | Gruppo | Copertura |
 |---|---|
 | Istanza | `version`, `markdown`, `search` (scope `projects`, `issues`, `merge_requests`) |
-| Utenti | `user`, `users`, token personali propri |
+| Utenti | `user`, `users`, token personali propri, email, chiavi SSH di firma e GPG, stato |
 | Progetti | CRUD, membri, branch protetti, variabili, webhook, `initialize_with_readme` |
-| Repository | Branch, tag, commit, albero, file (lettura), blame, confronto, archivio |
-| Issue | CRUD, note, label, milestone |
-| Merge request | CRUD, modifiche/diff, commit, note, discussioni, approvazioni, merge, pipeline |
+| Repository | Branch, tag, commit, albero, file (lettura, anche contenuto LFS), blame, confronto, archivio, contributori, ricerca di progetto (`blobs`, `commits`, `issues`, `merge_requests`), fork, mirror |
+| Issue | CRUD, note, discussioni, label, milestone, reazioni, link tra issue, MR correlate, riordino, statistiche, template, board |
+| Merge request | CRUD, modifiche/diff, commit, note, discussioni, approvazioni, merge, pipeline (anche di MR), bozze di review, revisori, suggerimenti, rebase, auto-merge, regole di approvazione |
 | CI | Pipeline (lista, dettaglio, crea, annulla, riprova), job (log, artefatti, riprova, annulla, avvio manuale), stati dei commit |
 | Runner | Gestione per admin; API interna del runner (§11.3) |
 | Release | CRUD, link ai file |
-| Todo | Lista, segna come fatto |
+| Todo | Lista, segna come fatto, todo manuale su issue e MR |
+| Gruppi (2.0) | CRUD, sottogruppi, progetti, membri, label, milestone, variabili CI, runner, issue e MR aggregate, trasferimento di progetti |
+| Wiki e snippet (2.0) | Pagine wiki (CRUD, allegati), snippet personali e di progetto con più file |
 
-`namespaces` restituisce solo namespace utente. Gli endpoint `groups` non esistono. L'elenco
+`namespaces` restituisce il namespace dell'utente e i gruppi di cui è membro. L'elenco
 completo degli endpoint è nell'Appendice A. La gestione degli utenti da parte
 dell'amministratore e la creazione dei token personali passano dall'interfaccia (endpoint
 interni), non dall'API v4.
@@ -311,8 +346,12 @@ interni), non dall'API v4.
 ### 11.1 Issue
 
 Titolo, descrizione markdown, stato aperto/chiuso, label, milestone, assegnatari, scadenza,
-commenti, note di sistema per i cambi di stato. Riferimenti `#iid`, `!iid`, `@utente` resi come
-link. Menzioni e assegnazioni generano un todo.
+commenti, note di sistema per i cambi di stato (rese come markdown). Riferimenti `#iid`, `!iid`,
+`~label`, `%milestone`, `@utente` resi come link. Menzioni e assegnazioni generano un todo, anche
+verso sé stessi; modificare un testo notifica solo le menzioni aggiunte; agire su una issue risolve
+i propri todo su di essa. Una modifica valida tutti i campi prima di scrivere e scrive in una sola
+transazione. Nomi di label con virgole, `None`, `Any` o solo cifre sono rifiutati; un `order_by`
+sconosciuto risponde 400.
 
 ### 11.2 Merge request
 
@@ -336,7 +375,10 @@ link. Menzioni e assegnazioni generano un todo.
 manuale da UI o API, crea una pipeline. Il server analizza il file, crea i job e li assegna ai
 runner. I job non girano mai nel processo gitrs.
 
-**Runner.** Solo runner d'istanza, creati dall'amministratore, selezionati tramite `tags`. Si usa
+**Runner.** Runner d'istanza, creati dall'amministratore, e dalla 1.5 runner di progetto, creati da
+un Maintainer (`POST /user/runners` con `runner_type=project_type`) e abilitabili su altri suoi
+progetti (`P/runners`): prendono solo i job dei loro progetti. Un progetto con
+`shared_runners_enabled = false` non dà job ai runner d'istanza. La scelta avviene tramite `tags`. Si usa
 il `gitlab-runner` ufficiale 19.6.x con il flusso a token di autenticazione. Il contratto che
 segue è letto dal sorgente del runner v19.6.1 (`network/gitlab.go`, `common/network.go`,
 `common/spec/spec.go`).
@@ -370,7 +412,7 @@ Corpo della risposta 201 di `jobs/request`:
 | `variables[]` | `key`, `value`, `public`, `masked`, `file`, `raw` |
 | `steps[]` | Due step: `script` (con `before_script` concatenato in testa) e `after_script`; ciascuno con `script[]`, `timeout`, `when`, `allow_failure` |
 | `image`, `services[]` | `name`, `alias`, `entrypoint`, `command`, `variables` |
-| `artifacts[]` | `name`, `paths`, `when`, `expire_in`, `artifact_type` = `archive`, `artifact_format` = `zip`, `untracked` = `false`, `exclude` vuoto |
+| `artifacts[]` | `name`, `paths`, `when`, `expire_in`, `artifact_type` = `archive`, `artifact_format` = `zip`, `untracked` = `false`, `exclude` vuoto; con `reports:junit` un secondo elemento `artifact_type` = `junit`, `artifact_format` = `gzip`, `when` = `always` |
 | `cache[]` | `key`, `paths`, `policy`, `when`, `untracked`, `fallback_keys` |
 | `dependencies[]` | `id`, `token`, `name`, `artifacts_file.filename`, `artifacts_file.size` |
 | `features` | `trace_sections` = `true`, `token_mask_prefixes`, `failure_reasons` |
@@ -380,16 +422,42 @@ Corpo della risposta 201 di `jobs/request`:
 
 | Livello | Parole chiave |
 |---|---|
-| Globale | `stages`, `variables`, `default`, `workflow:rules`, `include:local` |
-| Job | `stage`, `image`, `services`, `script`, `before_script`, `after_script`, `variables`, `tags`, `when`, `allow_failure`, `needs`, `dependencies`, `timeout`, `retry` (intero), `extends` |
-| `rules` | `if` e `when`. Espressioni: `==`, `!=`, `=~`, `!~`, `&&`, `||`, parentesi, variabili, stringhe, regex, `null` |
-| `artifacts` | `paths`, `name`, `when`, `expire_in` |
+| Globale | `stages`, `variables`, `default`, `workflow:rules`, `include` (`local`; dalla 1.5 `project` + `file` + `ref`, che richiede Reporter sul progetto, e `remote`: solo HTTPS, 1 MiB, 10 s, regole di rete dei webhook; al più 50 inclusioni e 10 livelli) |
+| Job | `stage`, `image`, `services`, `script`, `before_script`, `after_script`, `variables`, `tags`, `when`, `allow_failure`, `needs`, `dependencies`, `timeout`, `retry` (intero), `extends`; dalla 1.5 `coverage`, `environment`, `parallel` (N fino a 200, o `matrix`), `trigger` |
+| `rules` | `if`, `when`; dalla 1.5 `changes` (`paths`, `compare_to`: confronta il push, o la base della MR; su un branch nuovo vale vero), `exists` (al più 10.000 path), `variables`, `allow_failure` (non in `workflow`). Espressioni: `==`, `!=`, `=~`, `!~`, `&&`, `||`, parentesi, variabili, stringhe, regex, `null` |
+| `artifacts` | `paths`, `name`, `when`, `expire_in`; dalla 1.5 `reports:junit` |
 | `cache` | Passata al runner così com'è (la cache è locale al runner) |
-| YAML | Ancore, alias, merge key `<<`, job nascosti `.nome` |
+| YAML | Ancore, alias, merge key `<<`, job nascosti `.nome`; dalla 1.5 `!reference [job, chiave]`, risolto dopo le inclusioni fino a 10 livelli |
 
-Non supportati: `include` remoto / template / da altro progetto, `trigger`, `parallel` e matrici,
-`environment`, `only` / `except`, `rules:changes` e `rules:exists`, `!reference`,
-`artifacts:reports`, `release`, `pages`, `secrets`, `id_tokens`, `resource_group`.
+Non supportati: `include:template`, `include:component`, `include:artifact` fuori da `trigger`,
+`only` / `except`, gli altri `artifacts:reports`, `release`, `pages`, `secrets`, `id_tokens`,
+`resource_group`, ogni altro tag YAML.
+
+**Trigger (1.5).** Un job con `trigger` non va mai a un runner: quando sarebbe accodato passa a
+`running` e un job della coda crea la pipeline a valle, a nome di chi ha avviato quella a monte.
+Pipeline figlie (`include` locale, da progetto, o da artefatto di un job della stessa pipeline;
+un `include` da artefatto deve essere l'unico) con sorgente `parent_pipeline`; pipeline di altri
+progetti (`project`, `branch`, di default il branch di default) con sorgente `pipeline`, solo se
+l'utente può fare push su quel branch. `strategy: depend` fa prendere al job lo stato finale della
+pipeline a valle; senza, il job riesce appena questa è creata. `forward`: `yaml_variables` (di
+default sì) e `pipeline_variables` (di default no). La catena di pipeline a monte è lunga al più 2:
+vale per le figlie e ferma anche i cicli tra progetti. Come su GitLab, i trigger non compaiono in
+`P/jobs` e `P/pipelines/:id/jobs` ma in `P/pipelines/:id/bridges`, con `downstream_pipeline`
+(nascosta se il progetto a valle è privato).
+
+**Environment e deploy (1.5).** Un job con `environment` (azione `start`) crea all'avvio della
+pipeline l'ambiente, se nuovo, e un deployment che segue lo stato del job; un deploy riuscito rende
+l'ambiente `available`, aggiorna l'URL e fissa `auto_stop_at` da `auto_stop_in`. Lo stop esegue il
+job `on_stop` dell'ultimo deploy riuscito (avviandolo se manuale, rieseguendolo se già finito) e
+lascia l'ambiente `stopping` finché il job non termina; senza `on_stop`, o con `force`, l'ambiente
+è subito `stopped`. Eliminare un branch ferma gli ambienti il cui ultimo deploy viene da lì;
+`auto_stop_at` scaduto ferma l'ambiente dalla manutenzione periodica. Un ambiente si elimina solo
+da fermo. Lo slug è unico nel progetto (suffisso numerico in caso di conflitto).
+
+**Pianificazioni (1.5).** Cron a 5 campi (`croner`) nel fuso IANA scelto (`jiff`). Ogni
+pianificazione attiva ha un job nella coda persistita all'ora del prossimo avvio; la pipeline nasce
+con sorgente `schedule` a nome del proprietario, con le variabili della pianificazione cifrate a
+riposo. Se il proprietario non può più avviare pipeline sul ref, la pianificazione si disattiva.
 
 **Una parola chiave sconosciuta o non supportata fa fallire la creazione della pipeline con un
 errore che la nomina.** Mai ignorarla: un file accettato si comporta come su GitLab.
@@ -398,7 +466,11 @@ errore che la nomina.** Mai ignorarla: un file accettato si comporta come su Git
 predefinite: `CI`, `CI_COMMIT_SHA`, `CI_COMMIT_REF_NAME`, `CI_COMMIT_BRANCH`, `CI_COMMIT_TAG`,
 `CI_DEFAULT_BRANCH`, `CI_PROJECT_ID`, `CI_PROJECT_PATH`, `CI_PROJECT_URL`, `CI_REPOSITORY_URL`,
 `CI_PIPELINE_ID`, `CI_PIPELINE_SOURCE`, `CI_JOB_ID`, `CI_JOB_NAME`, `CI_JOB_STAGE`,
-`CI_JOB_TOKEN`, `CI_SERVER_URL`.
+`CI_JOB_TOKEN`, `CI_SERVER_URL`. Dalla 1.5 anche `CI_COMMIT_REF_SLUG`, `CI_COMMIT_SHORT_SHA`,
+`CI_COMMIT_BEFORE_SHA`, `CI_COMMIT_TITLE`, `CI_COMMIT_MESSAGE`, `CI_PROJECT_NAME`,
+`CI_PROJECT_NAMESPACE`, `CI_PIPELINE_IID`, `CI_PIPELINE_URL`, `CI_JOB_URL`, `CI_API_V4_URL`,
+`CI_SERVER_HOST`, `CI_NODE_INDEX` e `CI_NODE_TOTAL` (job paralleli), `CI_ENVIRONMENT_NAME`,
+`_SLUG`, `_URL`, `_TIER` (job con `environment`).
 
 **Stati.** `created`, `pending`, `running`, `success`, `failed`, `canceled`, `skipped`, `manual`.
 Gli stage sono sequenziali; `needs` permette l'avvio anticipato.
@@ -407,8 +479,14 @@ Gli stage sono sequenziali; `needs` permette l'avvio anticipato.
 intervalli. Oltre `limits.max_job_log_size` il file si chiude con una riga di avviso e i blocchi
 successivi sono accettati e scartati. Gli artefatti sono uno zip per job, con scadenza
 (`ci.default_artifact_expiry`) e limite di dimensione (`limits.max_artifact_size`, oltre il quale
-il caricamento riceve 413); si scaricano interi, senza navigazione interna. Un job di cui il
-runner non dà più notizie oltre il timeout è marcato fallito.
+il caricamento riceve 413). Dalla 1.5 si navigano (`P/jobs/:id/artifacts/tree`, singoli file, ultimo
+artefatto di un ref): l'indice dello zip è letto in `spawn_blocking` e ogni file è servito come
+allegato con `nosniff`, così un artefatto HTML non gira mai nell'origine di gitrs. Il report JUnit
+(gzip, al più `limits.max_junit_size`) è riassunto al caricamento; il dettaglio si rilegge a
+richiesta (`test_report`, widget della MR con fallimenti nuovi, esistenti e risolti rispetto
+all'ultima pipeline del branch di destinazione). `coverage: '/regex/'`: l'ultima corrispondenza nel
+log dà la copertura del job; quella della pipeline è la media. Un job di cui il runner non dà più
+notizie oltre il timeout è marcato fallito; un trigger che attende la sua pipeline a valle no.
 
 ### 11.4 Release
 
@@ -418,7 +496,7 @@ caricati o esterni. Gli archivi sorgente sono generati a richiesta.
 ### 11.5 Webhook
 
 Webhook di progetto per gli eventi `push`, `tag_push`, `issue`, `merge_request`, `note`,
-`pipeline`, `job`, `release`, con payload e header (`X-Gitlab-Event`, `X-Gitlab-Token`) nel
+`pipeline`, `job`, `release` e dalla 1.5 `deployment` (deploy avviato, riuscito, fallito o annullato), con payload e header (`X-Gitlab-Event`, `X-Gitlab-Token`) nel
 formato GitLab. Consegna dalla coda persistita, con ritentativi e storico. Le destinazioni
 loopback e link-local sono sempre bloccate; le reti private sono bloccate salvo
 `webhooks.allow_local_network = true`.
@@ -426,7 +504,99 @@ loopback e link-local sono sempre bloccate; le reti private sono bloccate salvo
 ### 11.6 Markdown
 
 Reso dal server con `comrak` (GFM, HTML grezzo disattivato) ed esposto da `POST /api/v4/markdown`.
-Liste di attività, tabelle, allegati caricati. Niente Mermaid né formule.
+Liste di attività, tabelle, allegati caricati. Niente Mermaid né formule. `~label` / `~"nome"` e
+`%milestone` / `%"nome"` portano alla lista issue filtrata, anche se la label non esiste.
+`@utente` e, dalla 2.0, `@gruppo` / `@gruppo/sottogruppo` sono link al path; solo gli utenti
+menzionati ricevono un todo.
+
+### 11.7 Gruppi e sottogruppi (2.0)
+
+Utenti e gruppi condividono lo spazio dei path (`namespaces`): un gruppo di primo livello non può
+chiamarsi come un utente, e valgono gli stessi nomi riservati. Un gruppo ha fino a 8 livelli; ogni
+namespace conserva in `traversal` gli id dalla radice, così i controlli sugli antenati non usano
+ricorsione. I gruppi non si spostano; rinominare il path di un gruppo rinomina quelli sottostanti.
+I progetti esistenti sono migrati nel namespace del loro proprietario mantenendo id, URL e remote.
+
+- URL: progetti `/<gruppo>/<sottogruppo>/<progetto>/-/…` e `…/<progetto>.git` (il server riscrive
+  i path git annidati prima del routing); pagine di gruppo `/groups/<path>/-/…`. Un path senza
+  `/-/` è risolto dal frontend con `GET /-/namespaces/resolve`.
+- Ruoli: il massimo tra il ruolo diretto sul progetto e quelli sui gruppi antenati; un gruppo di
+  primo livello conserva sempre almeno un Owner. Un gruppo si elimina solo vuoto (prima vanno
+  eliminati o trasferiti progetti e sottogruppi): scelta più prudente di GitLab, che elimina tutto.
+- Ereditati dai progetti sottostanti: label e milestone (usabili in issue e MR, la label del
+  progetto vince su quella di gruppo con lo stesso nome), variabili CI (quella più vicina vince),
+  runner `group_type`. Liste aggregate di issue e MR.
+- `@gruppo` in CODEOWNERS e nelle regole di approvazione indica i membri diretti Developer o
+  superiori.
+- `PUT P/transfer` sposta un progetto in un namespace dove l'utente può creare progetti; l'id e
+  quindi il repository restano gli stessi. Rifiutato se il progetto ha immagini nel container
+  registry o se il path è già occupato.
+
+### 11.8 Wiki (2.0)
+
+Repository `<project_id>.wiki.git`, creato al primo uso, clonabile e aggiornabile via HTTPS come
+`<path>.wiki.git` (lettura per chi vede il progetto, push da Developer; i push sul wiki non generano
+eventi di progetto). Pagine markdown `<slug>.md` a qualsiasi profondità; `_sidebar` è una pagina
+come le altre. Le modifiche da API sono commit fatti con l'indice temporaneo, senza working copy.
+Allegati in `uploads/<hash>/<nome>` nel repository, serviti da `/-/projects/:id/wikis/-/raw/…`
+(immagini inline, il resto come download, sempre `nosniff`). Cronologia e diff per pagina, evento
+webhook `wiki_page`, scope di ricerca `wiki_blobs`. Formati diversi da markdown: 400.
+
+### 11.9 Snippet (2.0)
+
+Personali e di progetto, visibilità `private`, `internal`, `public` (quelli di progetto non più
+visibili del progetto; i privati solo ai membri). Nel database, al più 10 file da 1 MiB: niente
+repository né clone (`http_url_to_repo` è `null`). Il contenuto si legge come testo semplice con
+`nosniff`; l'interfaccia lo evidenzia e rende i file markdown.
+
+### 11.10 Container registry (2.0)
+
+API OCI Distribution su `/v2/` dello stesso host; il nome immagine è `<host>/<path progetto>[/<nome>]`
+con al più due livelli in più, e il progetto è il prefisso più lungo che esiste. Autenticazione
+HTTP Basic, senza servizio di token JWT (docker, podman e containerd accettano la sfida Basic):
+token personale (`read_registry` per il pull, `write_registry` o `api` per il push) oppure, nei
+job, `gitlab-ci-token` con il token del job (push e pull sul proprio progetto, sola lettura altrove
+con i permessi dell'utente del job). Pull: Reporter o progetto non privato; push: Developer.
+Variabili `CI_REGISTRY`, `CI_REGISTRY_IMAGE`, `CI_REGISTRY_USER`, `CI_REGISTRY_PASSWORD` nei job.
+
+I blob sono indirizzati per digest in `/data/registry/blobs/sha256/<aa>/<hex>` e condivisi tra
+repository; i caricamenti, anche a pezzi, vanno in streaming su `/data/registry/uploads/<uuid>` (al
+più `limits.max_registry_blob_size`, oltre: 413) e il digest si verifica rileggendo il file alla
+chiusura. Il montaggio tra repository ricade sul caricamento normale. Manifest OCI (image e index)
+e Docker v2 schema 2 (manifest e manifest list), salvati byte per byte; lo schema 1 è rifiutato.
+Un manifest che resta senza tag e senza indici che lo citano (tag eliminato o spostato, come
+`:latest` a ogni push della CI) è eliminato, così i suoi layer diventano candidati alla pulizia: chi
+fa pull per digest di un'immagine non più taggata riceve 404. Un lavoro in coda, ogni ora, marca i
+blob non referenziati da alcun manifest e li elimina dopo 24 ore, con le sessioni di caricamento
+più vecchie di 24 ore. API REST: `GET P/registry/repositories`, `DELETE …/:repository_id`,
+`GET …/:repository_id/tags`, `GET, DELETE …/tags/:tag_name` (eliminazioni: Maintainer). Un progetto
+con immagini non si trasferisce. `_catalog`, referrers e l'eliminazione diretta dei blob non sono
+implementati.
+
+### 11.11 Package registry (2.0)
+
+File in `/data/packages/<project_id>/<package_file_id>`, ricevuti in streaming in un file temporaneo
+mentre se ne calcolano SHA-256 e SHA-1 (oltre `limits.max_package_size`: 413), poi rinominati; i
+download sono in streaming. Autenticazione: token personale (`api`; `read_api` basta in lettura) in
+`PRIVATE-TOKEN`, `Authorization: Bearer`, HTTP Basic, `X-NuGet-ApiKey` o token nudo in
+`Authorization` (Cargo); token di job in `JOB-TOKEN`, Basic `gitlab-ci-token:<token>` o Bearer.
+Lettura: Reporter (chiunque veda il progetto se non è privato); agli anonimi senza accesso si
+risponde 401 con sfida Basic, così i client riprovano con le credenziali. Pubblicazione: Developer
+(un job usa il ruolo del suo utente); eliminazione: Maintainer. Una versione pubblicata non si
+sovrascrive (409), tranne nei pacchetti generici (un file in più; in download vince l'ultimo);
+eliminare l'unico file di una versione npm, NuGet o Cargo elimina la versione.
+
+| Formato | Copertura |
+|---|---|
+| Generic | `PUT`, `GET P/packages/generic/:name/:version/:file` |
+| npm | Pubblicazione, packument, tarball, dist-tag, a livello di progetto e d'istanza (`/packages/npm/…`, lo scope è il namespace radice); integrità sha512 verificata |
+| NuGet v3 | Indice dei servizi, push multipart, registrazione, flat container, ricerca; id senza distinzione di maiuscole, versioni normalizzate e minuscole |
+| Cargo | Registro sparse con radice `P/packages/cargo/` (anche sotto `…/cargo/index/`): `config.json`, indice, download, pubblicazione, yank (stato `hidden`) |
+
+Con `packages.enabled = false` tutto risponde 404. Eliminare un progetto ne elimina i pacchetti.
+Non implementati: deprecate, unpublish e audit di npm, ricerca e owner di Cargo, API v2 e pacchetti
+simbolo di NuGet. Il client `dotnet` non è stato provato: il protocollo NuGet è verificato con
+`curl`.
 
 ## 12. Frontend
 
@@ -469,16 +639,24 @@ runner, impostazioni).
   | `data_dir` | `/data` | Radice dello stato |
   | `trusted_proxies` | vuoto | Proxy da cui accettare `X-Forwarded-For` |
   | `registration.open` | `false` | Iscrizione libera |
+  | `identity.auto_confirm_emails` | `false` | Email di commit confermate all'aggiunta (1.2) |
   | `oidc.<nome>.{issuer,client_id,client_secret_file,auto_create}` | — | Provider OIDC |
   | `limits.max_git_processes` | `4` | Processi git concorrenti |
   | `limits.max_push_size` | `1GiB` | Dimensione massima di un push |
   | `limits.max_artifact_size` | `100MiB` | Artefatti di un job |
   | `limits.max_upload_size` | `100MiB` | Allegati markdown e file di release |
   | `limits.max_job_log_size` | `16MiB` | Log di un job |
+  | `limits.max_junit_size` | `10MiB` | Report JUnit compresso (1.5) |
+  | `groups.creation` | `users` | Chi crea gruppi di primo livello: `users` o `admins` (2.0) |
+  | `registry.enabled`, `limits.max_registry_blob_size` | `true`, `2GiB` | Container registry su `/v2/` (2.0) |
+  | `packages.enabled`, `limits.max_package_size` | `true`, `512MiB` | Package registry (2.0) |
   | `limits.max_blob_render_size` | `1MiB` | Oltre, un file si può solo scaricare |
   | `ci.default_job_timeout` | `1h` | Timeout di un job senza `timeout` |
   | `ci.default_artifact_expiry` | `30d` | Scadenza degli artefatti senza `expire_in` |
-  | `webhooks.allow_local_network` | `false` | Webhook verso reti private |
+  | `outbound.allow_local_network` | `false` | Webhook, mirror e `include:remote` verso reti private (alias `webhooks.allow_local_network`) |
+  | `search.code_timeout` | `10s` | Durata massima di una ricerca nel codice (1.4) |
+  | `lfs.enabled`, `limits.max_lfs_object_size` | `true`, `2GiB` | Git LFS (1.4) |
+  | `mirrors.min_interval` | `30m` | Intervallo dei mirror pull (1.4) |
 
 - **Immagine Docker** multi-stage: Node (build frontend) → Rust (build binario con asset
   incorporati) → base minima con `git`. Architetture `linux/amd64` e `linux/arm64`. Utente non
@@ -576,6 +754,13 @@ della §16.
 | Albero delle dipendenze Rust | Risolto dall'indice di crates.io con le feature della §5; licenza letta per ogni crate | 495 crate, nessuna fuori elenco |
 | Entry principale di `@gitlab/ui` | File pubblicati su npm | Non importa i grafici |
 | Librerie YAML | Sorgenti e README | Come in §5 |
+| Migrazione `0012` (2.0) | Binario 2.0 avviato su una copia dei dati dell'istanza di prova 1.5 (2026-12-10) | Righe di tutte le 64 tabelle invariate, `foreign_key_check` vuoto; `/alice/demo-app`, API e `git clone` invariati |
+| Client reali dei registri (2.0) | `npm` 9.2, `cargo` 1.100, `podman`, `docker` 29.10 contro un'istanza locale | `npm publish`/`install`, `cargo publish`/`add`/build/`yank`, `podman` e `docker` push e pull (OCI, v2s2, index con attestazione). `dotnet` non eseguito: NuGet verificato con `curl` |
+| RSS a riposo (1.5) | Immagine 1.5 con 100 progetti e 1.000 issue in più, 10 minuti di inattività | 16,5 MB (picco 21,7 MB) |
+| Client reali sull'istanza 2.0 | `git`, `git-lfs`, `podman`, `npm` e `curl` in un job del runner, via HTTPS dietro nginx | Push di una pagina su `<path>.wiki.git`, poi presente nell'API; push e push LFS su `acme/tools/cli` (sottogruppo) e LFS riletto da un clone; `podman` push e pull; `npm publish`; nel job, `CI_REGISTRY_USER` e `CI_REGISTRY_PASSWORD` fanno login, pull e push sul registry. `glab` e `dotnet` assenti sull'host: verificate le chiamate API che usano, e NuGet solo con `curl` |
+| RSS a riposo (2.0) | Immagine 2.0 sui dati dell'istanza di prova con 100 progetti e 1.000 issue in più, 10 minuti di inattività | 23,2 MB |
+| Endpoint dell'Appendice A (2.0) | `tests/openapi/validate.py` contro l'istanza 2.0 dietro nginx, con un `gitlab-runner` 19.6.2 (2026-12-10) | 322 metodi su 322 chiamati; risposte conformi all'OpenAPI di GitLab 19.6 salvo le deviazioni elencate nello script, ciascuna verificata sul sorgente Grape di GitLab |
+| git nell'immagine (2.0) | `git --version` nell'immagine | 2.54.1; rebase, cherry-pick e revert eseguiti con quel binario dal controllo OpenAPI |
 
 ## Appendice A. Endpoint dell'API v4
 
@@ -584,19 +769,24 @@ Tutti i path sono relativi a `/api/v4`. `P` sta per `/projects/:id`.
 | Risorsa | Endpoint |
 |---|---|
 | Istanza | `GET /version` · `POST /markdown` · `GET /search` |
-| Utente corrente | `GET /user` · `GET /personal_access_tokens` · `GET /personal_access_tokens/self` · `DELETE /personal_access_tokens/:id` |
-| Utenti e namespace | `GET /users` · `GET /users/:id` · `GET /users/:id/projects` · `GET /namespaces` · `GET /namespaces/:id` |
+| Utente corrente | `GET /user` · `GET /personal_access_tokens` · `GET /personal_access_tokens/self` · `DELETE /personal_access_tokens/:id` · `GET, POST /user/emails` · `GET, DELETE /user/emails/:id` · `GET, POST /user/keys` · `GET, DELETE /user/keys/:id` · `GET, POST /user/gpg_keys` · `GET, DELETE /user/gpg_keys/:id` · `GET, PUT, PATCH /user/status` |
+| Utenti e namespace | `GET /users` · `GET /users/:id` · `GET /users/:id/projects` · `GET /users/:id/keys` · `GET /users/:id/gpg_keys` · `GET /users/:id/status` · `GET /namespaces` · `GET /namespaces/:id` |
 | Progetti | `GET, POST /projects` · `GET, PUT, DELETE P` · `POST P/uploads` |
 | Membri | `GET, POST P/members` · `GET P/members/all` · `GET, PUT, DELETE P/members/:user_id` |
 | Branch protetti | `GET, POST P/protected_branches` · `GET, DELETE P/protected_branches/:name` |
 | Variabili CI | `GET, POST P/variables` · `GET, PUT, DELETE P/variables/:key` |
 | Webhook | `GET, POST P/hooks` · `GET, PUT, DELETE P/hooks/:hook_id` |
-| Repository | `GET P/repository/tree` · `GET P/repository/files/:file_path` · `GET …/files/:file_path/raw` · `GET …/files/:file_path/blame` · `GET P/repository/blobs/:sha/raw` · `GET P/repository/compare` · `GET P/repository/archive` |
+| Repository | `GET P/repository/tree` · `GET P/repository/files/:file_path` · `GET …/files/:file_path/raw` · `GET …/files/:file_path/blame` · `GET P/repository/blobs/:sha/raw` · `GET P/repository/compare` · `GET P/repository/archive` · `GET P/repository/contributors` · `GET P/search` |
+| Fork e mirror | `POST, DELETE P/fork` · `GET P/forks` · `GET, POST P/remote_mirrors` · `GET, PUT, DELETE P/remote_mirrors/:id` · `POST …/:id/sync` · `GET, PUT, POST P/mirror/pull` · Git LFS: `POST /<path>.git/info/lfs/objects/batch` |
 | Branch e tag | `GET, POST P/repository/branches` · `GET, DELETE P/repository/branches/:branch` · `GET, POST P/repository/tags` · `GET, DELETE P/repository/tags/:tag_name` |
-| Commit | `GET P/repository/commits` · `GET P/repository/commits/:sha` · `GET …/commits/:sha/diff` · `GET, POST …/commits/:sha/comments` · `GET …/commits/:sha/statuses` · `POST P/statuses/:sha` |
-| Issue | `GET /issues` · `GET, POST P/issues` · `GET, PUT, DELETE P/issues/:issue_iid` · `GET, POST P/issues/:issue_iid/notes` · `GET, PUT, DELETE P/issues/:issue_iid/notes/:note_id` |
-| Label e milestone | `GET, POST P/labels` · `GET, PUT, DELETE P/labels/:label_id` · `GET, POST P/milestones` · `GET, PUT, DELETE P/milestones/:milestone_id` |
-| Merge request | `GET /merge_requests` · `GET, POST P/merge_requests` · `GET, PUT, DELETE P/merge_requests/:iid` · `GET …/:iid/commits` · `GET …/:iid/diffs` · `GET …/:iid/pipelines` · `PUT …/:iid/merge` · `POST …/:iid/approve` · `POST …/:iid/unapprove` · `GET …/:iid/approvals` |
+| Commit | `GET P/repository/commits` · `GET P/repository/commits/:sha` · `GET …/commits/:sha/signature` · `GET …/commits/:sha/diff` · `GET, POST …/commits/:sha/comments` · `GET …/commits/:sha/statuses` · `POST P/statuses/:sha` |
+| Issue | `GET /issues` · `GET /issues_statistics` · `GET, POST P/issues` · `GET P/issues_statistics` · `GET, PUT, DELETE P/issues/:issue_iid` · `GET, POST P/issues/:issue_iid/notes` · `GET, PUT, DELETE P/issues/:issue_iid/notes/:note_id` · `GET, POST P/issues/:issue_iid/discussions` · `POST …/discussions/:discussion_id/notes` · `GET, POST P/issues/:issue_iid/links` · `GET, DELETE …/links/:issue_link_id` · `GET …/related_merge_requests` · `GET …/closed_by` · `PUT …/reorder` · `POST …/todo` |
+| Reazioni | `GET, POST …/award_emoji` · `GET, DELETE …/award_emoji/:award_id` su issue, MR e loro note |
+| Board | `GET, POST P/boards` · `GET, PUT, DELETE P/boards/:board_id` · `GET, POST …/lists` · `GET, PUT, DELETE …/lists/:list_id` |
+| Template | `GET P/templates/:type` · `GET P/templates/:type/:name` (`issues`, `merge_requests`) |
+| Label e milestone | `GET, POST P/labels` · `GET, PUT, DELETE P/labels/:label_id` · `GET, POST P/milestones` · `GET, PUT, DELETE P/milestones/:milestone_id` · `GET …/:milestone_id/issues` · `GET …/:milestone_id/merge_requests` |
+| Merge request | `GET /merge_requests` · `GET, POST P/merge_requests` · `GET, PUT, DELETE P/merge_requests/:iid` · `GET …/:iid/commits` · `GET …/:iid/diffs` · `GET …/:iid/pipelines` · `PUT …/:iid/merge` · `POST …/:iid/approve` · `POST …/:iid/unapprove` · `GET …/:iid/approvals` · `POST …/:iid/todo` · `POST …/:iid/pipelines` · `PUT …/:iid/rebase` · `POST …/:iid/cancel_merge_when_pipeline_succeeds` · `GET …/:iid/reviewers` · `GET …/:iid/approval_state` · `GET, POST …/:iid/draft_notes` · `GET, PUT, DELETE …/draft_notes/:id` · `PUT …/draft_notes/:id/publish` · `POST …/draft_notes/bulk_publish` |
+| Suggerimenti e regole | `PUT /suggestions/:id/apply` · `PUT /suggestions/batch_apply` · `GET, POST P/approval_rules` · `GET, PUT, DELETE P/approval_rules/:id` · `PATCH P/protected_branches/:name` · `POST P/repository/commits/:sha/cherry_pick` · `POST …/revert` |
 | Note e discussioni di MR | `GET, POST …/:iid/notes` · `GET, PUT, DELETE …/:iid/notes/:note_id` · `GET, POST …/:iid/discussions` · `PUT …/:iid/discussions/:discussion_id` · `POST …/:iid/discussions/:discussion_id/notes` |
 | Pipeline | `GET P/pipelines` · `GET, DELETE P/pipelines/:pipeline_id` · `POST P/pipeline` · `POST P/pipelines/:pipeline_id/retry` · `POST P/pipelines/:pipeline_id/cancel` · `GET P/pipelines/:pipeline_id/jobs` |
 | Job | `GET P/jobs` · `GET P/jobs/:job_id` · `GET P/jobs/:job_id/trace` · `GET P/jobs/:job_id/artifacts` · `POST P/jobs/:job_id/retry` · `POST P/jobs/:job_id/cancel` · `POST P/jobs/:job_id/play` |
@@ -604,3 +794,12 @@ Tutti i path sono relativi a `/api/v4`. `P` sta per `/projects/:id`.
 | Runner, lato runner | Vedi §11.3 |
 | Release | `GET, POST P/releases` · `GET, PUT, DELETE P/releases/:tag_name` · `GET, POST P/releases/:tag_name/assets/links` · `GET, PUT, DELETE P/releases/:tag_name/assets/links/:link_id` |
 | Todo | `GET /todos` · `POST /todos/:id/mark_as_done` · `POST /todos/mark_as_done` |
+| Pianificazioni (1.5) | `GET, POST P/pipeline_schedules` · `GET, PUT, DELETE …/:pipeline_schedule_id` · `GET …/pipelines` · `POST …/play` · `POST …/take_ownership` · `POST …/variables` · `GET, PUT, DELETE …/variables/:key` |
+| Report e artefatti (1.5) | `GET P/pipelines/:pipeline_id/test_report` · `GET …/test_report_summary` · `GET P/pipelines/:pipeline_id/bridges` · `GET P/jobs/:job_id/artifacts/tree` · `GET P/jobs/:job_id/artifacts/*artifact_path` · `GET P/jobs/artifacts/:ref_name/download` · `GET …/raw/*artifact_path` |
+| Environment (1.5) | `GET, POST P/environments` · `GET, PUT, DELETE P/environments/:environment_id` · `POST …/:environment_id/stop` · `GET P/deployments` · `GET P/deployments/:deployment_id` |
+| Runner di progetto (1.5) | `GET, POST P/runners` · `DELETE P/runners/:runner_id` |
+| Gruppi (2.0) | `GET, POST /groups` · `GET, PUT, DELETE /groups/:id` · `GET /groups/:id/subgroups` · `GET …/descendant_groups` · `GET …/projects` · `GET …/issues` · `GET …/merge_requests` · `GET …/runners` · `GET, POST …/members` · `GET …/members/all` · `GET, PUT, DELETE …/members/:user_id` · `GET, POST …/variables` · `GET, PUT, DELETE …/variables/:key` · `GET, POST …/labels` · `GET, PUT, DELETE …/labels/:label_id` · `GET, POST …/milestones` · `GET, PUT, DELETE …/milestones/:milestone_id` · `PUT P/transfer` |
+| Wiki (2.0) | `GET, POST P/wikis` · `GET, PUT, DELETE P/wikis/:slug` · `POST P/wikis/attachments` · git: `/<path>.wiki.git` |
+| Pacchetti (2.0) | `GET P/packages` · `GET, DELETE P/packages/:package_id` · `GET …/package_files` · `DELETE …/package_files/:package_file_id` · `PUT, GET P/packages/generic/:package_name/:package_version/:file_name` · `P/packages/npm/…` e `/packages/npm/…` · `P/packages/nuget/…` · `GET P/packages/cargo/config.json`, indice, `…/api/v1/crates/:name/:version/download` · `PUT …/api/v1/crates/new` · `DELETE …/yank` · `PUT …/unyank` |
+| Container registry (2.0) | `GET P/registry/repositories` · `DELETE …/:repository_id` · `GET …/:repository_id/tags` · `GET, DELETE …/tags/:tag_name` · OCI: `/v2/…` |
+| Snippet (2.0) | `GET, POST /snippets` · `GET /snippets/public` · `GET, PUT, DELETE /snippets/:id` · `GET /snippets/:id/raw` · `GET /snippets/:id/files/:ref/:file_path/raw` · gli stessi su `P/snippets` |

@@ -63,6 +63,8 @@ export default {
       { value: 'read_api', help: 'Read-only access to the API.' },
       { value: 'read_repository', help: 'Read-only access to repositories (git clone/pull).' },
       { value: 'write_repository', help: 'Read and write access to repositories (git push).' },
+      { value: 'read_registry', help: 'Grants read-only (pull) access to container registry images.' },
+      { value: 'write_registry', help: 'Grants read-write (push) access to container registry images.' },
     ],
     fields: [
       { key: 'name', label: 'Token name' },

@@ -287,7 +287,7 @@ async fn write(
     let _ = std::fs::remove_file(&index);
     let tree = result?;
 
-    let email = cmd::user_email(app, user);
+    let email = cmd::user_email(app, user).await;
     let (an, ae) = author.unwrap_or_else(|| (user.name.clone(), email.clone()));
     let env = [
         ("GIT_AUTHOR_NAME", an),
@@ -322,6 +322,30 @@ async fn write(
     )
     .await?;
     gix::ObjectId::from_hex(new.as_bytes()).map_err(|e| ApiError::internal(e.to_string()))
+}
+
+/// Commits new contents of existing files on `branch` as the caller, through the same checks as
+/// the web editor (used to apply MR suggestions).
+pub(super) async fn update_files(
+    app: &App,
+    ctx: &ProjectCtx,
+    auth: &Auth,
+    branch: &str,
+    message: &str,
+    files: Vec<(String, Vec<u8>)>,
+) -> ApiResult<gix::ObjectId> {
+    let actions = files
+        .into_iter()
+        .map(|(path, content)| Action {
+            kind: Kind::Update,
+            path,
+            previous_path: None,
+            content: Some(content),
+            exec: None,
+            last_commit_id: None,
+        })
+        .collect();
+    write(app, ctx, auth, branch, None, message, None, actions).await
 }
 
 /// Builds the new tree in a temporary index and returns its id.

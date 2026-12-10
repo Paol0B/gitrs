@@ -10,6 +10,7 @@
     :block="block"
     searchable
     @shown="load('')"
+    @hidden="$emit('hidden')"
     @search="onSearch"
     @select="onSelect"
     @reset="$emit('input', [])"
@@ -18,6 +19,7 @@
       <span class="gl-flex gl-items-center gl-gap-2">
         <gl-avatar :size="16" :src="avatarSrc(item.avatar)" :entity-name="item.text" :entity-id="item.value" />
         {{ item.text }} <span class="gl-text-subtle">@{{ item.username }}</span>
+        <span v-if="busy(item.value)" class="gl-text-subtle">(Busy)</span>
       </span>
     </template>
   </gl-collapsible-listbox>
@@ -26,6 +28,8 @@
 <script>
 import { GlAvatar, GlCollapsibleListbox } from '@gitlab/ui';
 import { api } from '../api';
+import { isBusy } from '../identity';
+import { loadStatus, statusOf } from '../userStatus';
 import { avatarSrc, projectApi } from '../utils';
 
 // v-model: array of user objects. With `project` searches project members, otherwise all users.
@@ -52,11 +56,18 @@ export default {
       return this.value.length ? this.value.map((u) => u.name || u.username).join(', ') : this.placeholder;
     },
   },
+  watch: {
+    // "(Busy)" needs each listed user's status (cached per page load).
+    items(list) {
+      list.forEach((u) => loadStatus(u.value));
+    },
+  },
   beforeDestroy() {
     clearTimeout(this.timer);
   },
   methods: {
     avatarSrc,
+    busy: (id) => isBusy(statusOf(id)),
     onSearch(term) {
       clearTimeout(this.timer);
       this.timer = setTimeout(() => this.load(term), 250);

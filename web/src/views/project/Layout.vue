@@ -8,7 +8,7 @@
     <gl-alert v-if="denied" variant="warning" :dismissible="false">
       You don't have permission to access this page.
     </gl-alert>
-    <router-view v-else :project="project" @project-updated="updated" />
+    <router-view v-else :key="$route.params.iid" :project="project" @project-updated="updated" />
   </div>
 </template>
 
@@ -16,13 +16,14 @@
 import { GlAlert, GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../../api';
 import { page } from '../../page';
+import { groupUrl } from '../../paths';
 import { signInRoute } from '../../router';
 import { session } from '../../session';
 import { accessLevel, canParticipate } from '../../utils';
 import NotFound from '../NotFound.vue';
 
-// Loads the project from /:namespace/:project, publishes it to the shell (sidebar, breadcrumb)
-// and passes it to child routes as a prop.
+// Loads the project from /:namespace/:project (the namespace may have several segments: acme/tools),
+// publishes it to the shell (sidebar, breadcrumb) and passes it to child routes as a prop.
 export default {
   name: 'ProjectLayout',
   components: { GlAlert, GlLoadingIcon, NotFound },
@@ -34,9 +35,10 @@ export default {
     meta() {
       return this.$route.meta || {};
     },
+    // Pages of a disabled feature are not found, like their API.
     hidden() {
-      const f = this.meta.feature;
-      return (f === 'issues' && this.project.issues_enabled === false) || (f === 'mrs' && this.project.merge_requests_enabled === false);
+      const off = { issues: 'issues_enabled', mrs: 'merge_requests_enabled', packages: 'packages_enabled', registry: 'container_registry_enabled' }[this.meta.feature];
+      return Boolean(off) && this.project[off] === false;
     },
     denied() {
       if (!this.project) return false;
@@ -67,6 +69,7 @@ export default {
         this.project = await api.get(`/projects/${encodeURIComponent(this.fullPath)}`);
         document.title = `${this.project.name_with_namespace || this.project.path_with_namespace} · gitrs`;
       } catch (e) {
+        if (e.status === 404 && (await this.resolveBare())) return;
         if (e.status === 404 && !session.user) {
           this.$router.replace(signInRoute(this.$route.fullPath)).catch(() => {});
         } else if (e.status !== 404) {
@@ -75,6 +78,14 @@ export default {
       } finally {
         this.loading = false;
       }
+    },
+    // A path without /-/ that is not a project may be a subgroup (/acme/tools): go to its page.
+    async resolveBare() {
+      if (this.$route.path.includes('/-/')) return false;
+      const r = await api.get('/-/namespaces/resolve', { path: this.fullPath }).catch(() => null);
+      if (!r || r.kind !== 'group') return false;
+      this.$router.replace(groupUrl(r)).catch(() => {});
+      return true;
     },
     // Children emit the PUT /projects/:id response; a renamed path moves the URL.
     updated(project) {

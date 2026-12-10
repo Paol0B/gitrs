@@ -1,17 +1,32 @@
 <template>
   <div>
-    <div class="gl-mb-5 gl-flex gl-items-center gl-gap-3">
+    <div class="gl-flex gl-items-center gl-gap-3" :class="project.forked_from_project ? 'gl-mb-2' : 'gl-mb-5'">
       <gl-avatar :size="48" :src="avatarSrc(project.avatar_url)" :entity-name="project.name" :entity-id="project.id" shape="rect" />
       <h1 class="gl-m-0 gl-min-w-0 gl-grow gl-truncate gl-text-size-h1">
         {{ project.name }}
         <gl-icon :name="visibility.icon" :aria-label="visibility.text" :title="visibility.text" variant="subtle" class="gl-ml-1 gl-align-middle" />
       </h1>
+      <gl-button v-if="canFork" icon="fork" title="Create a fork of this project" @click="openFork">
+        Fork <gl-badge variant="neutral" class="gl-ml-1" :aria-label="`${project.forks_count || 0} forks`">{{ project.forks_count || 0 }}</gl-badge>
+      </gl-button>
       <gl-disclosure-dropdown :items="actions" icon="ellipsis_v" toggle-text="Project actions" text-sr-only category="tertiary" no-caret placement="bottom-end" />
     </div>
+    <p v-if="project.forked_from_project" class="gl-mb-5 gl-text-subtle">
+      Forked from
+      <router-link :to="`/${project.forked_from_project.path_with_namespace}`">{{ project.forked_from_project.name_with_namespace || project.forked_from_project.path_with_namespace }}</router-link>
+    </p>
 
     <div class="overview-grid">
       <div class="gl-min-w-0">
-        <template v-if="project.empty_repo || !project.default_branch">
+        <div v-if="importing" class="gl-flex gl-items-center gl-gap-3 gl-py-6">
+          <gl-loading-icon size="md" />
+          <span class="gl-text-size-h2 gl-font-bold">Forking in progress</span>
+          <span class="gl-text-subtle">The repository is being copied; this page updates when it is ready.</span>
+        </div>
+        <gl-alert v-else-if="project.import_status === 'failed'" variant="danger" :dismissible="false">
+          Forking failed<template v-if="project.import_error">: {{ project.import_error }}</template>. Delete this project and fork again.
+        </gl-alert>
+        <template v-else-if="project.empty_repo || !project.default_branch">
           <h2 class="gl-heading-2">The repository for this project is empty</h2>
           <div v-if="canWrite" class="gl-mb-5 gl-flex gl-flex-wrap gl-gap-3">
             <gl-button variant="confirm" icon="doc-new" :to="url(`/-/new/${encodeURIComponent(branch)}/`)">New file</gl-button>
@@ -59,16 +74,54 @@
         </ul>
       </aside>
     </div>
+
+    <gl-modal
+      v-if="canFork"
+      v-model="forkOpen"
+      modal-id="fork-project"
+      title="Fork project"
+      :action-primary="{ text: 'Fork project', attributes: { variant: 'confirm', loading: forking, disabled: !fork.path.trim() } }"
+      :action-cancel="{ text: 'Cancel' }"
+      @primary.prevent="createFork"
+    >
+      <p class="gl-text-subtle">A fork is a copy of the project in your namespace or one of your groups; merge requests from it can target this project.</p>
+      <gl-alert v-if="forkError" variant="danger" :dismissible="false" class="gl-mb-4">{{ forkError }}</gl-alert>
+      <gl-form-group label="Project name" label-for="fork-name">
+        <gl-form-input id="fork-name" v-model="fork.name" />
+      </gl-form-group>
+      <gl-form-group label="Namespace" label-for="fork-ns">
+        <namespace-select v-if="forkOpen" id="fork-ns" v-model="fork.namespace_id" @selected="forkNs = $event" />
+      </gl-form-group>
+      <gl-form-group label="Project URL" label-for="fork-path">
+        <gl-form-input-group id="fork-path" v-model="fork.path">
+          <template #prepend><gl-input-group-text>{{ session.externalUrl }}/{{ forkNs ? forkNs.full_path : session.user.username }}/</gl-input-group-text></template>
+        </gl-form-input-group>
+      </gl-form-group>
+      <gl-form-group label="Visibility level" description="A fork cannot be more visible than the original project.">
+        <gl-form-radio-group v-model="fork.visibility" :options="forkVisibilities" />
+      </gl-form-group>
+    </gl-modal>
   </div>
 </template>
 
 <script>
-import { GlAvatar, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon } from '@gitlab/ui';
+import {
+  GlAlert, GlAvatar, GlBadge, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlIcon,
+  GlInputGroupText, GlLoadingIcon, GlModal,
+} from '@gitlab/ui';
 import { api } from '../../api';
 import LanguageBar from '../../components/LanguageBar.vue';
+import NamespaceSelect from '../../components/NamespaceSelect.vue';
 import RepoActionModal from '../../components/RepoActionModal.vue';
 import TreeBrowser from '../../components/TreeBrowser.vue';
-import { accessLevel, ACCESS, avatarSrc, cloneUrl, formatDay, projectApi, projectUrl, refUrl } from '../../utils';
+import { session } from '../../session';
+import { accessLevel, ACCESS, avatarSrc, cloneUrl, compact, formatDay, projectApi, projectUrl, refUrl } from '../../utils';
+
+const VISIBILITIES = [
+  { value: 'private', text: 'Private: only project members can see it' },
+  { value: 'internal', text: 'Internal: any signed-in user can see it' },
+  { value: 'public', text: 'Public: anyone can see it, without signing in' },
+];
 
 const DOCS = [
   { re: /^readme(\.|$)/i, label: 'README', icon: 'doc-text' },
@@ -78,10 +131,28 @@ const DOCS = [
 
 export default {
   name: 'ProjectOverview',
-  components: { GlAvatar, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, LanguageBar, RepoActionModal, TreeBrowser },
+  components: {
+    GlAlert, GlAvatar, GlBadge, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlIcon,
+    GlInputGroupText, GlLoadingIcon, GlModal, LanguageBar, NamespaceSelect, RepoActionModal, TreeBrowser,
+  },
   props: { project: { type: Object, required: true } },
-  data: () => ({ entries: [], commitCount: null, branchCount: null, tagCount: null, languages: {}, uploadOpen: false }),
+  data: () => ({
+    session, entries: [], commitCount: null, branchCount: null, tagCount: null, languages: {}, uploadOpen: false,
+    forkOpen: false, forking: false, forkError: '', fork: { name: '', path: '', visibility: '', namespace_id: null }, forkNs: null, timer: null,
+  }),
   computed: {
+    // As the API: a signed-in user who can read the code.
+    canFork() {
+      return Boolean(session.user) && (accessLevel(this.project) >= ACCESS.REPORTER || this.project.visibility !== 'private');
+    },
+    importing() {
+      return ['scheduled', 'started'].includes(this.project.import_status);
+    },
+    // Up to the project's own visibility.
+    forkVisibilities() {
+      const max = VISIBILITIES.findIndex((v) => v.value === this.project.visibility);
+      return VISIBILITIES.slice(0, max + 1);
+    },
     canWrite() {
       return accessLevel(this.project) >= ACCESS.DEVELOPER;
     },
@@ -137,10 +208,53 @@ export default {
       return ['cd existing_repo', 'git remote rename origin old-origin', `git remote add origin ${this.clone}`, 'git push --set-upstream origin --all', 'git push --set-upstream origin --tags'].join('\n');
     },
   },
+  watch: {
+    importing: {
+      immediate: true,
+      handler(v) {
+        clearTimeout(this.timer);
+        if (v) this.timer = setTimeout(this.pollImport, 2000);
+      },
+    },
+  },
   created() {
     this.loadCounts();
   },
+  beforeDestroy() {
+    clearTimeout(this.timer);
+  },
   methods: {
+    async pollImport() {
+      try {
+        const p = await api.get(projectApi(this.project));
+        if (!['scheduled', 'started'].includes(p.import_status)) {
+          this.$emit('project-updated', p);
+          this.loadCounts();
+          return;
+        }
+      } catch {
+        // retried below
+      }
+      this.timer = setTimeout(this.pollImport, 2000);
+    },
+    openFork() {
+      this.fork = { name: this.project.name, path: this.project.path, visibility: this.project.visibility, namespace_id: this.fork.namespace_id };
+      this.forkError = '';
+      this.forkOpen = true;
+    },
+    async createFork() {
+      this.forking = true;
+      this.forkError = '';
+      try {
+        const p = await api.post(projectApi(this.project, '/fork'), compact({ name: this.fork.name.trim(), path: this.fork.path.trim(), visibility: this.fork.visibility, namespace_id: this.fork.namespace_id }));
+        this.forkOpen = false;
+        this.$router.push(`/${p.path_with_namespace}`).catch(() => {});
+      } catch (e) {
+        this.forkError = e.message;
+      } finally {
+        this.forking = false;
+      }
+    },
     avatarSrc,
     formatDay,
     url(s) {

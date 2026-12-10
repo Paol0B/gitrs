@@ -138,7 +138,7 @@ async fn list(
     let (col, dir) = p.order(
         &[("released_at", "released_at"), ("created_at", "created_at")],
         "released_at",
-    );
+    )?;
     let rows: Vec<ReleaseRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "SELECT id, tag_name, name, description, author_id, created_at, released_at FROM releases WHERE project_id = ? ORDER BY {col} {dir}, id {dir} LIMIT ? OFFSET ?"
     )))
@@ -185,12 +185,13 @@ async fn set_milestones(
         .execute(&app.db)
         .await?;
     for t in titles {
-        let mid: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM milestones WHERE project_id = ? AND title = ?")
-                .bind(ctx.id())
-                .bind(t)
-                .fetch_optional(&app.db)
-                .await?;
+        let mid: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM milestones WHERE {} AND title = ? ORDER BY project_id IS NULL LIMIT 1",
+            ctx.project.scope_sql("")
+        )))
+        .bind(t)
+        .fetch_optional(&app.db)
+        .await?;
         let mid =
             mid.ok_or_else(|| ApiError::bad_request(format!("Milestone {t} does not exist")))?;
         sqlx::query("INSERT INTO release_milestones (release_id, milestone_id) VALUES (?,?)")

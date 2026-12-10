@@ -22,7 +22,7 @@
       </template>
       <template #cell(pipeline)="{ item }">
         <router-link :to="url(`/-/pipelines/${item.id}`)">#{{ item.id }}</router-link>
-        <gl-badge v-if="item.source" variant="neutral" class="gl-ml-2">{{ item.source }}</gl-badge>
+        <gl-badge v-if="item.source" variant="neutral" class="gl-ml-2">{{ pipelineSource(item.source) }}</gl-badge>
       </template>
       <template #cell(ref)="{ item }">
         <div class="gl-flex gl-flex-col">
@@ -53,7 +53,7 @@ import Pager from '../../components/Pager.vue';
 import StatusBadge from '../../components/StatusBadge.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
 import UserLink from '../../components/UserLink.vue';
-import { accessLevel, isActive, projectApi, projectUrl, refUrl } from '../../utils';
+import { accessLevel, isActive, pipelineSource, projectApi, projectUrl, refUrl } from '../../utils';
 
 const POLL = 5000;
 
@@ -99,6 +99,7 @@ export default {
   },
   methods: {
     isActive,
+    pipelineSource,
     url(s) {
       return projectUrl(this.project, s);
     },

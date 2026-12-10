@@ -15,6 +15,7 @@
         </span>
         <div class="gl-grow"></div>
         <gl-button v-if="hasArtifacts" icon="download" :href="artifactsUrl">Download artifacts</gl-button>
+        <gl-button v-if="hasArtifacts" icon="folder-open" :to="url(`/-/jobs/${job.id}/artifacts/browse`)">Browse</gl-button>
         <gl-button :href="rawUrl" target="_blank" rel="noopener">Raw log</gl-button>
         <job-actions :project="project" :job="job" size="medium" @done="onAction" @error="error = $event" />
       </div>
@@ -36,6 +37,10 @@
           <dl class="gl-grid gl-grid-cols-2 gl-gap-2">
             <dt class="gl-font-bold">Ref</dt>
             <dd class="gl-m-0 gl-break-all"><router-link :to="treeUrl">{{ job.ref }}</router-link></dd>
+            <template v-if="job.user">
+              <dt class="gl-font-bold">Triggered by</dt>
+              <dd class="gl-m-0"><user-link :user="job.user" :size="16" /></dd>
+            </template>
             <template v-if="job.commit">
               <dt class="gl-font-bold">Commit</dt>
               <dd class="gl-m-0"><router-link :to="url(`/-/commit/${job.commit.id}`)" class="gl-font-monospace">{{ job.commit.short_id }}</router-link></dd>
@@ -55,6 +60,14 @@
             <template v-if="job.finished_at">
               <dt class="gl-font-bold">Finished</dt>
               <dd class="gl-m-0"><time-ago :date="job.finished_at" /></dd>
+            </template>
+            <template v-if="job.coverage !== null && job.coverage !== undefined">
+              <dt class="gl-font-bold">Coverage</dt>
+              <dd class="gl-m-0">{{ job.coverage }}%</dd>
+            </template>
+            <template v-if="job.downstream_pipeline">
+              <dt class="gl-font-bold">Downstream</dt>
+              <dd class="gl-m-0"><router-link :to="downstreamLink(job.downstream_pipeline, project.id).to">#{{ job.downstream_pipeline.id }}</router-link> {{ job.downstream_pipeline.status }}</dd>
             </template>
             <template v-if="job.runner">
               <dt class="gl-font-bold">Runner</dt>
@@ -81,17 +94,19 @@
 <script>
 import { GlAlert, GlBadge, GlButton, GlLoadingIcon } from '@gitlab/ui';
 import { api, apiUrl } from '../../api';
+import { downstreamLink } from '../../ci';
 import JobActions from '../../components/JobActions.vue';
 import JobLog from '../../components/JobLog.vue';
 import StatusBadge from '../../components/StatusBadge.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
+import UserLink from '../../components/UserLink.vue';
 import { formatDuration, formatSize, isActive, projectApi, projectUrl, refUrl } from '../../utils';
 
 const POLL = 3000;
 
 export default {
   name: 'ProjectJob',
-  components: { GlAlert, GlBadge, GlButton, GlLoadingIcon, JobActions, JobLog, StatusBadge, TimeAgo },
+  components: { GlAlert, GlBadge, GlButton, GlLoadingIcon, JobActions, JobLog, StatusBadge, TimeAgo, UserLink },
   props: { project: { type: Object, required: true } },
   data: () => ({ job: null, trace: '', error: '', timer: null }),
   computed: {
@@ -125,6 +140,7 @@ export default {
     clearTimeout(this.timer);
   },
   methods: {
+    downstreamLink,
     formatDuration,
     formatSize,
     isActive,

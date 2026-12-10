@@ -43,6 +43,20 @@
       <gl-form-checkbox v-model="form.is_admin">Administrator</gl-form-checkbox>
       <p v-if="createError" class="gl-mt-3 gl-text-danger">{{ createError }}</p>
     </gl-modal>
+
+    <gl-modal v-model="showEmails" modal-id="user-emails" :title="emailsUser ? `Emails of ${emailsUser.username}` : 'Emails'" :action-cancel="{ text: 'Close' }">
+      <p class="gl-text-subtle">gitrs sends no confirmation email. Confirm an address only if you know it belongs to this user: their commits with it are then attributed to them.</p>
+      <gl-loading-icon v-if="emails === null" size="md" class="gl-my-5" />
+      <ul v-else class="app-list">
+        <li v-if="!emails.length" class="gl-p-4 gl-text-subtle">This user has no email addresses.</li>
+        <li v-for="e in emails" :key="e.id" class="gl-flex gl-flex-wrap gl-items-center gl-gap-3 gl-px-4 gl-py-3">
+          <span class="gl-min-w-0 gl-grow gl-break-all">{{ e.email }}</span>
+          <gl-badge v-if="e.confirmed_at" variant="success" icon="check-circle">Confirmed</gl-badge>
+          <gl-button v-else size="small" variant="confirm" category="secondary" @click="confirmEmail(e)">Confirm</gl-button>
+        </li>
+      </ul>
+      <p v-if="emailsError" class="gl-mt-3 gl-text-danger">{{ emailsError }}</p>
+    </gl-modal>
   </div>
 </template>
 
@@ -62,12 +76,13 @@ import { session } from '../../session';
 export default {
   name: 'AdminUsers',
   components: {
-    GlAlert, GlBadge, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlLoadingIcon, GlModal, GlTable, Pager, TimeAgo, UserLink,
+    FilterBar, GlAlert, GlBadge, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlLoadingIcon, GlModal, GlTable, PageHeader, Pager, TimeAgo, UserLink,
   },
   data() {
     return {
       session, users: [], pageInfo: null, loading: true, error: '', link: null,
       showCreate: false, form: {}, creating: false, createError: '',
+      showEmails: false, emailsUser: null, emails: null, emailsError: '',
       fields: [
         { key: 'user', label: 'Name' },
         { key: 'state', label: 'State' },
@@ -97,7 +112,7 @@ export default {
     },
     actions(u) {
       const self = session.user.id === u.id;
-      const items = [{ text: 'Create password reset link', action: () => this.resetLink(u) }];
+      const items = [{ text: 'Emails', action: () => this.openEmails(u) }, { text: 'Create password reset link', action: () => this.resetLink(u) }];
       if (!self) {
         items.push(
           { text: u.state === 'blocked' ? 'Unblock' : 'Block', action: () => this.update(u, { state: u.state === 'blocked' ? 'active' : 'blocked' }, u.state === 'blocked' ? null : `Block ${u.username}? They are signed out and can no longer sign in or use tokens.`) },
@@ -132,6 +147,27 @@ export default {
         await this.load();
       } catch (e) {
         this.error = e.status === 409 ? `${u.username} still owns projects: ${e.message}` : e.message;
+      }
+    },
+    async openEmails(u) {
+      this.emailsUser = u;
+      this.emails = null;
+      this.emailsError = '';
+      this.showEmails = true;
+      try {
+        this.emails = await api.get(`/-/admin/users/${u.id}/emails`);
+      } catch (e) {
+        this.emails = [];
+        this.emailsError = e.message;
+      }
+    },
+    async confirmEmail(e) {
+      this.emailsError = '';
+      try {
+        await api.post(`/-/admin/users/${this.emailsUser.id}/emails/${e.id}/confirm`);
+        this.emails = await api.get(`/-/admin/users/${this.emailsUser.id}/emails`);
+      } catch (err) {
+        this.emailsError = err.message;
       }
     },
     openCreate() {

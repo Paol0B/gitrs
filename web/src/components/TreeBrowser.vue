@@ -27,13 +27,15 @@
     <gl-alert v-if="error" variant="danger" :dismissible="false" class="gl-mb-4">{{ error }}</gl-alert>
 
     <div v-if="lastCommit" class="app-card gl-mb-4 gl-flex gl-flex-wrap gl-items-center gl-gap-3 gl-px-4 gl-py-3">
-      <gl-avatar :size="32" :entity-name="lastCommit.author_name" />
+      <commit-author :commit="lastCommit" :size="32" :show-name="false" />
       <div class="gl-min-w-0 gl-grow">
         <router-link :to="commitUrl" class="gl-block gl-truncate gl-font-bold gl-text-default">{{ lastCommit.title }}</router-link>
         <div class="gl-text-sm gl-text-subtle">
-          <span class="gl-font-bold">{{ lastCommit.author_name }}</span> authored <time-ago :date="lastCommit.authored_date" />
+          <router-link v-if="lastCommit.author" :to="`/${lastCommit.author.username}`" class="gl-font-bold gl-text-default">{{ lastCommit.author_name }}</router-link>
+          <span v-else class="gl-font-bold">{{ lastCommit.author_name }}</span> authored <time-ago :date="lastCommit.authored_date" />
           <template v-if="lastCommit.committer_name && lastCommit.committer_name !== lastCommit.author_name">
-            · <span class="gl-font-bold">{{ lastCommit.committer_name }}</span> committed <time-ago :date="lastCommit.committed_date" />
+            · <router-link v-if="lastCommit.committer" :to="`/${lastCommit.committer.username}`" class="gl-font-bold gl-text-default">{{ lastCommit.committer_name }}</router-link>
+            <span v-else class="gl-font-bold">{{ lastCommit.committer_name }}</span> committed <time-ago :date="lastCommit.committed_date" />
           </template>
         </div>
       </div>
@@ -50,7 +52,7 @@
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
     <table v-else class="app-table">
       <thead>
-        <tr><th scope="col">Name</th></tr>
+        <tr><th scope="col">Name</th><th scope="col">Last commit</th><th scope="col" class="gl-text-right">Last update</th></tr>
       </thead>
       <tbody>
         <tr v-if="path">
@@ -59,6 +61,8 @@
               <gl-icon name="folder-open" variant="subtle" />..
             </router-link>
           </td>
+          <td></td>
+          <td></td>
         </tr>
         <tr v-for="entry in sorted" :key="entry.id + entry.path">
           <td>
@@ -68,9 +72,15 @@
               <span v-if="entry.type === 'commit'" class="gl-text-sm gl-text-subtle">@ {{ entry.id.slice(0, 8) }}</span>
             </component>
           </td>
+          <td class="gl-max-w-0 gl-w-1/2">
+            <router-link v-if="logs[entry.name]" :to="projectUrl(project, `/-/commit/${logs[entry.name].id}`)" class="gl-block gl-truncate gl-text-subtle">{{ logs[entry.name].title }}</router-link>
+          </td>
+          <td class="gl-whitespace-nowrap gl-text-right gl-text-subtle">
+            <time-ago v-if="logs[entry.name]" :date="logs[entry.name].committed_date" />
+          </td>
         </tr>
         <tr v-if="!sorted.length && !path">
-          <td class="gl-text-subtle">This directory is empty.</td>
+          <td colspan="3" class="gl-text-subtle">This directory is empty.</td>
         </tr>
       </tbody>
     </table>
@@ -95,13 +105,14 @@
 
 <script>
 import {
-  GlAlert, GlAvatar, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
+  GlAlert, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
 } from '@gitlab/ui';
 import { api } from '../api';
 import {
   accessLevel, ACCESS, archiveUrl, base64Bytes, ciStatus, cloneUrl, fileApi, isBinary, isMarkdown, MAX_RENDER, projectApi, projectUrl, refUrl, utf8,
 } from '../utils';
 import { refNames } from '../refs';
+import CommitAuthor from './CommitAuthor.vue';
 import FindFile from './FindFile.vue';
 import MarkdownView from './MarkdownView.vue';
 import Pager from './Pager.vue';
@@ -117,7 +128,7 @@ const typing = (el) => el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$
 export default {
   name: 'TreeBrowser',
   components: {
-    FindFile, GlAlert, GlAvatar, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
+    CommitAuthor, FindFile, GlAlert, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
     MarkdownView, Pager, PathBreadcrumb, RefSelector, RepoActionModal, TimeAgo,
   },
   props: {
@@ -126,7 +137,7 @@ export default {
     path: { type: String, default: '' },
   },
   data: () => ({
-    entries: [], pageInfo: null, lastCommit: null, pipeline: null, readme: null, loading: false, error: '',
+    entries: [], logs: {}, pageInfo: null, lastCommit: null, pipeline: null, readme: null, loading: false, error: '',
     findOpen: false, uploadOpen: false, dirOpen: false, isBranch: false,
   }),
   computed: {
@@ -192,6 +203,7 @@ export default {
   },
   methods: {
     ciStatus,
+    projectUrl,
     shortcut(e) {
       if (e.key === 't' && !e.ctrlKey && !e.metaKey && !e.altKey && !typing(e.target) && !document.querySelector('.modal.show')) {
         e.preventDefault();
@@ -231,11 +243,22 @@ export default {
         }).catch(() => {});
         this.loadReadme();
         this.loadPipeline();
+        this.loadLogs(key);
       } catch (e) {
         this.entries = [];
         this.error = e.status === 404 ? 'This path does not exist at this ref.' : e.message;
       } finally {
         this.loading = false;
+      }
+    },
+    // Last commit per entry, after the listing: it can take up to a couple of seconds.
+    async loadLogs(key) {
+      this.logs = {};
+      try {
+        const rows = await api.get(`/-/projects/${this.project.id}/logs_tree`, { ref: this.refName, path: this.path });
+        if (key === this.loadKey) this.logs = Object.freeze(Object.fromEntries(rows.filter((r) => r.commit).map((r) => [r.file_name, r.commit])));
+      } catch {
+        // the column stays empty
       }
     },
     async loadPipeline() {

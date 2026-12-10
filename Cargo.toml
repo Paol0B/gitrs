@@ -1,6 +1,6 @@
 [package]
 name = "gitrs"
-version = "1.0.2"
+version = "2.0.0"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Self-hosted git provider compatible with the GitLab API, for personal use"
@@ -17,11 +17,26 @@ opaque-ke = { version = "=4.0.1", features = ["ristretto255"] }
 webauthn-rs = { version = "0.6.2", features = ["conditional-ui"] }
 openidconnect = { version = "4.1.0", default-features = false }
 totp-rs = "6.0.0"
-comrak = { version = "1.2.0", default-features = false }
+comrak = { version = "1.2.0", default-features = false, features = ["shortcodes"] }
+# Same crate comrak uses for `:shortcode:`, for validating reaction names (SPEC-EVOLUTIVA §3).
+emojis = "0.9.1"
 serde-saphyr = "2.2.0"
 chacha20poly1305 = "0.11.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
+# Only to enable the feature: outbound TLS offers hybrid X25519MLKEM768 first instead of last.
+rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 rust-embed = "8.14.0"
+# Commit signature verification in-process (SPEC-EVOLUTIVA E2.3): SSHSIG and OpenPGP.
+ssh-key = { version = "0.7.0", default-features = false, features = ["std", "crypto"] }
+pgp = { version = "0.22.0", default-features = false }
+# CI/CD (SPEC-EVOLUTIVA §10): schedules, JUnit reports, artifact browsing.
+croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
+# Time zones of schedules (chrono-tz is unmaintained, RUSTSEC-2026-0555); the tz database is
+# bundled because the image has no /usr/share/zoneinfo.
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
+quick-xml = "0.42.0"
+zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+flate2 = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }

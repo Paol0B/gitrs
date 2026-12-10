@@ -460,22 +460,46 @@ pub async fn insert_user(
     let name = name.trim();
     let name = if name.is_empty() { username } else { name };
     let now = db::now();
+    let taken = |e: sqlx::Error| match ApiError::from(e) {
+        e if e.status == StatusCode::CONFLICT => {
+            ApiError::validation("username", "has already been taken")
+        }
+        e => e,
+    };
+    let name: String = name.chars().take(255).collect();
+    // The personal namespace shares the path space with groups (E6.1).
+    let mut tx = app.db.begin().await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO users (username, name, is_admin, state, webauthn_uuid, created_at, updated_at) VALUES (?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(username)
-    .bind(name.chars().take(255).collect::<String>())
+    .bind(&name)
     .bind(is_admin)
     .bind(state)
     .bind(uuid_v4())
     .bind(&now)
     .bind(&now)
-    .fetch_one(&app.db)
+    .fetch_one(&mut *tx)
     .await
-    .map_err(|e| match ApiError::from(e) {
-        e if e.status == StatusCode::CONFLICT => ApiError::validation("username", "has already been taken"),
-        e => e,
-    })?;
+    .map_err(taken)?;
+    let ns: i64 = sqlx::query_scalar(
+        "INSERT INTO namespaces (kind, path, name, full_path, traversal, user_id, created_at, updated_at) VALUES ('user',?,?,?,'',?,?,?) RETURNING id",
+    )
+    .bind(username)
+    .bind(&name)
+    .bind(username)
+    .bind(id)
+    .bind(&now)
+    .bind(&now)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(taken)?;
+    sqlx::query("UPDATE namespaces SET traversal = ? WHERE id = ?")
+        .bind(format!("/{ns}/"))
+        .bind(ns)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
     user_by_id(app, id)
         .await?
         .ok_or_else(|| ApiError::internal("user vanished"))
@@ -717,6 +741,17 @@ async fn oidc_callback(
     }
 }
 
+/// Keeps the identity's verified email claim and confirms the user's matching commit email (E2.1).
+async fn record_verified_email(app: &App, c: &super::oidc::Claims, uid: i64) -> ApiResult<()> {
+    sqlx::query("UPDATE oidc_identities SET email = ? WHERE issuer = ? AND subject = ?")
+        .bind(c.email.as_ref().filter(|_| c.email_verified))
+        .bind(&c.issuer)
+        .bind(&c.subject)
+        .execute(&app.db)
+        .await?;
+    crate::api::identity::confirm_from_oidc(app, uid).await
+}
+
 async fn oidc_complete(
     app: &App,
     provider: &str,
@@ -748,6 +783,7 @@ async fn oidc_complete(
                 .execute(&app.db)
                 .await?;
         }
+        record_verified_email(app, &c, uid).await?;
         return Ok(Redirect::to(&pending.redirect).into_response());
     }
     let user = match existing {
@@ -818,6 +854,7 @@ async fn oidc_complete(
     if !user.active() {
         return Err(ApiError::forbidden_msg("Your account is blocked"));
     }
+    record_verified_email(app, &c, user.id).await?;
     let (token, methods) = complete_first_factor(app, &user, ip, ua, false).await?;
     let target = if methods.is_empty() {
         pending.redirect

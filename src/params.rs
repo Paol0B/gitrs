@@ -236,22 +236,26 @@ impl Params {
         let per_page = self.i64("per_page")?.unwrap_or(20).clamp(1, 100);
         Ok(Page { page, per_page })
     }
-    /// `order_by` restricted to an allow-list; `sort` asc/desc (default desc).
+    /// `order_by` restricted to an allow-list (400 otherwise, C29); `sort` asc/desc (default desc).
     pub fn order(
         &self,
         allowed: &[(&str, &'static str)],
         default: &'static str,
-    ) -> (&'static str, &'static str) {
-        let col = self
-            .str("order_by")
-            .and_then(|o| allowed.iter().find(|(k, _)| *k == o).map(|(_, c)| *c))
-            .unwrap_or(default);
-        let dir = if self.str("sort").as_deref() == Some("asc") {
-            "ASC"
-        } else {
-            "DESC"
+    ) -> ApiResult<(&'static str, &'static str)> {
+        let col = match self.str("order_by") {
+            None => default,
+            Some(o) => allowed
+                .iter()
+                .find(|(k, _)| *k == o)
+                .map(|(_, c)| *c)
+                .ok_or_else(|| ApiError::param("order_by does not have a valid value"))?,
         };
-        (col, dir)
+        let dir = match self.str("sort").as_deref() {
+            Some("asc") => "ASC",
+            None | Some("desc") => "DESC",
+            Some(_) => return Err(ApiError::param("sort does not have a valid value")),
+        };
+        Ok((col, dir))
     }
 }
 

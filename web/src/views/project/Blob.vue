@@ -4,6 +4,12 @@
       <ref-selector v-if="ref" :value="ref" :project="project" @input="switchRef" />
       <path-breadcrumb v-if="ref" :project="project" :ref-name="ref" :path="path" class="gl-grow" />
     </div>
+    <div v-if="lastCommit && !error" class="app-card gl-mb-4 gl-flex gl-flex-wrap gl-items-center gl-gap-2 gl-px-4 gl-py-3 gl-text-sm">
+      <commit-author :commit="lastCommit" :size="24" />
+      <span class="gl-text-subtle">authored <time-ago :date="lastCommit.authored_date" /></span>
+      <router-link :to="commitUrl" class="gl-min-w-0 gl-grow gl-truncate gl-text-default">{{ lastCommit.title }}</router-link>
+      <router-link :to="commitUrl" class="gl-font-monospace">{{ lastCommit.short_id }}</router-link>
+    </div>
     <gl-alert v-if="error" variant="danger" :dismissible="false">{{ error }}</gl-alert>
     <gl-loading-icon v-else-if="!file" size="md" class="gl-my-5" />
     <div v-else class="app-card">
@@ -11,6 +17,7 @@
         <gl-icon name="document" />
         <span class="gl-font-bold">{{ file.file_name }}</span>
         <span class="gl-text-sm gl-text-subtle">{{ size }}</span>
+        <gl-badge v-if="lfs" variant="neutral" title="Stored with Git LFS">LFS</gl-badge>
         <div class="gl-grow"></div>
         <gl-button v-if="markdown && text !== null" size="small" @click="showSource = !showSource">
           {{ showSource ? 'Display rendered file' : 'Display source' }}
@@ -24,10 +31,25 @@
         <gl-button size="small" :to="url('commits')">History</gl-button>
         <gl-button size="small" :to="permalink">Permalink</gl-button>
         <gl-button size="small" :href="rawUrl" target="_blank" rel="noopener">Open raw</gl-button>
-        <gl-button size="small" icon="download" :href="rawUrl" :download="file.file_name" aria-label="Download" title="Download" />
+        <gl-button size="small" icon="download" :href="downloadUrl" :download="file.file_name" aria-label="Download" title="Download" />
+      </div>
+      <div v-if="codeOwners.length" class="gl-flex gl-flex-wrap gl-items-center gl-gap-2 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-2 gl-text-sm">
+        <gl-icon name="users" :size="14" />
+        <span class="gl-text-subtle">Code owners:</span>
+        <template v-for="s in codeOwners">
+          <span v-if="s.section !== DEFAULT_OWNERS_SECTION" :key="`section:${s.section}`" class="gl-font-bold">[{{ s.section }}]</span>
+          <template v-for="o in s.owners">
+            <router-link v-if="ownerUser(s, o)" :key="`${s.section}:${o}`" :to="`/${ownerUser(s, o).username}`">{{ o }}</router-link>
+            <span v-else :key="`${s.section}:${o}`">{{ o }}</span>
+          </template>
+        </template>
       </div>
 
-      <div v-if="tooLarge" class="gl-p-6 gl-text-center">
+      <div v-if="lfs" class="gl-p-6 gl-text-center">
+        <p>Stored with Git LFS ({{ size }}).</p>
+        <gl-button :href="downloadUrl" :download="file.file_name" icon="download">Download</gl-button>
+      </div>
+      <div v-else-if="tooLarge" class="gl-p-6 gl-text-center">
         <p>The file is too large to display ({{ size }}).</p>
         <gl-button :href="rawUrl" :download="file.file_name" icon="download">Download</gl-button>
       </div>
@@ -57,31 +79,35 @@
 </template>
 
 <script>
-import { GlAlert, GlButton, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import { GlAlert, GlBadge, GlButton, GlIcon, GlLoadingIcon } from '@gitlab/ui';
 import { api, apiUrl } from '../../api';
+import { parseLfsPointer } from '../../code';
+import CommitAuthor from '../../components/CommitAuthor.vue';
 import MarkdownView from '../../components/MarkdownView.vue';
 import PathBreadcrumb from '../../components/PathBreadcrumb.vue';
 import RefSelector from '../../components/RefSelector.vue';
 import RepoActionModal from '../../components/RepoActionModal.vue';
 import SafeHtml from '../../components/SafeHtml.vue';
+import TimeAgo from '../../components/TimeAgo.vue';
 import { highlight } from '../../highlight';
 import { refNames, splitRefPath } from '../../refs';
-import { accessLevel, ACCESS, base64Bytes, fileApi, formatSize, imageType, isBinary, isMarkdown, MAX_RENDER, refUrl, projectUrl, utf8 } from '../../utils';
+import { DEFAULT_OWNERS_SECTION } from '../../review';
+import { accessLevel, ACCESS, base64Bytes, fileApi, formatSize, imageType, isBinary, isMarkdown, MAX_RENDER, projectApi, refUrl, projectUrl, utf8 } from '../../utils';
 
 export default {
   name: 'ProjectBlob',
-  components: { GlAlert, GlButton, GlIcon, GlLoadingIcon, MarkdownView, PathBreadcrumb, RefSelector, RepoActionModal, SafeHtml },
+  components: { CommitAuthor, GlAlert, GlBadge, GlButton, GlIcon, GlLoadingIcon, MarkdownView, PathBreadcrumb, RefSelector, RepoActionModal, SafeHtml, TimeAgo },
   props: { project: { type: Object, required: true } },
   data: () => ({
-    ref: '', path: '', file: null, text: null, image: null, highlighted: null, showSource: false, error: '',
-    isBranch: false, replaceOpen: false, deleteOpen: false,
+    ref: '', path: '', file: null, lfs: null, lastCommit: null, text: null, image: null, highlighted: null, showSource: false, error: '',
+    isBranch: false, replaceOpen: false, deleteOpen: false, codeOwners: [], DEFAULT_OWNERS_SECTION,
   }),
   computed: {
     canWrite() {
       return this.isBranch && accessLevel(this.project) >= ACCESS.DEVELOPER;
     },
     size() {
-      return formatSize(this.file.size);
+      return formatSize(this.lfs ? this.lfs.size : this.file.size);
     },
     tooLarge() {
       return this.file.size > MAX_RENDER;
@@ -96,6 +122,13 @@ export default {
     },
     rawUrl() {
       return apiUrl(fileApi(this.project, this.path, '/raw'), { ref: this.ref });
+    },
+    // LFS pointers download the stored content.
+    downloadUrl() {
+      return this.lfs ? apiUrl(fileApi(this.project, this.path, '/raw'), { ref: this.ref, lfs: true }) : this.rawUrl;
+    },
+    commitUrl() {
+      return projectUrl(this.project, `/-/commit/${this.lastCommit.id}`);
     },
     permalink() {
       return refUrl(this.project, 'blob', this.file.commit_id || this.ref, this.path);
@@ -114,14 +147,20 @@ export default {
     switchRef(ref) {
       this.$router.push(refUrl(this.project, 'blob', ref, this.path)).catch(() => {});
     },
+    ownerUser(section, owner) {
+      return owner.startsWith('@') ? section.users.find((u) => `@${u.username}` === owner) : null;
+    },
     selectLine(n) {
       this.$router.replace({ hash: `#L${n}` }).catch(() => {});
     },
     async load() {
       this.file = null;
+      this.lfs = null;
+      this.lastCommit = null;
       this.text = null;
       this.image = null;
       this.highlighted = null;
+      this.codeOwners = [];
       this.error = '';
       const refpath = this.$route.params.refpath;
       const stale = () => refpath !== this.$route.params.refpath; // a newer navigation won
@@ -137,12 +176,20 @@ export default {
           this.$router.replace(projectUrl(this.project, `/-/tree/${this.$route.params.refpath}`)).catch(() => {});
           return;
         }
+        api.get(projectApi(this.project, '/repository/commits'), { ref_name: ref, path, per_page: 1 }).then((c) => {
+          if (!stale()) this.lastCommit = c[0] || null;
+        }).catch(() => {});
+        api.get(`/-/projects/${this.project.id}/code_owners`, { ref, path }).then((r) => {
+          if (!stale()) this.codeOwners = r.sections;
+        }).catch(() => {});
         const file = await api.get(fileApi(this.project, path), { ref });
         if (stale()) return;
         if (file.size <= MAX_RENDER) {
           const bytes = base64Bytes(file.content);
           const mime = imageType(path);
-          if (mime) this.image = `data:${mime};base64,${file.content}`;
+          this.lfs = this.project.lfs_enabled && file.size < 1024 ? parseLfsPointer(utf8(bytes)) : null;
+          if (this.lfs) this.text = null; // shown as a download, not as the pointer text
+          else if (mime) this.image = `data:${mime};base64,${file.content}`;
           else if (!isBinary(bytes)) this.text = utf8(bytes);
         }
         this.file = file;

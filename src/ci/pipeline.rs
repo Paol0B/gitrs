@@ -32,6 +32,7 @@ pub struct PipelineRow {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub committed_at: Option<String>,
+    pub parent_pipeline_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -61,6 +62,8 @@ pub struct JobRow {
     pub started_at: Option<String>,
     pub finished_at: Option<String>,
     pub updated_at: String,
+    pub coverage: Option<f64>,
+    pub downstream_pipeline_id: Option<i64>,
 }
 
 impl JobRow {
@@ -118,7 +121,11 @@ pub fn def_json(j: &JobDef) -> Value {
         "variables": vars_json(&j.variables),
         "needs": j.needs.as_ref().map(|n| n.iter().map(|n| json!({"job": n.job, "artifacts": n.artifacts, "optional": n.optional})).collect::<Vec<_>>()),
         "dependencies": j.dependencies, "retry": j.retry, "timeout": j.timeout_secs,
-        "artifacts": j.artifacts.as_ref().map(|a| json!({"name": a.name, "paths": a.paths, "exclude": a.exclude, "when": a.when, "expire_in": a.expire_in})),
+        "artifacts": j.artifacts.as_ref().map(|a| json!({"name": a.name, "paths": a.paths, "exclude": a.exclude, "when": a.when, "expire_in": a.expire_in, "junit": a.junit})),
+        "coverage": j.coverage,
+        "environment": j.environment.as_ref().map(|e| json!({"name": e.name, "url": e.url, "action": e.action, "on_stop": e.on_stop,
+            "auto_stop_in": e.auto_stop_in, "deployment_tier": e.tier})),
+        "trigger": j.trigger,
         "cache": j.cache.iter().map(|c| json!({"key": c.key, "paths": c.paths, "policy": c.policy, "when": c.when, "untracked": c.untracked, "fallback_keys": c.fallback_keys})).collect::<Vec<_>>(),
     })
 }
@@ -137,26 +144,46 @@ pub async fn ref_protected(
     Ok(crate::git::hooks::matching_rule(&rules, refname).is_some())
 }
 
-/// Project CI/CD variables visible to a pipeline (protected ones only on protected refs).
+/// CI/CD variables visible to a pipeline (protected ones only on protected refs): those of the
+/// groups above, outermost first, then the project's; a nearer definition replaces a farther one.
 pub async fn project_variables(
     app: &App,
     project_id: i64,
     protected: bool,
 ) -> ApiResult<Vec<(String, String, bool, bool, bool)>> {
-    let rows: Vec<(String, Vec<u8>, String, bool, bool, bool)> =
-        sqlx::query_as("SELECT key, value_enc, variable_type, protected, masked, raw FROM ci_variables WHERE project_id = ? ORDER BY key")
+    type Row = (String, Vec<u8>, String, bool, bool, bool);
+    let (kind, traversal): (String, String) = sqlx::query_as("SELECT n.kind, n.traversal FROM projects p JOIN namespaces n ON n.id = p.namespace_id WHERE p.id = ?")
+        .bind(project_id)
+        .fetch_one(&app.db)
+        .await?;
+    let mut rows: Vec<Row> = vec![];
+    if kind == "group" {
+        for g in crate::models::traversal_ids(&traversal) {
+            rows.extend(
+                sqlx::query_as::<_, Row>("SELECT key, value_enc, variable_type, protected, masked, raw FROM group_variables WHERE namespace_id = ? ORDER BY key")
+                    .bind(g)
+                    .fetch_all(&app.db)
+                    .await?,
+            );
+        }
+    }
+    rows.extend(
+        sqlx::query_as::<_, Row>("SELECT key, value_enc, variable_type, protected, masked, raw FROM ci_variables WHERE project_id = ? ORDER BY key")
             .bind(project_id)
             .fetch_all(&app.db)
-            .await?;
-    Ok(rows
-        .into_iter()
-        .filter(|r| protected || !r.3)
-        .filter_map(|(k, enc, t, _, masked, raw)| {
-            app.key
-                .decrypt_str(&enc)
-                .map(|v| (k, v, t == "file", masked, raw))
-        })
-        .collect())
+            .await?,
+    );
+    let mut out: Vec<(String, String, bool, bool, bool)> = vec![];
+    for (k, enc, t, prot, masked, raw) in rows {
+        if prot && !protected {
+            continue;
+        }
+        if let Some(v) = app.key.decrypt_str(&enc) {
+            out.retain(|x| x.0 != k);
+            out.push((k, v, t == "file", masked, raw));
+        }
+    }
+    Ok(out)
 }
 
 /// Predefined variables available at pipeline level (rules evaluation and jobs).
@@ -183,16 +210,46 @@ pub fn predefined(
         ("CI_PROJECT_URL".into(), web),
         ("CI_PIPELINE_SOURCE".into(), source.to_string()),
         ("CI_SERVER_URL".into(), app.cfg.external_url.clone()),
+        ("CI_SERVER_HOST".into(), app.cfg.host.clone()),
+        (
+            "CI_API_V4_URL".into(),
+            format!("{}/api/v4", app.cfg.external_url),
+        ),
+        ("CI_PROJECT_NAME".into(), p.path.clone()),
+        (
+            "CI_PROJECT_NAMESPACE".into(),
+            p.full_path()
+                .rsplit_once('/')
+                .map(|(n, _)| n.to_string())
+                .unwrap_or_default(),
+        ),
+        ("CI_COMMIT_SHORT_SHA".into(), sha.chars().take(8).collect()),
+        ("CI_COMMIT_REF_SLUG".into(), slug(pl_ref, 63)),
     ];
     if tag {
         v.push(("CI_COMMIT_TAG".into(), pl_ref.to_string()));
-    } else {
+    } else if source != "merge_request_event" {
+        // MR pipelines have no branch; their CI_MERGE_REQUEST_* variables are pipeline variables.
         v.push(("CI_COMMIT_BRANCH".into(), pl_ref.to_string()));
     }
     if let Some(id) = pipeline_id {
         v.push(("CI_PIPELINE_ID".into(), id.to_string()));
     }
     v
+}
+
+/// GitLab's slug: lowercase, every run of other characters as one `-`, trimmed, at most `max`.
+pub fn slug(s: &str, max: usize) -> String {
+    let mut out = String::new();
+    for c in s.to_lowercase().chars() {
+        if c.is_ascii_alphanumeric() {
+            out.push(c);
+        } else if !out.ends_with('-') {
+            out.push('-');
+        }
+    }
+    let out: String = out.trim_matches('-').chars().take(max).collect();
+    out.trim_end_matches('-').to_string()
 }
 
 pub enum CreateError {
@@ -214,6 +271,211 @@ pub async fn create_checked(
     user: Option<&User>,
     pipeline_vars: Vec<(String, String, String)>,
 ) -> ApiResult<Result<i64, CreateError>> {
+    create_inner(
+        app,
+        p,
+        pl_ref,
+        tag,
+        sha,
+        before,
+        source,
+        user,
+        pipeline_vars,
+        None,
+        None,
+    )
+    .await
+}
+
+/// `CI_COMMIT_TITLE`, `CI_COMMIT_MESSAGE`, `CI_COMMIT_BEFORE_SHA`.
+pub async fn commit_vars(
+    app: &App,
+    project_id: i64,
+    sha: &str,
+    before: &str,
+) -> Vec<(String, String)> {
+    let mut v = vec![(
+        "CI_COMMIT_BEFORE_SHA".to_string(),
+        if before.is_empty() {
+            crate::git::cmd::ZERO_SHA.to_string()
+        } else {
+            before.to_string()
+        },
+    )];
+    let id = gix::ObjectId::from_hex(sha.as_bytes()).ok();
+    if let Some(id) = id
+        && let Ok(c) = app
+            .repos
+            .with(app.cfg.repo_path(project_id), move |r| {
+                repo::commit_info(r, id)
+            })
+            .await
+    {
+        v.push(("CI_COMMIT_TITLE".into(), c.title()));
+        v.push(("CI_COMMIT_MESSAGE".into(), c.message));
+    }
+    v
+}
+
+/// Parse passes needed at most: each pass may ask for more project/remote includes.
+const INCLUDE_PASSES: usize = 12;
+const PENDING: &str = "\u{0}pending include";
+
+/// What one parse pass needs from the repository; project and remote includes come from
+/// `fetched` (filled between passes, asynchronously) or are recorded as `missing`.
+struct PassEnv<'a> {
+    r: &'a gix::Repository,
+    sha: gix::ObjectId,
+    base: Option<gix::ObjectId>,
+    fetched: &'a HashMap<String, Result<String, String>>,
+    missing: Vec<config::Include>,
+    files: Option<Vec<String>>,
+}
+
+fn include_key(inc: &config::Include) -> String {
+    format!("{inc:?}")
+}
+
+impl config::Env for PassEnv<'_> {
+    fn load(&mut self, inc: &config::Include) -> Result<String, String> {
+        if let config::Include::Local(path) = inc {
+            let m = repo::blob_meta(self.r, self.sha, path.trim_start_matches('/'))
+                .ok()
+                .flatten()
+                .ok_or("does not exist!")?;
+            if m.size > 1 << 20 {
+                return Err("is larger than 1 MiB".into());
+            }
+            return repo::read_blob(self.r, m.id)
+                .map(|b| String::from_utf8_lossy(&b).to_string())
+                .map_err(|_| "could not be read".into());
+        }
+        match self.fetched.get(&include_key(inc)) {
+            Some(r) => r.clone(),
+            None => {
+                self.missing.push(inc.clone());
+                Err(PENDING.into())
+            }
+        }
+    }
+    fn changed(&mut self, compare_to: Option<&str>) -> Option<Vec<String>> {
+        let base = match compare_to {
+            Some(r) => repo::resolve_commit(self.r, r)?,
+            None => self.base?,
+        };
+        repo::changed_paths(self.r, base, self.sha).ok()
+    }
+    fn exists(&mut self, pattern: &str) -> bool {
+        if self.files.is_none() {
+            let list = repo::tree(self.r, self.sha, "", true)
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            self.files = Some(
+                list.into_iter()
+                    .filter(|e| e.kind == "blob")
+                    .take(10_000)
+                    .map(|e| e.path)
+                    .collect(),
+            );
+        }
+        self.files
+            .as_ref()
+            .is_some_and(|f| f.iter().any(|p| config::path_matches(pattern, p)))
+    }
+}
+
+/// Fetches a project or remote include for the pipeline's user (Reporter, or code access, on the
+/// project; remote: HTTPS, 1 MiB, 10 s, the webhook network rules).
+async fn fetch_include(
+    app: &App,
+    user: Option<&User>,
+    inc: &config::Include,
+) -> Result<String, String> {
+    match inc {
+        config::Include::Project {
+            project,
+            file,
+            r#ref,
+        } => {
+            let auth = crate::auth::Auth {
+                user: user.cloned(),
+                via: crate::auth::Via::Session,
+            };
+            let ctx = crate::perm::project_ctx(app, &auth, project)
+                .await
+                .map_err(|_| "not found or access denied".to_string())?;
+            if !ctx.can_read_code() {
+                return Err("access denied".into());
+            }
+            let rev = r#ref
+                .clone()
+                .or(ctx.project.default_branch.clone())
+                .ok_or("has no default branch")?;
+            let f = file.trim_start_matches('/').to_string();
+            app.repos
+                .with(app.cfg.repo_path(ctx.id()), move |r| {
+                    let c =
+                        repo::resolve_commit(r, &rev).ok_or_else(|| ApiError::not_found("ref"))?;
+                    let m =
+                        repo::blob_meta(r, c, &f)?.ok_or_else(|| ApiError::not_found("file"))?;
+                    if m.size > 1 << 20 {
+                        return Err(ApiError::bad_request("larger than 1 MiB"));
+                    }
+                    Ok(String::from_utf8_lossy(&repo::read_blob(r, m.id)?).to_string())
+                })
+                .await
+                .map_err(|e| {
+                    e.body["message"]
+                        .as_str()
+                        .unwrap_or("could not be read")
+                        .to_string()
+                })
+        }
+        config::Include::Remote(url) => {
+            let u = url::Url::parse(url).map_err(|e| e.to_string())?;
+            if u.scheme() != "https" {
+                return Err("must be HTTPS".into());
+            }
+            let (host, addr) = crate::webhooks::check_target(app, &u).await?;
+            let client = reqwest::Client::builder()
+                .resolve(&host, addr)
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .map_err(|e| e.to_string())?;
+            let mut resp = client.get(u).send().await.map_err(|e| e.to_string())?;
+            if !resp.status().is_success() {
+                return Err(format!("HTTP {}", resp.status()));
+            }
+            let mut body = vec![];
+            while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+                body.extend_from_slice(&chunk);
+                if body.len() > 1 << 20 {
+                    return Err("is larger than 1 MiB".into());
+                }
+            }
+            Ok(String::from_utf8_lossy(&body).to_string())
+        }
+        config::Include::Local(_) => Err("local includes are read from the repository".into()),
+    }
+}
+
+/// `create_checked`, optionally with the YAML given (child pipelines) and a parent pipeline.
+#[allow(clippy::too_many_arguments)]
+pub async fn create_inner(
+    app: &App,
+    p: &Project,
+    pl_ref: &str,
+    tag: bool,
+    sha: &str,
+    before: &str,
+    source: &str,
+    user: Option<&User>,
+    pipeline_vars: Vec<(String, String, String)>,
+    yaml_override: Option<String>,
+    parent: Option<i64>,
+) -> ApiResult<Result<i64, CreateError>> {
     let protected = ref_protected(app, p.id, pl_ref, tag).await?;
     let mut vars = predefined(app, p, pl_ref, tag, sha, source, None);
     for (k, v, _, _, _) in project_variables(app, p.id, protected).await? {
@@ -222,34 +484,66 @@ pub async fn create_checked(
     for (k, v, _) in &pipeline_vars {
         vars.push((k.clone(), v.clone()));
     }
-    let path = app.cfg.repo_path(p.id);
-    let cfg_path = p.ci_config_path.clone();
-    let sha_s = sha.to_string();
-    let parsed = app
-        .repos
-        .with(path, move |r| {
-            let id = gix::ObjectId::from_hex(sha_s.as_bytes()).map_err(ApiError::internal)?;
-            let read = |path: &str| -> Option<String> {
-                let m = repo::blob_meta(r, id, path.trim_start_matches('/'))
+    vars.extend(commit_vars(app, p.id, sha, before).await);
+    // `rules:changes` compares with the push's previous commit, or the MR's diff base.
+    let base_s = pipeline_vars
+        .iter()
+        .find(|(k, _, _)| k == "CI_MERGE_REQUEST_DIFF_BASE_SHA")
+        .map(|(_, v, _)| v.clone())
+        .unwrap_or_else(|| before.to_string());
+    let mut fetched: HashMap<String, Result<String, String>> = HashMap::new();
+    let mut parsed = None;
+    for _ in 0..INCLUDE_PASSES {
+        let path = app.cfg.repo_path(p.id);
+        let cfg_path = p.ci_config_path.clone();
+        let (sha_s, base_s, vars2, fetched2, yaml2) = (
+            sha.to_string(),
+            base_s.clone(),
+            vars.clone(),
+            fetched.clone(),
+            yaml_override.clone(),
+        );
+        let pass = app
+            .repos
+            .with(path, move |r| {
+                let id = gix::ObjectId::from_hex(sha_s.as_bytes()).map_err(ApiError::internal)?;
+                let base = gix::ObjectId::from_hex(base_s.as_bytes())
                     .ok()
-                    .flatten()?;
-                if m.size > 1 << 20 {
-                    return None;
-                }
-                repo::read_blob(r, m.id)
-                    .ok()
-                    .map(|b| String::from_utf8_lossy(&b).to_string())
-            };
-            let Some(yaml) = read(&cfg_path) else {
-                return Ok(None);
-            };
-            let mut loader = |path: &str| {
-                read(path).ok_or_else(|| format!("Local file `{path}` does not exist!"))
-            };
-            let committed = repo::commit_info(r, id).ok().map(|c| c.committer.time);
-            Ok(Some((config::parse(&yaml, &vars, &mut loader), committed)))
-        })
-        .await?;
+                    .filter(|b| !b.is_null());
+                let mut env = PassEnv {
+                    r,
+                    sha: id,
+                    base,
+                    fetched: &fetched2,
+                    missing: vec![],
+                    files: None,
+                };
+                let yaml = match yaml2 {
+                    Some(y) => y,
+                    None => match config::Env::load(&mut env, &config::Include::Local(cfg_path)) {
+                        Ok(y) => y,
+                        Err(_) => return Ok(None),
+                    },
+                };
+                let committed = repo::commit_info(r, id).ok().map(|c| c.committer.time);
+                let out = config::parse_with(&yaml, &vars2, &mut env);
+                Ok(Some((out, committed, env.missing)))
+            })
+            .await?;
+        let Some((out, committed, missing)) = pass else {
+            return Ok(Err(CreateError::NoConfig));
+        };
+        if missing.is_empty() || !matches!(&out, Err(e) if e.contains(PENDING)) {
+            parsed = Some((out, committed));
+            break;
+        }
+        for inc in missing {
+            let r = fetch_include(app, user, &inc).await;
+            fetched.insert(include_key(&inc), r);
+        }
+    }
+    let parsed =
+        parsed.map(|(o, c)| (o.map_err(|e| e.replace(PENDING, "could not be fetched")), c));
     let Some((parsed, committed_at)) = parsed else {
         return Ok(Err(CreateError::NoConfig));
     };
@@ -271,8 +565,8 @@ pub async fn create_checked(
         before
     };
     let pid: i64 = sqlx::query_scalar(
-        "INSERT INTO pipelines (project_id, iid, ref, tag, sha, before_sha, source, status, user_id, yaml_errors, protected, created_at, updated_at, finished_at, committed_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        "INSERT INTO pipelines (project_id, iid, ref, tag, sha, before_sha, source, status, user_id, yaml_errors, protected, created_at, updated_at, finished_at, committed_at, parent_pipeline_id) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(p.id)
     .bind(iid)
@@ -289,6 +583,7 @@ pub async fn create_checked(
     .bind(&now)
     .bind(error.as_ref().map(|_| now.clone()))
     .bind(&committed_at)
+    .bind(parent)
     .fetch_one(&mut *tx)
     .await?;
     for (k, v, t) in &pipeline_vars {
@@ -306,9 +601,9 @@ pub async fn create_checked(
             let mut defn = def_json(j);
             defn["global_variables"] = globals.clone();
             let timeout = j.timeout_secs.unwrap_or(app.cfg.default_job_timeout) as i64;
-            sqlx::query(
+            let jid: i64 = sqlx::query_scalar(
                 "INSERT INTO jobs (project_id, pipeline_id, name, stage, stage_idx, status, when_, allow_failure, definition, tags, user_id, timeout, created_at, updated_at) \
-                 VALUES (?,?,?,?,?,'created',?,?,?,?,?,?,?,?)",
+                 VALUES (?,?,?,?,?,'created',?,?,?,?,?,?,?,?) RETURNING id",
             )
             .bind(p.id)
             .bind(pid)
@@ -323,7 +618,17 @@ pub async fn create_checked(
             .bind(timeout)
             .bind(&now)
             .bind(&now)
-            .execute(&mut *tx)
+            .fetch_one(&mut *tx)
+            .await?;
+            super::deploy::on_job_created(
+                &mut tx,
+                p.id,
+                jid,
+                &defn,
+                pl_ref,
+                sha,
+                user.map(|u| u.id),
+            )
             .await?;
         }
     }
@@ -398,15 +703,26 @@ pub async fn process(app: &App, pipeline_id: i64) -> ApiResult<()> {
                 ("manual", false) => "manual",
                 _ => "skipped",
             };
+            // A trigger job never reaches a runner: it runs here.
+            let bridge = next == "pending" && super::bridge::is_bridge(&def);
+            let next = if bridge { "running" } else { next };
             let now = db::now();
-            sqlx::query("UPDATE jobs SET status = ?, queued_at = CASE WHEN ? = 'pending' THEN ? ELSE queued_at END, updated_at = ? WHERE id = ? AND status = 'created'")
+            sqlx::query("UPDATE jobs SET status = ?, queued_at = CASE WHEN ? IN ('pending','running') THEN ? ELSE queued_at END, \
+                         started_at = CASE WHEN ? = 'running' THEN ? ELSE started_at END, updated_at = ? WHERE id = ? AND status = 'created'")
                 .bind(next)
+                .bind(next)
+                .bind(&now)
                 .bind(next)
                 .bind(&now)
                 .bind(&now)
                 .bind(j.id)
                 .execute(&app.db)
                 .await?;
+            if bridge {
+                super::bridge::queue(app, j.id).await?;
+            } else if next == "skipped" {
+                super::deploy::job_status(app, j, next).await?;
+            }
             changed = true;
         }
         if !changed {
@@ -487,6 +803,15 @@ pub async fn update_status(app: &App, pipeline_id: i64) -> ApiResult<()> {
         .bind(pipeline_id)
         .execute(&app.db)
         .await?;
+    if status == "failed" {
+        crate::api::mrs::pipeline_failed(app, &pl).await?;
+    }
+    if status == "success" {
+        crate::api::mrs::pipeline_succeeded(app, &pl).await?;
+    }
+    if is_done(status) && pl.parent_pipeline_id.is_some() {
+        crate::queue::enqueue(app, "bridge_done", json!({"pipeline_id": pipeline_id}), 0).await?;
+    }
     pipeline_hook(app, pipeline_id).await
 }
 
@@ -513,6 +838,14 @@ pub async fn finish_job(
     if res.rows_affected() == 0 {
         return Ok(());
     }
+    super::deploy::job_status(app, j, status).await?;
+    if let Some(c) = super::reports::coverage(app, j).await {
+        sqlx::query("UPDATE jobs SET coverage = ? WHERE id = ?")
+            .bind(c)
+            .bind(j.id)
+            .execute(&app.db)
+            .await?;
+    }
     if status == "failed" && failure_reason != Some("job_canceled") {
         let max = j.def()["retry"].as_i64().unwrap_or(0);
         if j.retry_count < max {
@@ -533,6 +866,9 @@ pub async fn retry_job(
     let j = job(app, job_id)
         .await?
         .ok_or_else(|| ApiError::not_found("Job"))?;
+    let pl = pipeline(app, j.pipeline_id)
+        .await?
+        .ok_or_else(|| ApiError::not_found("Pipeline"))?;
     let now = db::now();
     let mut tx = app.db.begin().await?;
     sqlx::query("UPDATE jobs SET retried = 1 WHERE id = ?")
@@ -560,6 +896,16 @@ pub async fn retry_job(
     .bind(&now)
     .fetch_one(&mut *tx)
     .await?;
+    super::deploy::on_job_created(
+        &mut tx,
+        j.project_id,
+        new_id,
+        &j.def(),
+        &pl.r#ref,
+        &pl.sha,
+        user.map(|u| u.id).or(j.user_id),
+    )
+    .await?;
     // Later jobs that were skipped get another chance.
     sqlx::query("UPDATE jobs SET status = 'created', updated_at = ? WHERE pipeline_id = ? AND retried = 0 AND status = 'skipped' AND stage_idx > ?")
         .bind(&now)
@@ -577,6 +923,13 @@ pub async fn retry_job(
 }
 
 pub async fn cancel_job(app: &App, j: &JobRow) -> ApiResult<()> {
+    if j.status == "running" && super::bridge::is_bridge(&j.def()) {
+        finish_job(app, j, "canceled", None, None).await?;
+        if let Some(d) = j.downstream_pipeline_id {
+            Box::pin(cancel_pipeline(app, d)).await?;
+        }
+        return Ok(());
+    }
     match j.status.as_str() {
         "running" => {
             // The runner learns about it from the Job-Status header and stops the job.
@@ -615,18 +968,30 @@ pub async fn play_job(app: &App, j: &JobRow, user: &User) -> ApiResult<JobRow> {
     if j.status != "manual" {
         return Err(ApiError::bad_request("Unplayable Job"));
     }
-    let now = db::now();
-    sqlx::query("UPDATE jobs SET status = 'pending', queued_at = ?, updated_at = ?, user_id = ? WHERE id = ? AND status = 'manual'")
-        .bind(&now)
-        .bind(&now)
-        .bind(user.id)
-        .bind(j.id)
-        .execute(&app.db)
-        .await?;
-    process(app, j.pipeline_id).await?;
+    start_manual(app, j, Some(user.id)).await?;
     job(app, j.id)
         .await?
         .ok_or_else(|| ApiError::not_found("Job"))
+}
+
+/// Queues a manual job (a trigger job starts at once), as `user_id` when given.
+pub async fn start_manual(app: &App, j: &JobRow, user_id: Option<i64>) -> ApiResult<()> {
+    let bridge = super::bridge::is_bridge(&j.def());
+    let now = db::now();
+    let n = sqlx::query("UPDATE jobs SET status = ?, queued_at = ?, started_at = CASE WHEN ? THEN ? ELSE started_at END, updated_at = ?, user_id = COALESCE(?, user_id) WHERE id = ? AND status = 'manual'")
+        .bind(if bridge { "running" } else { "pending" })
+        .bind(&now)
+        .bind(bridge)
+        .bind(&now)
+        .bind(&now)
+        .bind(user_id)
+        .bind(j.id)
+        .execute(&app.db)
+        .await?;
+    if bridge && n.rows_affected() == 1 {
+        super::bridge::queue(app, j.id).await?;
+    }
+    process(app, j.pipeline_id).await
 }
 
 pub fn log_path(app: &App, j: &JobRow) -> std::path::PathBuf {
@@ -645,13 +1010,27 @@ pub fn artifact_path(app: &App, project_id: i64, job_id: i64) -> std::path::Path
         .join(format!("{job_id}.zip"))
 }
 
+/// The JUnit report of a job (E5.2).
+pub fn junit_path(app: &App, project_id: i64, job_id: i64) -> std::path::PathBuf {
+    app.cfg
+        .data_dir
+        .join("artifacts")
+        .join(project_id.to_string())
+        .join(format!("{job_id}.junit.xml.gz"))
+}
+
 pub async fn expire_artifacts(app: &App) -> ApiResult<()> {
-    let rows: Vec<(i64, i64, i64)> = sqlx::query_as("SELECT id, job_id, project_id FROM job_artifacts WHERE expire_at IS NOT NULL AND expire_at < ?")
+    let rows: Vec<(i64, i64, i64, String)> = sqlx::query_as("SELECT id, job_id, project_id, file_type FROM job_artifacts WHERE expire_at IS NOT NULL AND expire_at < ?")
         .bind(db::now())
         .fetch_all(&app.db)
         .await?;
-    for (id, job_id, project_id) in rows {
-        let _ = tokio::fs::remove_file(artifact_path(app, project_id, job_id)).await;
+    for (id, job_id, project_id, kind) in rows {
+        let path = if kind == "junit" {
+            junit_path(app, project_id, job_id)
+        } else {
+            artifact_path(app, project_id, job_id)
+        };
+        let _ = tokio::fs::remove_file(path).await;
         sqlx::query("DELETE FROM job_artifacts WHERE id = ?")
             .bind(id)
             .execute(&app.db)
@@ -663,7 +1042,7 @@ pub async fn expire_artifacts(app: &App) -> ApiResult<()> {
 /// Running jobs the runner stopped reporting on for longer than their timeout are failed.
 pub async fn fail_stuck_jobs(app: &App) -> ApiResult<()> {
     let jobs: Vec<JobRow> =
-        sqlx::query_as("SELECT * FROM jobs WHERE status IN ('running','canceling')")
+        sqlx::query_as("SELECT * FROM jobs WHERE status IN ('running','canceling') AND downstream_pipeline_id IS NULL")
             .fetch_all(&app.db)
             .await?;
     let now = chrono::Utc::now();
@@ -757,7 +1136,12 @@ pub async fn pipeline_full(app: &App, p: &Project, pl: &PipelineRow) -> ApiResul
         ),
     );
     o.insert("queued_duration".into(), json!(queued.map(|q| q as i64)));
-    o.insert("coverage".into(), Value::Null);
+    // Pipeline coverage: the average of its jobs' (E5.2), as GitLab's string.
+    let cov: Option<f64> = sqlx::query_scalar("SELECT AVG(coverage) FROM jobs WHERE pipeline_id = ? AND retried = 0 AND coverage IS NOT NULL")
+        .bind(pl.id)
+        .fetch_one(&app.db)
+        .await?;
+    o.insert("coverage".into(), json!(cov.map(|c| format!("{c:.2}"))));
     o.insert(
         "detailed_status".into(),
         detailed_status(
@@ -806,7 +1190,7 @@ pub async fn job_json(
         .ok()
         .map(|c| entities::commit(app, p, &c));
     let mut v = json!({
-        "id": j.id, "status": j.status, "stage": j.stage, "name": j.name, "ref": pl.r#ref, "tag": pl.tag, "coverage": null,
+        "id": j.id, "status": j.status, "stage": j.stage, "name": j.name, "ref": pl.r#ref, "tag": pl.tag, "coverage": j.coverage,
         "allow_failure": j.allow_failure, "created_at": j.created_at, "started_at": j.started_at, "finished_at": j.finished_at,
         "erased_at": null, "duration": duration(j.started_at.as_deref(), j.finished_at.as_deref()),
         "queued_duration": duration(j.queued_at.as_deref(), j.started_at.as_deref()),
@@ -814,9 +1198,24 @@ pub async fn job_json(
         "failure_reason": j.failure_reason, "web_url": format!("{}/-/jobs/{}", entities::project_url(app, p), j.id),
         "project": {"ci_job_token_scope_enabled": false},
     });
+    if super::bridge::is_bridge(&j.def()) {
+        // Another project's pipeline is shown only when that project is not private.
+        let down = match j.downstream_pipeline_id {
+            Some(d) => pipeline(app, d).await?,
+            None => None,
+        };
+        v["downstream_pipeline"] = match down {
+            Some(dp) if dp.project_id == p.id => pipeline_basic(app, p, &dp),
+            Some(dp) => match crate::events::load_project(app, dp.project_id).await? {
+                Some(dproj) if dproj.visibility != "private" => pipeline_basic(app, &dproj, &dp),
+                _ => Value::Null,
+            },
+            None => Value::Null,
+        };
+    }
     if full {
         let art: Option<(String, i64, Option<String>)> =
-            sqlx::query_as("SELECT filename, size, expire_at FROM job_artifacts WHERE job_id = ?")
+            sqlx::query_as("SELECT filename, size, expire_at FROM job_artifacts WHERE job_id = ? AND file_type = 'archive'")
                 .bind(j.id)
                 .fetch_optional(&app.db)
                 .await?;
@@ -991,7 +1390,9 @@ pub async fn job_hook(app: &App, job_id: i64) -> ApiResult<()> {
             "started_at_iso": pl.started_at, "finished_at_iso": pl.finished_at},
         "repository": {"name": p.name, "url": format!("{web}.git"), "description": p.description, "homepage": web,
             "git_ssh_url": null, "git_http_url": format!("{web}.git"), "visibility_level": crate::webhooks::visibility_level(&p.visibility)},
-        "project": crate::webhooks::project_json(app, &p), "environment": null, "source_pipeline": null,
+        "project": crate::webhooks::project_json(app, &p),
+        "environment": j.def()["environment"].as_object().map(|e| json!({"name": e.get("name"), "action": e.get("action"), "deployment_tier": e.get("deployment_tier")})),
+        "source_pipeline": null,
     });
     crate::webhooks::trigger(app, p.id, "job_events", "Job Hook", body, None).await
 }

@@ -20,6 +20,7 @@
             <gl-badge v-if="b.merged" variant="info">merged</gl-badge>
           </div>
           <div v-if="b.commit" class="gl-text-sm gl-text-subtle">
+            <commit-author :commit="b.commit" /> ·
             <router-link :to="url(`/-/commit/${b.commit.id}`)" class="gl-font-monospace">{{ b.commit.short_id }}</router-link>
             · {{ b.commit.title }} · <time-ago :date="b.commit.committed_date" />
           </div>
@@ -55,6 +56,7 @@
 <script>
 import { GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, GlModal } from '@gitlab/ui';
 import { api } from '../../api';
+import CommitAuthor from '../../components/CommitAuthor.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import { confirmAction } from '../../confirm';
@@ -66,7 +68,7 @@ import { accessLevel, ACCESS, encSegments, projectApi, projectUrl, refUrl } from
 
 export default {
   name: 'ProjectBranches',
-  components: { PageHeader, FilterBar, GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, GlModal, Pager, RefSelector, TimeAgo },
+  components: { CommitAuthor, PageHeader, FilterBar, GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, GlModal, Pager, RefSelector, TimeAgo },
   props: { project: { type: Object, required: true } },
   data() {
     return {

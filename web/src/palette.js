@@ -195,3 +195,7 @@ export function textPairs(t) {
     ['Active indicator on sidebar', t.indicator, t.sidebar, 3],
   ];
 }
+
+// Stable non-negative integer for a string: GlAvatar's identicon colour (entity-id) for commit
+// authors without an account.
+export const hashId = (s) => [...(s || '').toLowerCase()].reduce((h, c) => (h * 31 + c.codePointAt(0)) >>> 0, 0);

@@ -1,6 +1,7 @@
 <template>
   <div>
-    <page-header title="Project members" description="Who can access this project, and with which role. The namespace owner is always Owner." />
+    <page-header v-if="group" title="Group members" description="Who can access this group, its subgroups and their projects, and with which role. Members of parent groups are inherited." />
+    <page-header v-else title="Project members" description="Who can access this project, and with which role. The namespace owner is always Owner; members of the groups above are inherited." />
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
     <div v-if="canManage" class="app-card gl-mb-5 gl-flex gl-flex-wrap gl-items-end gl-gap-3 gl-p-4">
       <gl-form-group label="Invite member" class="gl-mb-0">
@@ -18,7 +19,7 @@
       </template>
       <template #cell(role)="{ item }">
         <gl-form-select
-          v-if="canManage && direct.has(item.id) && item.access_level < 50"
+          v-if="editable(item)"
           :value="item.access_level"
           :options="levels"
           class="gl-w-20"
@@ -30,13 +31,13 @@
       <template #cell(since)="{ item }"><time-ago :date="item.created_at" /></template>
       <template #cell(actions)="{ item }">
         <gl-button
-          v-if="canManage && direct.has(item.id) && item.access_level < 50"
+          v-if="editable(item) || leavable(item)"
           size="small"
           icon="remove"
           variant="danger"
           category="secondary"
-          :aria-label="`Remove ${item.username}`"
-          title="Remove member"
+          :aria-label="leavable(item) ? 'Leave group' : `Remove ${item.username}`"
+          :title="leavable(item) ? 'Leave group' : 'Remove member'"
           @click="remove(item)"
         />
       </template>
@@ -52,14 +53,16 @@ import { confirmAction } from '../../../confirm';
 import TimeAgo from '../../../components/TimeAgo.vue';
 import UserLink from '../../../components/UserLink.vue';
 import UserSelect from '../../../components/UserSelect.vue';
-import { accessLevel, ACCESS, ACCESS_NAMES, MEMBER_LEVELS, projectApi } from '../../../utils';
+import { session } from '../../../session';
+import { ACCESS, ACCESS_NAMES, MEMBER_LEVELS, scopeOf } from '../../../utils';
 
+// Also the group page (/groups/<path>/-/group_members): there Owners grant Owner, and anyone leaves.
 export default {
   name: 'ProjectSettingsMembers',
   components: { PageHeader, GlAlert, GlButton, GlFormGroup, GlFormSelect, GlLoadingIcon, GlTable, TimeAgo, UserLink, UserSelect },
-  props: { project: { type: Object, required: true } },
+  props: { project: { type: Object, default: null }, group: { type: Object, default: null } },
   data: () => ({
-    ACCESS_NAMES, levels: MEMBER_LEVELS, members: [], direct: new Set(), loading: true, error: '',
+    ACCESS_NAMES, members: [], direct: new Set(), loading: true, error: '',
     newUser: [], newLevel: 30, adding: false,
     fields: [
       { key: 'user', label: 'Account' },
@@ -69,18 +72,31 @@ export default {
     ],
   }),
   computed: {
+    scope() {
+      return scopeOf(this);
+    },
     canManage() {
-      return accessLevel(this.project) >= ACCESS.MAINTAINER;
+      return this.scope.level >= ACCESS.MAINTAINER;
+    },
+    levels() {
+      return this.group && this.scope.level >= ACCESS.OWNER ? [...MEMBER_LEVELS, { value: ACCESS.OWNER, text: ACCESS_NAMES[ACCESS.OWNER] }] : MEMBER_LEVELS;
     },
   },
   created() {
     this.load();
   },
   methods: {
+    // A project's Owner is its namespace owner; a group's Owners are changed by Owners only.
+    editable(m) {
+      return this.canManage && this.direct.has(m.id) && (m.access_level < ACCESS.OWNER || Boolean(this.group && this.scope.level >= ACCESS.OWNER));
+    },
+    leavable(m) {
+      return Boolean(this.group && session.user && m.id === session.user.id && this.direct.has(m.id));
+    },
     async load() {
       this.loading = true;
       try {
-        const [all, direct] = await Promise.all([api.all(projectApi(this.project, '/members/all')), api.all(projectApi(this.project, '/members'))]);
+        const [all, direct] = await Promise.all([api.all(this.scope.api('/members/all')), api.all(this.scope.api('/members'))]);
         this.members = all;
         this.direct = new Set(direct.map((m) => m.id));
       } catch (e) {
@@ -92,7 +108,7 @@ export default {
     async add() {
       this.adding = true;
       try {
-        await api.post(projectApi(this.project, '/members'), { user_id: this.newUser[0].id, access_level: this.newLevel });
+        await api.post(this.scope.api('/members'), { user_id: this.newUser[0].id, access_level: this.newLevel });
         this.newUser = [];
         await this.load();
       } catch (e) {
@@ -103,17 +119,22 @@ export default {
     },
     async update(member, level) {
       try {
-        await api.put(projectApi(this.project, `/members/${member.id}`), { access_level: level });
+        await api.put(this.scope.api(`/members/${member.id}`), { access_level: level });
         await this.load();
       } catch (e) {
         this.error = e.message;
       }
     },
     async remove(member) {
-      if (!(await confirmAction({ title: 'Remove member', body: `Remove ${member.name} (@${member.username}) from this project?`, ok: 'Remove member' }))) return;
+      const leave = this.leavable(member);
+      const ask = leave
+        ? { title: 'Leave group', body: `Leave ${this.group.full_name}? You lose the access it gives you.`, ok: 'Leave group' }
+        : { title: 'Remove member', body: `Remove ${member.name} (@${member.username}) from this ${this.group ? 'group' : 'project'}?`, ok: 'Remove member' };
+      if (!(await confirmAction(ask))) return;
       try {
-        await api.del(projectApi(this.project, `/members/${member.id}`));
-        await this.load();
+        await api.del(this.scope.api(`/members/${member.id}`));
+        if (leave) this.$router.push('/dashboard/groups').catch(() => {});
+        else await this.load();
       } catch (e) {
         this.error = e.message;
       }

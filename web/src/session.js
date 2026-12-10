@@ -38,16 +38,29 @@ export async function loadSession() {
   return session;
 }
 
-// Pending todo count shown in the header.
-export const counts = reactive({ todos: 0 });
+// Header counters: pending todos, open issues assigned to me, open MRs assigned to me / to review.
+export const counts = reactive({ todos: 0, issues: 0, mrsAssigned: 0, mrsReview: 0 });
 let todosAt = 0;
+const total = async (url) => {
+  const res = await fetch(url, { credentials: 'same-origin' });
+  return res.ok ? Number(res.headers.get('X-Total')) || 0 : undefined;
+};
 export async function refreshTodoCount(force = false) {
   if (!session.user || (!force && Date.now() - todosAt < 30000)) return;
   todosAt = Date.now();
-  try {
-    const res = await fetch('/api/v4/todos?state=pending&per_page=1', { credentials: 'same-origin' });
-    if (res.ok) counts.todos = Number(res.headers.get('X-Total')) || 0;
-  } catch {
-    // header badge only
-  }
+  const me = encodeURIComponent(session.user.username);
+  const mr = '/api/v4/merge_requests?state=opened&per_page=1';
+  const set = (key) => (v) => {
+    if (v !== undefined) counts[key] = v;
+  };
+  // Header badges only: failures keep the previous values.
+  await Promise.all([
+    total('/api/v4/todos?state=pending&per_page=1').then(set('todos')),
+    // The global MR list defaults to scope=created_by_me, hence the explicit scopes.
+    total(`${mr}&scope=assigned_to_me`).then(set('mrsAssigned')),
+    total(`${mr}&scope=all&reviewer_username=${me}`).then(set('mrsReview')),
+    fetch('/api/v4/issues_statistics?scope=assigned_to_me', { credentials: 'same-origin' })
+      .then((r) => (r.ok ? r.json() : undefined))
+      .then((s) => s && set('issues')(s.statistics.counts.opened)),
+  ]).catch(() => {});
 }

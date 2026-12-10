@@ -1,9 +1,10 @@
 <template>
-  <issuable-list :project="project" kind="merge_requests" />
+  <issuable-list :project="project" :group="group" kind="merge_requests" />
 </template>
 
 <script>
 import IssuableList from '../../components/IssuableList.vue';
 
-export default { name: 'ProjectMergeRequests', components: { IssuableList }, props: { project: { type: Object, required: true } } };
+// Also the group page (/groups/<path>/-/merge_requests).
+export default { name: 'ProjectMergeRequests', components: { IssuableList }, props: { project: { type: Object, default: null }, group: { type: Object, default: null } } };
 </script>

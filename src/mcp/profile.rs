@@ -75,8 +75,8 @@ async fn tools(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<Value>
 
 async fn token_json(app: &App, t: &TokenRow) -> ApiResult<Value> {
     let projects: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT p.id, u.username, p.path, p.visibility FROM mcp_token_projects tp JOIN projects p ON p.id = tp.project_id \
-         JOIN users u ON u.id = p.owner_id WHERE tp.token_id = ? ORDER BY u.username, p.path",
+        "SELECT p.id, n.full_path, p.path, p.visibility FROM mcp_token_projects tp JOIN projects p ON p.id = tp.project_id \
+         JOIN namespaces n ON n.id = p.namespace_id WHERE tp.token_id = ? ORDER BY n.full_path, p.path",
     )
     .bind(t.id)
     .fetch_all(&app.db)
@@ -445,7 +445,7 @@ async fn calls(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<
     let limit = p.i64("limit")?.unwrap_or(50).clamp(1, 100);
     let q = format!(
         "SELECT c.id, c.token_id, t.name AS token_name, c.project_id, \
-         (SELECT u.username || '/' || pr.path FROM projects pr JOIN users u ON u.id = pr.owner_id WHERE pr.id = c.project_id) AS project_path, \
+         (SELECT n.full_path || '/' || pr.path FROM projects pr JOIN namespaces n ON n.id = pr.namespace_id WHERE pr.id = c.project_id) AS project_path, \
          c.tool, c.level, c.args, c.outcome, c.error_code, c.result, c.duration_ms, c.response_bytes, c.client, c.ip, c.created_at \
          FROM mcp_calls c JOIN mcp_tokens t ON t.id = c.token_id WHERE {} ORDER BY c.id DESC LIMIT ?",
         sql.join(" AND ")

@@ -88,6 +88,28 @@ pub async fn run(
     stdin: Option<&[u8]>,
     env: &[(&str, String)],
 ) -> ApiResult<GitOutput> {
+    run_inner(app, git_dir, args, stdin, env, 300).await
+}
+
+/// `run` with a longer time limit (mirrors).
+pub async fn run_timeout(
+    app: &App,
+    git_dir: &Path,
+    args: &[&str],
+    env: &[(&str, String)],
+    secs: u64,
+) -> ApiResult<GitOutput> {
+    run_inner(app, git_dir, args, None, env, secs).await
+}
+
+async fn run_inner(
+    app: &App,
+    git_dir: &Path,
+    args: &[&str],
+    stdin: Option<&[u8]>,
+    env: &[(&str, String)],
+    secs: u64,
+) -> ApiResult<GitOutput> {
     let _p = permit(app).await?;
     let mut c = command(app, Some(git_dir));
     c.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -107,7 +129,7 @@ pub async fn run(
             let _ = si.write_all(&data).await;
         });
     }
-    let out = tokio::time::timeout(Duration::from_secs(300), child.wait_with_output())
+    let out = tokio::time::timeout(Duration::from_secs(secs), child.wait_with_output())
         .await
         .map_err(|_| ApiError::internal(format!("git {} timed out", args.first().unwrap_or(&""))))?
         .map_err(ApiError::internal)?;
@@ -147,10 +169,24 @@ pub fn identity_env(name: &str, email: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-pub fn user_email(app: &App, u: &crate::models::User) -> String {
-    u.public_email
-        .clone()
-        .unwrap_or_else(|| format!("{}@users.noreply.{}", u.username, app.cfg.host))
+/// The address of the user's web commits (E2.1): the chosen confirmed email, the noreply
+/// address (`commit_email_id = 0`), or by default the public email, else the noreply address.
+pub async fn user_email(app: &App, u: &crate::models::User) -> String {
+    let noreply = format!("{}@users.noreply.{}", u.username, app.cfg.host);
+    match u.commit_email_id {
+        Some(0) => noreply,
+        Some(id) => sqlx::query_scalar(
+            "SELECT email FROM user_emails WHERE id = ? AND user_id = ? AND confirmed_at IS NOT NULL",
+        )
+        .bind(id)
+        .bind(u.id)
+        .fetch_optional(&app.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(noreply),
+        None => u.public_email.clone().unwrap_or(noreply),
+    }
 }
 
 /// `git update-ref`, optionally with an expected old value (atomic compare-and-swap;

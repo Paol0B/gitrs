@@ -348,6 +348,42 @@ async fn file_raw(
         })
         .await?
         .ok_or_else(|| ApiError::not_found("File"))?;
+    // `lfs=true`: the content an LFS pointer stands for, if stored for this project (E4.4).
+    if p.flag("lfs")? && meta.size <= 512 {
+        let id = meta.id;
+        let data = app
+            .repos
+            .with(app.cfg.repo_path(ctx.id()), move |r| repo::read_blob(r, id))
+            .await?;
+        if let Some((oid, size)) = crate::git::lfs::parse_pointer(&data) {
+            let linked: Option<i64> = sqlx::query_scalar(
+                "SELECT 1 FROM lfs_objects_projects WHERE project_id = ? AND oid = ?",
+            )
+            .bind(ctx.id())
+            .bind(&oid)
+            .fetch_optional(&app.db)
+            .await?;
+            if linked.is_some() {
+                let mut r = crate::git::lfs::serve(&app, &oid, size).await;
+                let name = file_path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&file_path)
+                    .replace('"', "");
+                if let Ok(v) =
+                    axum::http::HeaderValue::from_str(&format!("attachment; filename=\"{name}\""))
+                {
+                    r.headers_mut()
+                        .insert(axum::http::header::CONTENT_DISPOSITION, v);
+                }
+                r.headers_mut().insert(
+                    axum::http::header::X_CONTENT_TYPE_OPTIONS,
+                    axum::http::HeaderValue::from_static("nosniff"),
+                );
+                return Ok(r);
+            }
+        }
+    }
     stream_blob(
         &app,
         ctx.id(),
@@ -394,7 +430,8 @@ async fn blame(
         }
         None => (None, None),
     };
-    let ranges = blame_ranges(&app, ctx.id(), commit, &file_path, start.zip(end)).await?;
+    let mut ranges = blame_ranges(&app, ctx.id(), commit, &file_path, start.zip(end)).await?;
+    entities::attach_commit_users(&app, &mut ranges).await?;
     Ok(Json(json!(ranges)))
 }
 
@@ -532,14 +569,15 @@ async fn compare(
         .await?;
     let (files, overflow) = diff(&app, ctx.id(), base, to).await?;
     let head = commit_info(&app, ctx.id(), to).await?;
-    let mut r = Json(json!({
+    let mut v = json!({
         "commit": if commits.is_empty() { Value::Null } else { entities::commit(&app, &ctx.project, &head) },
         "commits": commits.iter().rev().map(|c| entities::commit(&app, &ctx.project, c)).collect::<Vec<_>>(),
         "diffs": files.iter().map(diff_json).collect::<Vec<_>>(),
         "compare_timeout": false, "compare_same_ref": from == to,
         "web_url": format!("{}/-/compare/{}...{}", entities::project_url(&app, &ctx.project), from_ref, to_ref),
-    }))
-    .into_response();
+    });
+    entities::attach_commit_users(&app, std::slice::from_mut(&mut v)).await?;
+    let mut r = Json(v).into_response();
     mark_overflow(&mut r, overflow);
     Ok(r)
 }
@@ -697,6 +735,7 @@ async fn branches(
     {
         items.push(branch_json(&app, &ctx, &b.name, &b.target, dh).await?);
     }
+    entities::attach_commit_users(&app, &mut items).await?;
     Ok(paginated(
         &app.cfg.external_url,
         &p,
@@ -727,7 +766,9 @@ async fn get_branch(
     let ctx = code_ctx(&app, &auth, &id).await?;
     let target = find_branch(&app, &ctx, &branch).await?;
     let dh = default_head(&app, &ctx).await;
-    Ok(Json(branch_json(&app, &ctx, &branch, &target, dh).await?))
+    let mut v = branch_json(&app, &ctx, &branch, &target, dh).await?;
+    entities::attach_commit_users(&app, std::slice::from_mut(&mut v)).await?;
+    Ok(Json(v))
 }
 
 async fn create_branch(
@@ -924,6 +965,7 @@ async fn tags(
     {
         items.push(tag_json(&app, &ctx, t).await?);
     }
+    entities::attach_commit_users(&app, &mut items).await?;
     Ok(paginated(
         &app.cfg.external_url,
         &p,
@@ -951,7 +993,9 @@ async fn get_tag(
     let t = find_tag(&app, &ctx, &tag)
         .await?
         .ok_or_else(|| ApiError::not_found("Tag"))?;
-    Ok(Json(tag_json(&app, &ctx, &t).await?))
+    let mut v = tag_json(&app, &ctx, &t).await?;
+    entities::attach_commit_users(&app, std::slice::from_mut(&mut v)).await?;
+    Ok(Json(v))
 }
 
 /// Creates a tag (annotated if `message` is given). Used by the tags and releases APIs.
@@ -974,11 +1018,11 @@ pub async fn make_tag(
     let refname = format!("refs/tags/{name}");
     let obj = match message.filter(|m| !m.trim().is_empty()) {
         Some(m) => {
-            let env = cmd::identity_env(&user.name, &cmd::user_email(app, user));
+            let env = cmd::identity_env(&user.name, &cmd::user_email(app, user).await);
             let body = format!(
                 "object {target}\ntype commit\ntag {name}\ntagger {} <{}> {} +0000\n\n{}\n",
                 user.name,
-                cmd::user_email(app, user),
+                cmd::user_email(app, user).await,
                 chrono::Utc::now().timestamp(),
                 m.trim_end()
             );
@@ -1177,6 +1221,7 @@ async fn commits(
         }
         items.push(v);
     }
+    entities::attach_commit_users(&app, &mut items).await?;
     let mut r = Json(Value::Array(items)).into_response();
     let has_more = list.len() as i64 == page.per_page;
     pagination_headers(
@@ -1225,6 +1270,7 @@ pub(super) async fn commit_detail(
 ) -> ApiResult<Value> {
     let c = commit_info(app, ctx.id(), cid).await?;
     let mut v = entities::commit(app, &ctx.project, &c);
+    entities::attach_commit_users(app, std::slice::from_mut(&mut v)).await?;
     v["stats"] = stats(app, ctx.id(), &c).await?;
     let pl: Option<crate::ci::pipeline::PipelineRow> = sqlx::query_as(
         "SELECT * FROM pipelines WHERE project_id = ? AND sha = ? ORDER BY id DESC LIMIT 1",

@@ -74,10 +74,36 @@ export function pageInfo(headers) {
   };
 }
 
+// XHR instead of fetch: only XHR reports upload progress, as onProgress(loaded, total).
+function upload(path, form, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', apiUrl(path));
+    xhr.setRequestHeader('Accept', 'application/json');
+    xhr.setRequestHeader('X-CSRF-Token', session.csrf);
+    if (onProgress) xhr.upload.onprogress = (e) => onProgress(e.loaded, e.total);
+    xhr.onload = () => {
+      let data = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        // non-JSON body
+      }
+      if (xhr.status >= 200 && xhr.status < 300) return resolve(data);
+      if (xhr.status === 401 && unauthorizedHandler) unauthorizedHandler('POST');
+      return reject(new ApiError(xhr.status, errorText(data) || `${xhr.status} ${xhr.statusText}`, data));
+    };
+    xhr.onerror = () => reject(new ApiError(0, 'Network error', null));
+    xhr.send(form);
+  });
+}
+
 export const api = {
+  upload,
   get: (path, query) => request('GET', path, { query }),
   post: (path, body, query) => request('POST', path, { body, query }),
   put: (path, body, query) => request('PUT', path, { body, query }),
+  patch: (path, body, query) => request('PATCH', path, { body, query }),
   del: (path, query) => request('DELETE', path, { query }),
   async text(path, query) {
     return (await request('GET', path, { query, raw: true })).text();

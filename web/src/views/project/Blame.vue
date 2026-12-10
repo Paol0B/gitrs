@@ -15,7 +15,7 @@
                 <router-link :to="commitUrl(range.commit)" class="gl-block gl-truncate gl-font-bold gl-text-default" :title="range.commit.message">
                   {{ firstLine(range.commit.message) }}
                 </router-link>
-                <span class="gl-text-sm gl-text-subtle">{{ range.commit.author_name }} · <time-ago :date="range.commit.authored_date" /></span>
+                <span class="gl-text-sm gl-text-subtle"><commit-author :commit="range.commit" /> · <time-ago :date="range.commit.authored_date" /></span>
               </td>
               <td class="diff-num"><span>{{ range.start + j }}</span></td>
               <td class="diff-code"><template v-if="hl && hl[range.start + j - 1]"><span v-for="(seg, k) in hl[range.start + j - 1]" :key="k" :class="seg.c">{{ seg.t }}</span></template><template v-else>{{ line }}</template></td>
@@ -30,6 +30,7 @@
 <script>
 import { GlAlert, GlButton, GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../../api';
+import CommitAuthor from '../../components/CommitAuthor.vue';
 import PathBreadcrumb from '../../components/PathBreadcrumb.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
 import { highlightLines } from '../../highlight';
@@ -38,7 +39,7 @@ import { fileApi, projectUrl, refUrl } from '../../utils';
 
 export default {
   name: 'ProjectBlame',
-  components: { GlAlert, GlButton, GlLoadingIcon, PathBreadcrumb, TimeAgo },
+  components: { CommitAuthor, GlAlert, GlButton, GlLoadingIcon, PathBreadcrumb, TimeAgo },
   props: { project: { type: Object, required: true } },
   data: () => ({ ref: '', path: '', ranges: null, hl: null, error: '' }),
   computed: {

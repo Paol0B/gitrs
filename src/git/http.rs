@@ -36,8 +36,49 @@ pub fn router() -> Router<AppState> {
         .layer(axum::extract::DefaultBodyLimit::disable())
 }
 
+/// The git and LFS endpoints below a repository path.
+const GIT_SUFFIXES: &[&str] = &[
+    "/info/refs",
+    "/git-upload-pack",
+    "/git-receive-pack",
+    "/info/lfs/objects/batch",
+    "/info/lfs/objects/verify",
+];
+
+/// Projects in subgroups (`/group/sub/project.git/info/refs`): the routes take the namespace as one
+/// segment, so its slashes are percent-encoded before routing (the `Path` extractor decodes them).
+pub fn nested_path(mut req: axum::extract::Request) -> axum::extract::Request {
+    let path = req.uri().path();
+    if path.starts_with("/api/") || path.starts_with("/-/") {
+        return req;
+    }
+    let at = GIT_SUFFIXES
+        .iter()
+        .find_map(|s| path.strip_suffix(s).map(str::len))
+        .or_else(|| path.find("/gitlab-lfs/objects/"));
+    let Some(at) = at else { return req };
+    let (prefix, suffix) = path.split_at(at);
+    let segs: Vec<&str> = prefix.trim_start_matches('/').split('/').collect();
+    if segs.len() < 3 || segs.iter().any(|s| s.is_empty()) {
+        return req;
+    }
+    let (repo, ns) = segs.split_last().expect("3 segments");
+    let mut pq = format!("/{}/{repo}{suffix}", ns.join("%2F"));
+    if let Some(q) = req.uri().query() {
+        pq = format!("{pq}?{q}");
+    }
+    let mut parts = req.uri().clone().into_parts();
+    if let Ok(pq) = pq.parse() {
+        parts.path_and_query = Some(pq);
+        if let Ok(u) = axum::http::Uri::from_parts(parts) {
+            *req.uri_mut() = u;
+        }
+    }
+    req
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Service {
+pub(crate) enum Service {
     Upload,
     Receive,
 }
@@ -51,7 +92,7 @@ impl Service {
     }
 }
 
-fn plain(status: StatusCode, msg: &str) -> Response {
+pub(crate) fn plain(status: StatusCode, msg: &str) -> Response {
     (
         status,
         [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
@@ -72,14 +113,16 @@ fn need_auth() -> Response {
     r
 }
 
-struct Authorized {
-    project_id: i64,
-    user_id: Option<i64>,
-    access: i64,
+pub(crate) struct Authorized {
+    pub project_id: i64,
+    pub user_id: Option<i64>,
+    pub access: i64,
+    /// `<project>.wiki.git`: the project's wiki repository (E6.2).
+    pub wiki: bool,
 }
 
 /// Resolves the project and checks the caller may use `svc` on it.
-async fn authorize(
+pub(crate) async fn authorize(
     app: &App,
     ns: &str,
     repo: &str,
@@ -92,7 +135,12 @@ async fn authorize(
         Ok(None) => return Err(need_auth()),
         Err(e) => return Err(e.into_response()),
     };
-    let path = format!("{ns}/{}", repo.strip_suffix(".git").unwrap_or(repo));
+    let name = repo.strip_suffix(".git").unwrap_or(repo);
+    let (name, wiki) = match name.strip_suffix(".wiki") {
+        Some(n) => (n, true),
+        None => (name, false),
+    };
+    let path = format!("{ns}/{name}");
     let project = match perm::find_project(app, &path).await {
         Ok(p) => p,
         Err(e) => return Err(e.into_response()),
@@ -120,6 +168,7 @@ async fn authorize(
                 project_id: project.id,
                 user_id: user.map(|u| u.id),
                 access: 0,
+                wiki,
             })
         }
         GitIdentity::Anonymous => {
@@ -128,6 +177,7 @@ async fn authorize(
                     project_id: project.id,
                     user_id: None,
                     access: 0,
+                    wiki,
                 })
             } else {
                 Err(need_auth())
@@ -160,8 +210,9 @@ async fn authorize(
                 member.unwrap_or(0)
             };
             let can = match svc {
+                // Anyone who sees the project reads its wiki.
                 Service::Upload => {
-                    access >= crate::models::REPORTER || project.visibility != "private"
+                    wiki || access >= crate::models::REPORTER || project.visibility != "private"
                 }
                 Service::Receive => access >= DEVELOPER,
             };
@@ -175,6 +226,7 @@ async fn authorize(
                 project_id: project.id,
                 user_id: Some(user.id),
                 access,
+                wiki,
             })
         }
     }
@@ -368,8 +420,12 @@ async fn spawn(
     proto: Option<String>,
     body: Body,
 ) -> ApiResult<ProcStream> {
+    let dir = if auth.wiki {
+        crate::api::wiki::ensure_repo(app, auth.project_id).await?
+    } else {
+        app.cfg.repo_path(auth.project_id)
+    };
     let permit = crate::git::cmd::permit(app).await?;
-    let dir = app.cfg.repo_path(auth.project_id);
     let mut c = crate::git::cmd::command(app, None);
     c.arg(svc.name()).arg("--stateless-rpc");
     if advertise {
@@ -388,6 +444,7 @@ async fn spawn(
             auth.project_id,
             auth.user_id.unwrap_or(0),
             auth.access,
+            auth.wiki,
         );
         c.env("GITRS_HOOK_TOKEN", token)
             .env("GITRS_SOCKET", app.cfg.socket_path());

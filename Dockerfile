@@ -30,7 +30,7 @@ FROM docker.io/library/alpine:3.24.4
 LABEL org.opencontainers.image.title="gitrs" \
       org.opencontainers.image.description="Self-hosted git provider in one Rust binary: SQLite, GitLab API v4, gitlab-runner CI" \
       org.opencontainers.image.licenses="GPL-3.0-or-later" \
-      org.opencontainers.image.version="1.0.2" \
+      org.opencontainers.image.version="2.0.0" \
       org.opencontainers.image.source="https://github.com/Paol0B/gitrs"
 RUN apk add --no-cache git ca-certificates \
  && adduser -D -H -h /data -u 10001 gitrs \

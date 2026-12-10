@@ -90,6 +90,18 @@ pub fn start(app: AppState) {
     });
 }
 
+/// Runs the jobs that are due until none is left (tests drive the queue by hand).
+#[cfg(test)]
+pub async fn drain(app: &App) {
+    for _ in 0..100 {
+        match next(app).await.unwrap() {
+            Some(job) => run_one(app, job).await,
+            None => return,
+        }
+    }
+    panic!("the queue does not drain");
+}
+
 async fn next(app: &App) -> ApiResult<Option<Job>> {
     Ok(sqlx::query_as("SELECT id, kind, payload, attempts FROM background_jobs WHERE run_at <= ? ORDER BY run_at, id LIMIT 1")
         .bind(db::now())
@@ -102,6 +114,17 @@ async fn run_one(app: &App, job: Job) {
     let res = match job.kind.as_str() {
         "webhook" => crate::webhooks::deliver(app, &payload, job.attempts + 1).await,
         "maintenance" => maintenance(app, &payload).await,
+        "rebase" => crate::api::mr_ops::rebase_job(app, &payload).await,
+        "auto_merge" => crate::api::mrs::auto_merge_job(app, &payload).await,
+        "fork" => crate::api::forks::fork_job(app, &payload).await,
+        "push_mirror" => crate::api::mirrors::push_job(app, &payload).await,
+        "pull_mirror" => crate::api::mirrors::pull_job(app, &payload).await,
+        "pipeline_schedule" => crate::api::schedules::run_job(app, &payload).await,
+        "bridge" => crate::ci::bridge::run_job(app, &payload).await,
+        "bridge_done" => crate::ci::bridge::done_job(app, &payload).await,
+        "registry_gc" => crate::registry::gc(app)
+            .await
+            .map_err(|e| format!("{:?}", e.body)),
         "delete_project" => {
             crate::api::projects::purge(app, payload["project_id"].as_i64().unwrap_or(0))
                 .await
@@ -154,6 +177,7 @@ async fn maintenance(app: &App, payload: &Value) -> Result<(), String> {
 
 /// Periodic cleanups: sessions, links, signup leftovers, artifacts, stuck jobs, delivery history.
 async fn housekeeping(app: &App) -> ApiResult<()> {
+    crate::api::mirrors::schedule_pulls(app).await?;
     let now = db::now();
     sqlx::query("DELETE FROM sessions WHERE expires_at < ?")
         .bind(&now)
@@ -178,6 +202,9 @@ async fn housekeeping(app: &App) -> ApiResult<()> {
         .await?;
     crate::ci::pipeline::expire_artifacts(app).await?;
     crate::ci::pipeline::fail_stuck_jobs(app).await?;
+    crate::ci::deploy::auto_stop(app).await?;
     crate::mcp::audit::expire(app).await?;
+    // Hourly: waits an hour in the queue, then housekeeping enqueues the next one.
+    enqueue_unique(app, "registry_gc", Value::Object(Default::default()), 3600).await?;
     Ok(())
 }

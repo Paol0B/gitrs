@@ -10,18 +10,22 @@
 
 <script>
 import commit from '@gitlab/svgs/dist/illustrations/empty-state/empty-commit-md.svg?raw';
+import groups from '@gitlab/svgs/dist/illustrations/empty-state/empty-groups-md.svg?raw';
 import issues from '@gitlab/svgs/dist/illustrations/empty-state/empty-issues-md.svg?raw';
 import labels from '@gitlab/svgs/dist/illustrations/empty-state/empty-labels-md.svg?raw';
 import mergeRequests from '@gitlab/svgs/dist/illustrations/empty-state/empty-merge-requests-md.svg?raw';
 import milestone from '@gitlab/svgs/dist/illustrations/empty-state/empty-milestone-md.svg?raw';
+import packages from '@gitlab/svgs/dist/illustrations/empty-state/empty-package-md.svg?raw';
 import pipeline from '@gitlab/svgs/dist/illustrations/empty-state/empty-pipeline-md.svg?raw';
 import projects from '@gitlab/svgs/dist/illustrations/empty-state/empty-projects-md.svg?raw';
 import search from '@gitlab/svgs/dist/illustrations/empty-state/empty-search-md.svg?raw';
+import snippets from '@gitlab/svgs/dist/illustrations/empty-state/empty-snippets-md.svg?raw';
 import variables from '@gitlab/svgs/dist/illustrations/empty-state/empty-variables-md.svg?raw';
+import wiki from '@gitlab/svgs/dist/illustrations/empty-state/empty-wiki-md.svg?raw';
 import todos from '@gitlab/svgs/dist/illustrations/empty-todos-all-done-md.svg?raw';
 import SafeHtml from './SafeHtml.vue';
 
-const ILLUSTRATIONS = { commit, issues, labels, mergeRequests, milestone, pipeline, projects, search, variables, todos };
+const ILLUSTRATIONS = { commit, groups, issues, labels, mergeRequests, milestone, packages, pipeline, projects, search, snippets, variables, todos, wiki };
 
 export default {
   name: 'EmptyState',

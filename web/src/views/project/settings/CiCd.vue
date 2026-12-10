@@ -5,7 +5,9 @@
       <gl-button variant="confirm" @click="openForm(null)">Add variable</gl-button>
     </div>
     <p class="gl-text-subtle">
-      Variables are passed to every job. Protected variables are only exposed to pipelines on protected branches and tags;
+      <template v-if="group">Variables are passed to every job of the projects in this group and its subgroups; a project's own variable with the same key wins.</template>
+      <template v-else>Variables are passed to every job, with those of the groups above the project.</template>
+      Protected variables are only exposed to pipelines on protected branches and tags;
       masked variables are hidden in job logs.
     </p>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
@@ -33,6 +35,8 @@
       </template>
     </gl-table>
 
+    <project-runners :project="project" :group="group" @project-updated="$emit('project-updated', $event)" />
+
     <gl-modal v-model="showForm" modal-id="variable-form" :title="editing ? 'Edit variable' : 'Add variable'" :action-primary="{ text: editing ? 'Save changes' : 'Add variable', attributes: { variant: 'confirm', loading: saving } }" :action-cancel="{ text: 'Cancel' }" @primary.prevent="save">
       <gl-form-group label="Type" label-for="var-type">
         <gl-form-select id="var-type" v-model="form.variable_type" :options="types" />
@@ -53,13 +57,15 @@
 <script>
 import { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon, GlModal, GlTable } from '@gitlab/ui';
 import { api } from '../../../api';
+import ProjectRunners from '../../../components/ProjectRunners.vue';
 import { confirmAction } from '../../../confirm';
-import { projectApi } from '../../../utils';
+import { scopeOf } from '../../../utils';
 
+// Also the group page (/groups/<path>/-/settings/ci_cd).
 export default {
   name: 'ProjectSettingsCiCd',
-  components: { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon, GlModal, GlTable },
-  props: { project: { type: Object, required: true } },
+  components: { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon, GlModal, GlTable, ProjectRunners },
+  props: { project: { type: Object, default: null }, group: { type: Object, default: null } },
   data: () => ({
     variables: [], loading: true, error: '', revealed: {}, showForm: false, editing: null, form: {}, saving: false, formError: '',
     types: [{ value: 'env_var', text: 'Variable' }, { value: 'file', text: 'File' }],
@@ -71,6 +77,11 @@ export default {
       { key: 'actions', label: '', tdClass: 'gl-text-right gl-whitespace-nowrap' },
     ],
   }),
+  computed: {
+    scope() {
+      return scopeOf(this);
+    },
+  },
   created() {
     this.load();
   },
@@ -78,7 +89,7 @@ export default {
     async load() {
       this.loading = true;
       try {
-        this.variables = await api.all(projectApi(this.project, '/variables'));
+        this.variables = await api.all(this.scope.api('/variables'));
       } catch (e) {
         this.error = e.message;
       } finally {
@@ -99,9 +110,9 @@ export default {
       try {
         if (this.editing) {
           const { key, ...body } = this.form;
-          await api.put(projectApi(this.project, `/variables/${encodeURIComponent(key)}`), body);
+          await api.put(this.scope.api(`/variables/${encodeURIComponent(key)}`), body);
         } else {
-          await api.post(projectApi(this.project, '/variables'), { ...this.form, key: this.form.key.trim() });
+          await api.post(this.scope.api('/variables'), { ...this.form, key: this.form.key.trim() });
         }
         this.showForm = false;
         await this.load();
@@ -114,7 +125,7 @@ export default {
     async remove(v) {
       if (!(await confirmAction({ title: 'Delete variable', body: `Delete variable ${v.key}?`, ok: 'Delete variable' }))) return;
       try {
-        await api.del(projectApi(this.project, `/variables/${encodeURIComponent(v.key)}`));
+        await api.del(this.scope.api(`/variables/${encodeURIComponent(v.key)}`));
         await this.load();
       } catch (e) {
         this.error = e.message;

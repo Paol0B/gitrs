@@ -93,6 +93,8 @@ const EVENTS = [
   { key: 'pipeline_events', text: 'Pipeline events' },
   { key: 'job_events', text: 'Job events' },
   { key: 'releases_events', text: 'Releases events' },
+  { key: 'deployment_events', text: 'Deployment events' },
+  { key: 'wiki_page_events', text: 'Wiki page events' },
 ];
 const PER_PAGE = 20;
 

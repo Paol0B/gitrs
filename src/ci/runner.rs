@@ -74,6 +74,7 @@ struct Runner {
     created_by_id: Option<i64>,
     created_at: String,
     contacted_at: Option<String>,
+    runner_type: String,
 }
 
 impl Runner {
@@ -211,9 +212,19 @@ async fn request_job(
         return Ok(none);
     }
     let runner_tags = r.tags();
+    // Project runners take jobs of their projects only, group runners those of the projects below
+    // their group, instance runners those of projects that allow shared runners (E5.5, E6.1).
     let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
-        "SELECT j.id, j.tags, p.protected FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id WHERE j.status = 'pending' ORDER BY j.id LIMIT 200",
+        "SELECT j.id, j.tags, p.protected FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id JOIN projects pr ON pr.id = j.project_id \
+         WHERE j.status = 'pending' AND json_extract(j.definition, '$.trigger') IS NULL AND CASE WHEN ?1 = 'project_type' \
+         THEN j.project_id IN (SELECT project_id FROM runner_projects WHERE runner_id = ?2) \
+         WHEN ?1 = 'group_type' THEN EXISTS (SELECT 1 FROM runner_namespaces rn JOIN namespaces x ON x.id = pr.namespace_id \
+           WHERE rn.runner_id = ?2 AND instr(x.traversal, '/' || rn.namespace_id || '/') > 0) \
+         ELSE pr.shared_runners_enabled = 1 END \
+         ORDER BY j.id LIMIT 200",
     )
+    .bind(&r.runner_type)
+    .bind(r.id)
     .fetch_all(&app.db)
     .await?;
     for (job_id, tags, protected) in candidates {
@@ -251,6 +262,7 @@ async fn request_job(
             tokio::fs::create_dir_all(d).await?;
         }
         tokio::fs::write(&log, b"").await?;
+        crate::ci::deploy::job_status(&app, &j, "running").await?;
         pipeline::update_status(&app, j.pipeline_id).await?;
         pipeline::job_hook(&app, j.id).await?;
         let payload = job_payload(&app, &j, &job_token, &r).await?;
@@ -316,7 +328,46 @@ async fn job_payload(app: &App, j: &JobRow, token: &str, r: &Runner) -> ApiResul
     vars.push(var("CI_JOB_NAME", j.name.clone(), true, false));
     vars.push(var("CI_JOB_STAGE", j.stage.clone(), true, false));
     vars.push(var("CI_JOB_TOKEN", token, false, true));
+    if let Some(image) = crate::registry::image_prefix(app, &p) {
+        vars.push(var("CI_REGISTRY", crate::registry::host(app), true, false));
+        vars.push(var("CI_REGISTRY_IMAGE", image, true, false));
+        vars.push(var("CI_REGISTRY_USER", "gitlab-ci-token", true, false));
+        vars.push(var("CI_REGISTRY_PASSWORD", token, false, true));
+    }
     vars.push(var("CI_REPOSITORY_URL", repo_url.clone(), false, false));
+    let web = entities::project_url(app, &p);
+    vars.push(var("CI_PIPELINE_IID", pl.iid.to_string(), true, false));
+    vars.push(var(
+        "CI_PIPELINE_URL",
+        format!("{web}/-/pipelines/{}", pl.id),
+        true,
+        false,
+    ));
+    vars.push(var(
+        "CI_JOB_URL",
+        format!("{web}/-/jobs/{}", j.id),
+        true,
+        false,
+    ));
+    for (k, v) in pipeline::commit_vars(app, p.id, &pl.sha, &pl.before_sha).await {
+        vars.push(var(&k, v, true, false));
+    }
+    if let Some(env) = def["environment"].as_object() {
+        let name = env.get("name").and_then(Value::as_str).unwrap_or_default();
+        vars.push(var("CI_ENVIRONMENT_NAME", name.to_string(), true, false));
+        vars.push(var(
+            "CI_ENVIRONMENT_SLUG",
+            pipeline::slug(name, 24),
+            true,
+            false,
+        ));
+        if let Some(u) = env.get("url").and_then(Value::as_str) {
+            vars.push(var("CI_ENVIRONMENT_URL", u.to_string(), true, false));
+        }
+        if let Some(t) = env.get("deployment_tier").and_then(Value::as_str) {
+            vars.push(var("CI_ENVIRONMENT_TIER", t.to_string(), true, false));
+        }
+    }
     for scope in ["global_variables", "variables"] {
         for v in def[scope].as_array().into_iter().flatten() {
             vars.push(json!({"key": v["key"], "value": v["value"], "public": true, "masked": false, "file": false, "raw": v["raw"]}));
@@ -344,17 +395,35 @@ async fn job_payload(app: &App, j: &JobRow, token: &str, r: &Runner) -> ApiResul
     if !after.is_empty() {
         steps.push(json!({"name": "after_script", "script": after, "timeout": timeout, "when": "always", "allow_failure": true}));
     }
-    let artifacts: Vec<Value> = match def["artifacts"].as_object() {
-        Some(a) => vec![json!({
-            "name": a.get("name").and_then(Value::as_str).unwrap_or("artifacts"), "untracked": false,
-            "paths": a.get("paths").cloned().unwrap_or(json!([])), "exclude": a.get("exclude").cloned().unwrap_or(json!([])),
-            "when": a.get("when").and_then(Value::as_str).unwrap_or("on_success"), "artifact_type": "archive",
-            "artifact_format": "zip", "expire_in": a.get("expire_in").cloned().unwrap_or(Value::Null),
-        })],
-        None => vec![],
-    };
+    let mut artifacts: Vec<Value> = vec![];
+    if let Some(a) = def["artifacts"].as_object() {
+        if a.get("paths")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty())
+        {
+            artifacts.push(json!({
+                "name": a.get("name").and_then(Value::as_str).unwrap_or("artifacts"), "untracked": false,
+                "paths": a.get("paths").cloned().unwrap_or(json!([])), "exclude": a.get("exclude").cloned().unwrap_or(json!([])),
+                "when": a.get("when").and_then(Value::as_str).unwrap_or("on_success"), "artifact_type": "archive",
+                "artifact_format": "zip", "expire_in": a.get("expire_in").cloned().unwrap_or(Value::Null),
+            }));
+        }
+        // JUnit reports are uploaded even when the job fails, as their own gzip artifact (E5.2).
+        if a.get("junit")
+            .and_then(Value::as_array)
+            .is_some_and(|p| !p.is_empty())
+        {
+            artifacts.push(json!({
+                "name": "junit", "untracked": false, "paths": a["junit"], "exclude": [], "when": "always",
+                "artifact_type": "junit", "artifact_format": "gzip", "expire_in": a.get("expire_in").cloned().unwrap_or(Value::Null),
+            }));
+        }
+    }
     let refspecs = if pl.tag {
         vec![format!("+refs/tags/{0}:refs/tags/{0}", pl.r#ref)]
+    } else if pl.r#ref.starts_with("refs/") {
+        // MR pipelines run on refs/merge-requests/<iid>/head.
+        vec![format!("+{0}:{0}", pl.r#ref)]
     } else {
         vec![format!("+refs/heads/{0}:refs/remotes/origin/{0}", pl.r#ref)]
     };
@@ -362,7 +431,7 @@ async fn job_payload(app: &App, j: &JobRow, token: &str, r: &Runner) -> ApiResul
         "id": j.id, "token": token, "allow_git_fetch": true,
         "job_info": {"id": j.id, "name": j.name, "stage": j.stage, "tag_list": j.tag_list(), "pipeline_id": pl.id, "project_id": p.id,
             "project_name": p.name, "project_full_path": p.full_path(), "user_id": j.user_id.unwrap_or(0),
-            "namespace_id": p.owner_id, "root_namespace_id": p.owner_id, "organization_id": 1},
+            "namespace_id": p.namespace_id, "root_namespace_id": crate::models::traversal_ids(&p.namespace_traversal).first(), "organization_id": 1},
         "git_info": {"repo_url": repo_url, "ref": pl.r#ref, "sha": pl.sha, "before_sha": pl.before_sha,
             "ref_type": if pl.tag { "tag" } else { "branch" }, "refspecs": refspecs, "depth": 20,
             "repo_object_format": "sha1", "protected": pl.protected},
@@ -401,11 +470,12 @@ async fn dependencies(app: &App, j: &JobRow, token: &str) -> ApiResult<Vec<Value
     };
     let mut out = vec![];
     for d in selected {
-        let art: Option<(String, i64)> =
-            sqlx::query_as("SELECT filename, size FROM job_artifacts WHERE job_id = ?")
-                .bind(d.id)
-                .fetch_optional(&app.db)
-                .await?;
+        let art: Option<(String, i64)> = sqlx::query_as(
+            "SELECT filename, size FROM job_artifacts WHERE job_id = ? AND file_type = 'archive'",
+        )
+        .bind(d.id)
+        .fetch_optional(&app.db)
+        .await?;
         if let Some((filename, size)) = art {
             out.push(json!({"id": d.id, "token": token, "name": d.name, "artifacts_file": {"filename": filename, "size": size}}));
         }
@@ -608,14 +678,20 @@ async fn upload_artifacts(
     let Some(j) = job_for_token(&app, &headers, None, id).await? else {
         return Ok(forbidden());
     };
-    if q.artifact_type.as_deref().is_some_and(|t| t != "archive")
-        || q.artifact_format.as_deref().is_some_and(|f| f != "zip")
-    {
-        return Err(ApiError::bad_request(
-            "only artifact_type=archive and artifact_format=zip are supported",
-        ));
-    }
-    let limit = app.cfg.max_artifact_size;
+    let junit = match (q.artifact_type.as_deref(), q.artifact_format.as_deref()) {
+        (None | Some("archive"), None | Some("zip")) => false,
+        (Some("junit"), None | Some("gzip")) => true,
+        _ => {
+            return Err(ApiError::bad_request(
+                "only artifact_type=archive (zip) and artifact_type=junit (gzip) are supported",
+            ));
+        }
+    };
+    let limit = if junit {
+        app.cfg.max_junit_size
+    } else {
+        app.cfg.max_artifact_size
+    };
     // Larger bodies are refused unread; smaller oversized ones are drained (params::drain_field).
     if let Some(len) = headers
         .get(header::CONTENT_LENGTH)
@@ -625,11 +701,15 @@ async fn upload_artifacts(
     {
         return Err(ApiError::too_large("413 Request Entity Too Large"));
     }
-    let path = pipeline::artifact_path(&app, j.project_id, j.id);
+    let path = if junit {
+        pipeline::junit_path(&app, j.project_id, j.id)
+    } else {
+        pipeline::artifact_path(&app, j.project_id, j.id)
+    };
     if let Some(d) = path.parent() {
         tokio::fs::create_dir_all(d).await?;
     }
-    let tmp = path.with_extension("zip.part");
+    let tmp = path.with_extension("part");
     let mut written: u64 = 0;
     let mut filename = "artifacts.zip".to_string();
     let mut got_file = false;
@@ -680,17 +760,22 @@ async fn upload_artifacts(
         None => Some(db::in_secs(app.cfg.default_artifact_expiry as i64)),
     };
     sqlx::query(
-        "INSERT INTO job_artifacts (job_id, project_id, filename, size, expire_at, created_at) VALUES (?,?,?,?,?,?) \
-         ON CONFLICT(job_id) DO UPDATE SET filename = excluded.filename, size = excluded.size, expire_at = excluded.expire_at",
+        "INSERT INTO job_artifacts (job_id, project_id, file_type, file_format, filename, size, expire_at, created_at) VALUES (?,?,?,?,?,?,?,?) \
+         ON CONFLICT(job_id, file_type) DO UPDATE SET filename = excluded.filename, size = excluded.size, expire_at = excluded.expire_at",
     )
     .bind(j.id)
     .bind(j.project_id)
+    .bind(if junit { "junit" } else { "archive" })
+    .bind(if junit { "gzip" } else { "zip" })
     .bind(&filename)
     .bind(written as i64)
     .bind(expire_at)
     .bind(db::now())
     .execute(&app.db)
     .await?;
+    if junit {
+        super::reports::summarize(&app, &j).await?;
+    }
     Ok((StatusCode::CREATED, Json(json!({}))).into_response())
 }
 
@@ -729,11 +814,12 @@ async fn download_artifacts(
 }
 
 pub async fn serve_artifact(app: &App, j: &JobRow) -> ApiResult<Response> {
-    let art: Option<(String, i64)> =
-        sqlx::query_as("SELECT filename, size FROM job_artifacts WHERE job_id = ?")
-            .bind(j.id)
-            .fetch_optional(&app.db)
-            .await?;
+    let art: Option<(String, i64)> = sqlx::query_as(
+        "SELECT filename, size FROM job_artifacts WHERE job_id = ? AND file_type = 'archive'",
+    )
+    .bind(j.id)
+    .fetch_optional(&app.db)
+    .await?;
     let Some((filename, size)) = art else {
         return Err(ApiError::not_found("Artifact"));
     };
@@ -777,8 +863,8 @@ async fn runner_json(app: &App, r: &Runner, details: bool) -> ApiResult<Value> {
     .fetch_optional(&app.db)
     .await?;
     let mut v = json!({
-        "id": r.id, "description": r.description, "ip_address": ip, "active": !r.paused, "paused": r.paused, "is_shared": true,
-        "runner_type": "instance_type", "name": "gitlab-runner", "online": online(r.contacted_at.as_deref()),
+        "id": r.id, "description": r.description, "ip_address": ip, "active": !r.paused, "paused": r.paused,
+        "is_shared": r.runner_type == "instance_type", "runner_type": r.runner_type, "name": "gitlab-runner", "online": online(r.contacted_at.as_deref()),
         "created_by": entities::user_opt(app, created_by.as_ref()), "created_at": r.created_at,
         "status": status(r.paused, r.contacted_at.as_deref()), "job_execution_status": if busy.is_some() { "active" } else { "idle" },
     });
@@ -923,16 +1009,29 @@ async fn admin_delete(
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// `POST /user/runners`: instance runners (administrators), project runners (`project_id`,
+/// Maintainer of that project, E5.5) or group runners (`group_id`, Owner of that group, E6.1).
 async fn admin_create(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<Response> {
-    let admin = auth.admin()?;
-    match p.str("runner_type").as_deref() {
-        Some("instance_type") | None => {}
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "only instance_type runners are supported",
-            ));
+    let (admin, kind, project, group) = match p.str("runner_type").as_deref() {
+        Some("instance_type") | None => (auth.admin()?.clone(), "instance_type", None, None),
+        Some("project_type") => {
+            let pid = p
+                .i64("project_id")?
+                .ok_or_else(|| ApiError::param("project_id is missing"))?;
+            let ctx = crate::perm::project_ctx(&app, &auth, &pid.to_string()).await?;
+            ctx.require(crate::models::MAINTAINER)?;
+            (ctx.user()?.clone(), "project_type", Some(pid), None)
         }
-    }
+        Some("group_type") => {
+            let gid = p
+                .i64("group_id")?
+                .ok_or_else(|| ApiError::param("group_id is missing"))?;
+            let ctx = crate::perm::group_ctx(&app, &auth, &gid.to_string()).await?;
+            ctx.require(crate::models::OWNER)?;
+            (auth.user()?.clone(), "group_type", None, Some(gid))
+        }
+        Some(_) => return Err(ApiError::param("runner_type does not have a valid value")),
+    };
     let token = crypto::new_token("glrt-");
     let access = p
         .str("access_level")
@@ -941,8 +1040,8 @@ async fn admin_create(State(app): State<AppState>, auth: Auth, p: Params) -> Api
         return Err(ApiError::param("access_level does not have a valid value"));
     }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO runners (token_hash, description, tag_list, run_untagged, paused, locked, access_level, maximum_timeout, maintenance_note, created_by_id, created_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        "INSERT INTO runners (token_hash, description, tag_list, run_untagged, paused, locked, access_level, maximum_timeout, maintenance_note, created_by_id, created_at, runner_type) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(crypto::hash_token(&token))
     .bind(p.str("description").unwrap_or_default())
@@ -955,8 +1054,29 @@ async fn admin_create(State(app): State<AppState>, auth: Auth, p: Params) -> Api
     .bind(p.str("maintenance_note"))
     .bind(admin.id)
     .bind(db::now())
+    .bind(kind)
     .fetch_one(&app.db)
     .await?;
+    if let Some(pid) = project {
+        sqlx::query(
+            "INSERT INTO runner_projects (runner_id, project_id, created_at) VALUES (?,?,?)",
+        )
+        .bind(id)
+        .bind(pid)
+        .bind(db::now())
+        .execute(&app.db)
+        .await?;
+    }
+    if let Some(gid) = group {
+        sqlx::query(
+            "INSERT INTO runner_namespaces (runner_id, namespace_id, created_at) VALUES (?,?,?)",
+        )
+        .bind(id)
+        .bind(gid)
+        .bind(db::now())
+        .execute(&app.db)
+        .await?;
+    }
     Ok((
         StatusCode::CREATED,
         Json(json!({"id": id, "token": token, "token_expires_at": null})),

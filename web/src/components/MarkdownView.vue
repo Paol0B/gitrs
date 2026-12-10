@@ -2,13 +2,14 @@
   <div>
     <gl-loading-icon v-if="loading" size="sm" class="gl-my-3" />
     <p v-else-if="error" class="gl-text-danger">{{ error }}</p>
-    <safe-html v-else class="gl-markdown md" :html="rendered" />
+    <safe-html v-else class="gl-markdown md" :html="shown" :tasks="tasks" @toggle-task="$emit('toggle-task', $event)" />
   </div>
 </template>
 
 <script>
 import { GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../api';
+import { wikiUploads } from '../wiki';
 import SafeHtml from './SafeHtml.vue';
 
 const cache = new Map();
@@ -22,8 +23,17 @@ export default {
     // Server-rendered HTML when the API already returns it (e.g. description_html).
     html: { type: String, default: null },
     projectPath: { type: String, default: null },
+    // Clickable task checkboxes (emits "toggle-task", see SafeHtml).
+    tasks: { type: Boolean, default: false },
+    // Wiki pages: where relative `uploads/…` links point (the wiki's raw file endpoint).
+    uploadsBase: { type: String, default: null },
   },
   data: () => ({ rendered: '', loading: false, error: '' }),
+  computed: {
+    shown() {
+      return this.uploadsBase ? wikiUploads(this.rendered, this.uploadsBase) : this.rendered;
+    },
+  },
   watch: {
     text: { handler: 'render', immediate: true },
     html: 'render',

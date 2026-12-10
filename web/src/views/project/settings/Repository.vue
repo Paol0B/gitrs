@@ -1,6 +1,7 @@
 <template>
   <div>
-    <h1 class="gl-mt-0 gl-text-size-h1">Protected branches</h1>
+    <h1 class="gl-mt-0 gl-text-size-h1">Repository settings</h1>
+    <h2 class="gl-mt-5 gl-heading-3">Protected branches</h2>
     <p class="gl-text-subtle">
       Protected branches limit who can push and merge, and forbid force pushes unless allowed. Wildcards like <code>release/*</code> are supported.
     </p>
@@ -17,6 +18,7 @@
         <gl-form-select id="pb-push" v-model="form.push_access_level" :options="levels" />
       </gl-form-group>
       <gl-form-checkbox v-model="form.allow_force_push" class="gl-mb-2">Allow force push</gl-form-checkbox>
+      <gl-form-checkbox v-model="form.code_owner_approval_required" class="gl-mb-2">Require approval from code owners</gl-form-checkbox>
       <gl-button variant="confirm" :disabled="!form.name.trim()" :loading="saving" @click="protect">Protect</gl-button>
     </div>
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
@@ -24,28 +26,47 @@
       <template #cell(name)="{ item }"><code>{{ item.name }}</code></template>
       <template #cell(merge)="{ item }">{{ describe(item.merge_access_levels) }}</template>
       <template #cell(push)="{ item }">{{ describe(item.push_access_levels) }}</template>
-      <template #cell(force)="{ item }">{{ item.allow_force_push ? 'Allowed' : 'Not allowed' }}</template>
+      <template #cell(force)="{ item }">
+        <gl-toggle :value="item.allow_force_push" :is-loading="busy === `${item.id}:allow_force_push`" :label="`Allow force push to ${item.name}`" label-position="hidden" @change="patch(item, 'allow_force_push', $event)" />
+      </template>
+      <template #cell(owners)="{ item }">
+        <gl-toggle
+          :value="item.code_owner_approval_required"
+          :is-loading="busy === `${item.id}:code_owner_approval_required`"
+          :label="`Require code owner approval on ${item.name}`"
+          label-position="hidden"
+          @change="patch(item, 'code_owner_approval_required', $event)"
+        />
+      </template>
       <template #cell(actions)="{ item }">
         <gl-button size="small" variant="danger" category="secondary" @click="unprotect(item)">Unprotect</gl-button>
       </template>
     </gl-table>
+
+    <h2 class="gl-mt-8 gl-heading-3">Mirroring repositories</h2>
+    <p class="gl-text-subtle">
+      Push mirrors receive this repository's branches and tags after each push (at most every 5 minutes); a pull mirror updates this repository from another one.
+      Credentials are stored encrypted and never shown again.
+    </p>
+    <mirror-settings :project="project" />
   </div>
 </template>
 
 <script>
-import { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable } from '@gitlab/ui';
+import { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable, GlToggle } from '@gitlab/ui';
 import { api } from '../../../api';
+import MirrorSettings from '../../../components/MirrorSettings.vue';
 import { confirmAction } from '../../../confirm';
 import { refNames } from '../../../refs';
 import { ACCESS_NAMES, projectApi } from '../../../utils';
 
 export default {
   name: 'ProjectSettingsRepository',
-  components: { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable },
+  components: { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable, GlToggle, MirrorSettings },
   props: { project: { type: Object, required: true } },
   data: () => ({
-    protectedBranches: [], branches: [], loading: true, saving: false, error: '',
-    form: { name: '', merge_access_level: 40, push_access_level: 40, allow_force_push: false },
+    protectedBranches: [], branches: [], loading: true, saving: false, error: '', busy: '',
+    form: { name: '', merge_access_level: 40, push_access_level: 40, allow_force_push: false, code_owner_approval_required: false },
     levels: [
       { value: 40, text: 'Maintainers' },
       { value: 30, text: 'Developers + Maintainers' },
@@ -55,7 +76,8 @@ export default {
       { key: 'name', label: 'Branch' },
       { key: 'merge', label: 'Allowed to merge' },
       { key: 'push', label: 'Allowed to push' },
-      { key: 'force', label: 'Force push' },
+      { key: 'force', label: 'Allowed to force push' },
+      { key: 'owners', label: 'Code owner approval' },
       { key: 'actions', label: '', tdClass: 'gl-text-right' },
     ],
   }),
@@ -87,6 +109,17 @@ export default {
         this.error = e.message;
       } finally {
         this.saving = false;
+      }
+    },
+    async patch(pb, field, value) {
+      this.busy = `${pb.id}:${field}`;
+      try {
+        const updated = await api.patch(projectApi(this.project, `/protected_branches/${encodeURIComponent(pb.name)}`), { [field]: value });
+        this.protectedBranches = this.protectedBranches.map((b) => (b.id === pb.id ? updated : b));
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.busy = '';
       }
     },
     async unprotect(pb) {

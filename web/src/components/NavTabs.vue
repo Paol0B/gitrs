@@ -4,6 +4,7 @@
       <router-link
         :to="item.to"
         role="tab"
+        :aria-selected="String(active(item))"
         class="nav-link gl-tab-nav-item"
         :class="{ 'active gl-tab-nav-item-active': active(item) }"
       >

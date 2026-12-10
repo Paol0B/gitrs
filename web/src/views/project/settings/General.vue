@@ -33,6 +33,9 @@
       <gl-form-group label="Default branch">
         <ref-selector v-model="form.default_branch" :project="project" :tags="false" header-text="Default branch" />
       </gl-form-group>
+      <gl-form-group label="Git Large File Storage (LFS)" description="Stores large files such as audio, video and graphics outside the Git repository.">
+        <gl-form-checkbox v-model="form.lfs_enabled">Enable Git LFS</gl-form-checkbox>
+      </gl-form-group>
 
       <h2 class="gl-mt-6 gl-heading-3">Merge requests</h2>
       <gl-form-group label="Merge method">
@@ -49,8 +52,16 @@
       <gl-form-group label="Required approvals" label-for="p-approvals" description="Number of approvals required before a merge request can be merged (0 = optional).">
         <gl-form-input id="p-approvals" v-model.number="form.approvals_before_merge" type="number" min="0" max="10" class="gl-w-15" />
       </gl-form-group>
+      <gl-form-group label="Approval settings">
+        <gl-form-checkbox v-model="form.merge_requests_author_approval">Allow the merge request author to approve it</gl-form-checkbox>
+        <gl-form-checkbox v-model="form.reset_approvals_on_push">Remove all approvals when commits are added to the source branch</gl-form-checkbox>
+      </gl-form-group>
       <gl-button type="submit" variant="confirm" :loading="saving">Save changes</gl-button>
     </gl-form>
+
+    <h2 class="gl-mt-6 gl-heading-3">Approval rules</h2>
+    <p class="gl-text-subtle">Each rule names who can approve and how many approvals it needs; all rules must be satisfied before merging.</p>
+    <approval-rules ref="rules" :project="project" />
 
     <template v-if="isOwner">
       <h2 class="gl-mt-8 gl-heading-3">Change path</h2>
@@ -66,6 +77,15 @@
           </gl-form-input-group>
         </gl-form-group>
         <gl-button type="submit" variant="danger" :loading="renaming" :disabled="!path.trim() || path === project.path">Change path</gl-button>
+      </gl-form>
+
+      <h2 class="gl-mt-8 gl-heading-3">Transfer project</h2>
+      <p class="gl-text-subtle">Move the project to another namespace where you can create projects. Its URL and Git remote change; clones must update their remote URL.</p>
+      <gl-form class="gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="transfer">
+        <gl-form-group label="New namespace" label-for="p-transfer" class="gl-mb-0">
+          <namespace-select id="p-transfer" v-model="transferTo" :exclude="project.namespace ? project.namespace.id : null" placeholder="Select a namespace" @selected="transferNs = $event" />
+        </gl-form-group>
+        <gl-button type="submit" variant="danger" :loading="transferring" :disabled="!transferTo">Transfer project</gl-button>
       </gl-form>
 
       <h2 class="gl-mt-8 gl-heading-3 gl-text-danger">Delete project</h2>
@@ -92,32 +112,35 @@ import {
   GlAlert, GlButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlFormTextarea, GlInputGroupText, GlModal,
 } from '@gitlab/ui';
 import { api } from '../../../api';
+import ApprovalRules from '../../../components/ApprovalRules.vue';
 import AvatarPicker from '../../../components/AvatarPicker.vue';
+import NamespaceSelect from '../../../components/NamespaceSelect.vue';
 import RefSelector from '../../../components/RefSelector.vue';
+import { confirmAction } from '../../../confirm';
 import { session } from '../../../session';
 import { accessLevel, ACCESS, projectApi } from '../../../utils';
 
 const FIELDS = [
-  'name', 'description', 'visibility', 'default_branch', 'merge_method', 'squash_option',
+  'name', 'description', 'visibility', 'default_branch', 'lfs_enabled', 'merge_method', 'squash_option',
   'only_allow_merge_if_pipeline_succeeds', 'only_allow_merge_if_all_discussions_are_resolved',
-  'remove_source_branch_after_merge', 'approvals_before_merge',
+  'remove_source_branch_after_merge', 'approvals_before_merge', 'merge_requests_author_approval', 'reset_approvals_on_push',
 ];
 
 export default {
   name: 'ProjectSettingsGeneral',
   components: {
-    AvatarPicker, GlAlert, GlButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlFormTextarea, GlInputGroupText, GlModal, RefSelector,
+    ApprovalRules, AvatarPicker, GlAlert, GlButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlFormTextarea, GlInputGroupText, GlModal, NamespaceSelect, RefSelector,
   },
   props: { project: { type: Object, required: true } },
   data() {
     const form = Object.fromEntries(FIELDS.map((f) => [f, this.project[f]]));
     form.description = form.description || '';
-    form.merge_method = form.merge_method === 'ff' ? 'ff' : 'merge';
+    if (!['ff', 'rebase_merge'].includes(form.merge_method)) form.merge_method = 'merge';
     form.squash_option = form.squash_option || 'default_off';
     form.approvals_before_merge = Number(form.approvals_before_merge) || 0;
     return {
       session, form, path: this.project.path, saving: false, saved: false, renaming: false, error: '',
-      showDelete: false, confirmText: '', deleting: false, deleteError: '',
+      showDelete: false, confirmText: '', deleting: false, deleteError: '', transferTo: null, transferNs: null, transferring: false,
       visibilities: [
         { value: 'private', text: 'Private: only project members can see it' },
         { value: 'internal', text: 'Internal: any signed-in user can see it' },
@@ -125,6 +148,7 @@ export default {
       ],
       mergeMethods: [
         { value: 'merge', text: 'Merge commit: every merge creates a merge commit' },
+        { value: 'rebase_merge', text: 'Merge commit with semi-linear history: every merge creates a merge commit; merging requires a rebased source branch' },
         { value: 'ff', text: 'Fast-forward merge: no merge commits; merging requires a rebased source branch' },
       ],
       squashOptions: [
@@ -148,9 +172,12 @@ export default {
       const body = { ...this.form };
       if (!this.isOwner) delete body.visibility;
       if (!body.default_branch) delete body.default_branch;
+      // The JSON value is ANDed with the instance setting: send it only when changed.
+      if (body.lfs_enabled === this.project.lfs_enabled) delete body.lfs_enabled;
       try {
         this.$emit('project-updated', await api.put(projectApi(this.project), body));
         this.saved = true;
+        this.$refs.rules.load(); // "Required approvals" is the any_approver rule
       } catch (e) {
         this.error = e.message;
       } finally {
@@ -167,6 +194,22 @@ export default {
         this.error = e.message;
       } finally {
         this.renaming = false;
+      }
+    },
+    async transfer() {
+      const to = this.transferNs ? this.transferNs.full_path : '';
+      const body = `Move ${this.project.path_with_namespace} to ${to}/${this.project.path}? Clones must update their remote URL.`;
+      if (!(await confirmAction({ title: 'Transfer project', body, ok: 'Transfer project' }))) return;
+      this.transferring = true;
+      this.error = '';
+      try {
+        this.$emit('project-updated', await api.put(projectApi(this.project, '/transfer'), { namespace: this.transferTo }));
+        this.transferTo = null;
+        this.saved = true;
+      } catch (e) {
+        this.error = e.message;
+      } finally {
+        this.transferring = false;
       }
     },
     async remove() {

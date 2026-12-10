@@ -1030,6 +1030,11 @@ async fn tools_end_to_end() {
             .iter()
             .all(|d| d["id"] != did.as_str())
     );
+    // The MR's author approves: allowed only with merge_requests_author_approval (1.3).
+    sqlx::query("UPDATE projects SET merge_requests_author_approval = 1")
+        .execute(&app.db)
+        .await
+        .unwrap();
     ok(
         app,
         &wr,

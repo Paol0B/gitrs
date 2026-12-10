@@ -19,6 +19,16 @@ pub struct User {
     pub color_mode_id: i64,
     pub ui_prefs: String,
     pub avatar: Option<String>,
+    pub commit_email_id: Option<i64>,
+    pub status_emoji: Option<String>,
+    pub status_message: Option<String>,
+    pub status_availability: Option<String>,
+    pub status_clear_at: Option<String>,
+    pub location: String,
+    pub organization: String,
+    pub job_title: String,
+    pub website_url: String,
+    pub pronouns: String,
 }
 
 /// GitLab's appearance ids (lib/gitlab/themes.rb, color_schemes.rb, color_modes.rb in 19.6),
@@ -75,7 +85,7 @@ impl User {
 #[derive(Debug, Clone, FromRow)]
 pub struct Project {
     pub id: i64,
-    pub owner_id: i64,
+    pub namespace_id: i64,
     pub path: String,
     pub name: String,
     pub description: String,
@@ -93,24 +103,129 @@ pub struct Project {
     pub updated_at: String,
     pub last_activity_at: String,
     pub avatar: Option<String>,
-    /// Joined from users.
+    pub merge_requests_author_approval: bool,
+    pub reset_approvals_on_push: bool,
+    pub forked_from_id: Option<i64>,
+    pub import_status: String,
+    pub import_error: Option<String>,
+    pub lfs_enabled: bool,
+    pub shared_runners_enabled: bool,
+    /// Joined from the namespace: its full path and name (the user's name for personal ones).
     pub owner_username: String,
     pub owner_name: String,
+    /// The user of a personal namespace, who owns its projects; None for group projects.
+    pub owner_id: Option<i64>,
+    pub namespace_kind: String,
+    /// '/root/…/namespace/' ids (see `Namespace::traversal`).
+    pub namespace_traversal: String,
+    /// "Acme / Tools" for groups (names from the root down); the owner's name otherwise.
+    pub namespace_full_name: String,
 }
 
-pub const PROJECT_SELECT: &str = "SELECT p.id, p.owner_id, p.path, p.name, p.description, p.visibility, p.default_branch, \
+pub const PROJECT_SELECT: &str = "SELECT p.id, p.namespace_id, p.path, p.name, p.description, p.visibility, p.default_branch, \
     p.merge_method, p.squash_option, p.only_allow_merge_if_pipeline_succeeds, \
     p.only_allow_merge_if_all_discussions_are_resolved, p.approvals_before_merge, \
     p.remove_source_branch_after_merge, p.ci_config_path, p.created_by_id, p.created_at, p.updated_at, \
-    p.last_activity_at, p.avatar, u.username AS owner_username, u.name AS owner_name \
-    FROM projects p JOIN users u ON u.id = p.owner_id";
+    p.last_activity_at, p.avatar, p.merge_requests_author_approval, p.reset_approvals_on_push, \
+    p.forked_from_id, p.import_status, p.import_error, p.lfs_enabled, p.shared_runners_enabled, \
+    n.full_path AS owner_username, COALESCE(nu.name, n.name) AS owner_name, n.user_id AS owner_id, \
+    n.kind AS namespace_kind, n.traversal AS namespace_traversal, \
+    CASE WHEN n.kind = 'group' THEN (SELECT group_concat(a.name, ' / ' ORDER BY length(a.traversal)) FROM namespaces a \
+      WHERE instr(n.traversal, '/' || a.id || '/') > 0) ELSE COALESCE(nu.name, n.name) END AS namespace_full_name \
+    FROM projects p JOIN namespaces n ON n.id = p.namespace_id LEFT JOIN users nu ON nu.id = n.user_id";
+
+/// A user's personal namespace or a group (SPEC-EVOLUTIVA E6.1).
+#[derive(Debug, Clone, FromRow)]
+pub struct Namespace {
+    pub id: i64,
+    pub kind: String,
+    pub parent_id: Option<i64>,
+    pub path: String,
+    pub name: String,
+    pub full_path: String,
+    /// The ids from the root down to this namespace, '/1/5/9/': groups never move, so ancestor
+    /// checks are a substring test.
+    pub traversal: String,
+    pub user_id: Option<i64>,
+    pub description: String,
+    pub visibility: String,
+    pub avatar: Option<String>,
+    pub created_at: String,
+}
+
+impl Namespace {
+    pub fn is_group(&self) -> bool {
+        self.kind == "group"
+    }
+    /// Ids from the root down to this namespace.
+    pub fn ancestors(&self) -> Vec<i64> {
+        traversal_ids(&self.traversal)
+    }
+}
+
+pub fn traversal_ids(t: &str) -> Vec<i64> {
+    t.split('/').filter_map(|x| x.parse().ok()).collect()
+}
+
+pub const NAMESPACE_COLS: &str = "id, kind, parent_id, path, name, full_path, traversal, user_id, description, visibility, avatar, created_at";
+
+/// Groups nest at most this deep (E6.1).
+pub const MAX_GROUP_DEPTH: usize = 8;
+
+/// Visibility levels in order, for "a child is never more visible than its parent".
+pub fn visibility_rank(v: &str) -> u8 {
+    match v {
+        "public" => 2,
+        "internal" => 1,
+        _ => 0,
+    }
+}
 
 impl Project {
+    /// SQL condition on `labels` / `milestones` rows usable here: the project's and its groups'
+    /// (`alias`: the table alias with its dot, or "").
+    pub fn scope_sql(&self, alias: &str) -> String {
+        let groups = self.group_ids();
+        if groups.is_empty() {
+            format!("{alias}project_id = {}", self.id)
+        } else {
+            let ids = groups
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(
+                "({alias}project_id = {} OR {alias}group_id IN ({ids}))",
+                self.id
+            )
+        }
+    }
+    /// Full path of one of the project's groups.
+    pub fn group_path(&self, group_id: i64) -> Option<String> {
+        let i = traversal_ids(&self.namespace_traversal)
+            .iter()
+            .position(|g| *g == group_id)?;
+        Some(
+            self.owner_username
+                .split('/')
+                .take(i + 1)
+                .collect::<Vec<_>>()
+                .join("/"),
+        )
+    }
+    /// Ids of the groups above the project (empty for personal projects).
+    pub fn group_ids(&self) -> Vec<i64> {
+        if self.namespace_kind == "group" {
+            traversal_ids(&self.namespace_traversal)
+        } else {
+            vec![]
+        }
+    }
     pub fn full_path(&self) -> String {
         format!("{}/{}", self.owner_username, self.path)
     }
     pub fn full_name(&self) -> String {
-        format!("{} / {}", self.owner_name, self.name)
+        format!("{} / {}", self.namespace_full_name, self.name)
     }
 }
 

@@ -12,7 +12,9 @@ use crate::db;
 use crate::entities;
 use crate::error::{ApiError, ApiResult};
 use crate::git::cmd;
-use crate::models::{MAINTAINER, OWNER, Project, User, valid_access_level, valid_path};
+use crate::models::{
+    MAINTAINER, Namespace, OWNER, Project, User, valid_access_level, valid_path, visibility_rank,
+};
 use crate::params::{Params, paginated};
 use crate::perm::{self, ProjectCtx};
 use crate::state::{App, AppState};
@@ -33,7 +35,7 @@ pub fn router() -> Router<AppState> {
             "/api/v4/projects/{id}/members",
             get(members).post(add_member),
         )
-        .route("/api/v4/projects/{id}/members/all", get(members))
+        .route("/api/v4/projects/{id}/members/all", get(members_all))
         .route(
             "/api/v4/projects/{id}/members/{user_id}",
             get(get_member).put(update_member).delete(remove_member),
@@ -44,7 +46,7 @@ pub fn router() -> Router<AppState> {
         )
         .route(
             "/api/v4/projects/{id}/protected_branches/{name}",
-            get(get_protected).delete(unprotect),
+            get(get_protected).delete(unprotect).patch(update_protected),
         )
         .route(
             "/api/v4/projects/{id}/variables",
@@ -86,6 +88,16 @@ pub async fn project_json(app: &App, ctx: &ProjectCtx) -> ApiResult<Value> {
                     .map(|e| e.name))
             })
             .await?;
+    }
+    // The fork's origin is named only to those who can see it.
+    if let Some(f) = &x.forked_from {
+        let member = match &ctx.user {
+            Some(u) => perm::member_level(app, f, u.id).await?,
+            None => None,
+        };
+        if !perm::visible(f, ctx.user.as_ref(), member) {
+            x.forked_from = None;
+        }
     }
     Ok(entities::project(app, &ctx.project, &x))
 }
@@ -226,23 +238,16 @@ async fn create(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult
             "can contain only letters, digits, '_', '-' and '.'. Cannot start with '-', end in '.git' or end in '.atom'",
         ));
     }
-    let owner = match p.i64("namespace_id")? {
-        Some(ns) if ns != user.id => {
-            auth.admin()?;
-            crate::auth::user_by_id(&app, ns)
-                .await?
-                .ok_or_else(|| ApiError::not_found("Namespace"))?
-        }
-        _ => user.clone(),
-    };
+    let vis = visibility(&p)?.unwrap_or_else(|| "private".into());
+    let ns = target_namespace(&app, &auth, &p, "namespace_id", &vis).await?;
     let project = create_project(
         &app,
-        &owner,
+        &ns,
         &user,
         &name,
         &path,
         &p.str("description").unwrap_or_default(),
-        &visibility(&p)?.unwrap_or_else(|| "private".into()),
+        &vis,
         p.text("default_branch").as_deref(),
     )
     .await?;
@@ -257,10 +262,44 @@ async fn create(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult
     Ok(created(project_json(&app, &ctx).await?))
 }
 
+/// Where a new project goes (`key`: `namespace_id`, an id or a full path; default the caller's
+/// personal namespace). Another user's namespace needs an admin; a group needs Maintainer there.
+/// The project may not be more visible than its group.
+pub async fn target_namespace(
+    app: &App,
+    auth: &Auth,
+    p: &Params,
+    key: &str,
+    visibility: &str,
+) -> ApiResult<Namespace> {
+    let user = auth.user()?;
+    let ns = match p.text(key).or_else(|| p.text("namespace_path")) {
+        Some(k) => perm::find_namespace(app, &k)
+            .await?
+            .ok_or_else(|| ApiError::not_found("Namespace"))?,
+        None => perm::user_namespace(app, user.id).await?,
+    };
+    if ns.is_group() {
+        let ctx = perm::group_ctx_for(app, auth, ns.clone())
+            .await
+            .map_err(|_| ApiError::not_found("Namespace"))?;
+        ctx.require(MAINTAINER)?;
+        if visibility_rank(visibility) > visibility_rank(&ns.visibility) {
+            return Err(ApiError::validation(
+                "visibility_level",
+                format!("{visibility} is not allowed in a {} group", ns.visibility),
+            ));
+        }
+    } else if ns.user_id != Some(user.id) {
+        auth.admin()?;
+    }
+    Ok(ns)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn create_project(
     app: &App,
-    owner: &User,
+    ns: &Namespace,
     creator: &User,
     name: &str,
     path: &str,
@@ -273,11 +312,22 @@ pub async fn create_project(
     if !crate::api::repository::valid_ref_name(branch) {
         return Err(ApiError::validation("default_branch", "is invalid"));
     }
+    // A project and a subgroup of the same group can't share a path.
+    let clash: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM namespaces WHERE parent_id = ? AND path = ? COLLATE NOCASE",
+    )
+    .bind(ns.id)
+    .bind(path)
+    .fetch_optional(&app.db)
+    .await?;
+    if clash.is_some() {
+        return Err(ApiError::validation("path", "has already been taken"));
+    }
     let id: i64 = sqlx::query_scalar(
-        "INSERT INTO projects (owner_id, path, name, description, visibility, default_branch, created_by_id, created_at, updated_at, last_activity_at) \
+        "INSERT INTO projects (namespace_id, path, name, description, visibility, default_branch, created_by_id, created_at, updated_at, last_activity_at) \
          VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
-    .bind(owner.id)
+    .bind(ns.id)
     .bind(path)
     .bind(name.chars().take(255).collect::<String>())
     .bind(description)
@@ -338,7 +388,7 @@ pub async fn init_readme(app: &App, p: &Project, user: &User) -> ApiResult<()> {
     )
     .await?
     .text();
-    let env = cmd::identity_env(&user.name, &cmd::user_email(app, user));
+    let env = cmd::identity_env(&user.name, &cmd::user_email(app, user).await);
     let commit = cmd::run_ok(
         app,
         &dir,
@@ -371,12 +421,7 @@ async fn apply_settings(app: &App, p: &Project, params: &Params, creating: bool)
     let mut sets: Vec<(&str, Value)> = vec![];
     if let Some(m) = params.str("merge_method") {
         match m.as_str() {
-            "merge" | "ff" => sets.push(("merge_method", json!(m))),
-            "rebase_merge" => {
-                return Err(ApiError::bad_request(
-                    "merge_method rebase_merge is not supported (no server-side rebase)",
-                ));
-            }
+            "merge" | "ff" | "rebase_merge" => sets.push(("merge_method", json!(m))),
             _ => return Err(ApiError::param("merge_method does not have a valid value")),
         }
     }
@@ -393,6 +438,10 @@ async fn apply_settings(app: &App, p: &Project, params: &Params, creating: bool)
         "only_allow_merge_if_pipeline_succeeds",
         "only_allow_merge_if_all_discussions_are_resolved",
         "remove_source_branch_after_merge",
+        "merge_requests_author_approval",
+        "reset_approvals_on_push",
+        "lfs_enabled",
+        "shared_runners_enabled",
     ] {
         if let Some(b) = params.bool(k)? {
             sets.push((k, json!(b)));
@@ -403,6 +452,7 @@ async fn apply_settings(app: &App, p: &Project, params: &Params, creating: bool)
             return Err(ApiError::param("approvals_before_merge is invalid"));
         }
         sets.push(("approvals_before_merge", json!(n)));
+        super::approvals::sync_any_approver(app, p.id, n).await?;
     }
     if let Some(c) = params.str("ci_config_path") {
         let c = if c.trim().is_empty() {
@@ -421,19 +471,10 @@ async fn apply_settings(app: &App, p: &Project, params: &Params, creating: bool)
         sets.push(("description", json!(d)));
     }
     // Explicitly reject features gitrs does not have rather than silently ignoring them.
-    for k in [
-        "wiki_enabled",
-        "snippets_enabled",
-        "container_registry_enabled",
-        "lfs_enabled",
-        "packages_enabled",
-        "service_desk_enabled",
-    ] {
-        if params.bool(k)? == Some(true) {
-            return Err(ApiError::bad_request(format!(
-                "{k} is not supported by gitrs"
-            )));
-        }
+    if params.bool("service_desk_enabled")? == Some(true) {
+        return Err(ApiError::bad_request(
+            "service_desk_enabled is not supported by gitrs",
+        ));
     }
     if params.has("import_url") || params.has("mirror") {
         return Err(ApiError::bad_request(
@@ -530,6 +571,7 @@ async fn update(
         e => e,
     })?;
     apply_settings(&app, pr, &p, false).await?;
+    super::prune_todos(&app, pr.id).await?;
     let ctx = perm::project_ctx(&app, &auth, &pr.id.to_string()).await?;
     Ok(Json(project_json(&app, &ctx).await?))
 }
@@ -557,6 +599,7 @@ pub async fn purge(app: &App, project_id: i64) -> ApiResult<()> {
     app.repos.forget(&app.cfg.repo_path(project_id));
     for dir in [
         app.cfg.repo_path(project_id),
+        app.cfg.wiki_path(project_id),
         app.cfg
             .data_dir
             .join("artifacts")
@@ -569,12 +612,17 @@ pub async fn purge(app: &App, project_id: i64) -> ApiResult<()> {
             .data_dir
             .join("uploads")
             .join(project_id.to_string()),
+        app.cfg
+            .data_dir
+            .join("packages")
+            .join(project_id.to_string()),
     ] {
         if dir.exists() {
             tokio::fs::remove_dir_all(&dir).await?;
         }
     }
-    Ok(())
+    // LFS objects no other project references go with it (E4.4).
+    crate::git::lfs::collect_garbage(app).await
 }
 
 pub fn upload_dir(app: &App, project_id: i64, secret: &str) -> std::path::PathBuf {
@@ -694,24 +742,49 @@ struct MemberRow {
     created_at: String,
 }
 
-async fn member_rows(app: &App, p: &Project) -> ApiResult<Vec<MemberRow>> {
+/// Direct members (and the owner of a personal project); with `inherited`, also the members of
+/// the groups above, each with their highest role (`members/all`).
+async fn member_rows(app: &App, p: &Project, inherited: bool) -> ApiResult<Vec<MemberRow>> {
     let mut rows: Vec<MemberRow> = sqlx::query_as(
         "SELECT user_id, access_level, expires_at, created_by_id, created_at FROM project_members WHERE project_id = ? ORDER BY user_id",
     )
     .bind(p.id)
     .fetch_all(&app.db)
     .await?;
-    rows.retain(|r| r.user_id != p.owner_id);
-    rows.insert(
-        0,
-        MemberRow {
-            user_id: p.owner_id,
-            access_level: OWNER,
-            expires_at: None,
-            created_by_id: None,
-            created_at: p.created_at.clone(),
-        },
-    );
+    let groups = p.group_ids();
+    if inherited && !groups.is_empty() {
+        let ids = groups
+            .iter()
+            .map(i64::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let from_groups: Vec<MemberRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT user_id, MAX(access_level) AS access_level, MAX(expires_at) AS expires_at, NULL AS created_by_id, MIN(created_at) AS created_at \
+             FROM group_members WHERE namespace_id IN ({ids}) AND (expires_at IS NULL OR expires_at > date('now')) GROUP BY user_id"
+        )))
+        .fetch_all(&app.db)
+        .await?;
+        for g in from_groups {
+            match rows.iter_mut().find(|r| r.user_id == g.user_id) {
+                Some(r) => r.access_level = r.access_level.max(g.access_level),
+                None => rows.push(g),
+            }
+        }
+        rows.sort_by_key(|r| r.user_id);
+    }
+    if let Some(owner) = p.owner_id {
+        rows.retain(|r| r.user_id != owner);
+        rows.insert(
+            0,
+            MemberRow {
+                user_id: owner,
+                access_level: OWNER,
+                expires_at: None,
+                created_by_id: None,
+                created_at: p.created_at.clone(),
+            },
+        );
+    }
     Ok(rows)
 }
 
@@ -742,14 +815,33 @@ async fn members(
     Path(id): Path<String>,
     p: Params,
 ) -> ApiResult<Response> {
-    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    list_members(&app, &auth, &id, &p, false).await
+}
+
+async fn members_all(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    p: Params,
+) -> ApiResult<Response> {
+    list_members(&app, &auth, &id, &p, true).await
+}
+
+async fn list_members(
+    app: &App,
+    auth: &Auth,
+    id: &str,
+    p: &Params,
+    inherited: bool,
+) -> ApiResult<Response> {
+    let ctx = perm::project_ctx(app, auth, id).await?;
     auth.user()?;
     let page = p.page()?;
-    let mut rows = member_rows(&app, &ctx.project).await?;
+    let mut rows = member_rows(app, &ctx.project, inherited).await?;
     if let Some(q) = p.text("query") {
         let q = q.to_lowercase();
         let users =
-            entities::users_by_ids(&app, &rows.iter().map(|r| r.user_id).collect::<Vec<_>>())
+            entities::users_by_ids(app, &rows.iter().map(|r| r.user_id).collect::<Vec<_>>())
                 .await?;
         rows.retain(|r| {
             users.get(&r.user_id).is_some_and(|u| {
@@ -767,13 +859,13 @@ async fn members(
         .skip(page.offset() as usize)
         .take(page.limit() as usize)
     {
-        if let Some(v) = member_json(&app, m).await? {
+        if let Some(v) = member_json(app, m).await? {
             items.push(v);
         }
     }
     Ok(paginated(
         &app.cfg.external_url,
-        &p,
+        p,
         page,
         items,
         Some(total),
@@ -781,7 +873,7 @@ async fn members(
 }
 
 async fn find_member(app: &App, ctx: &ProjectCtx, user_id: i64) -> ApiResult<MemberRow> {
-    member_rows(app, &ctx.project)
+    member_rows(app, &ctx.project, false)
         .await?
         .into_iter()
         .find(|m| m.user_id == user_id)
@@ -834,7 +926,7 @@ async fn add_member(
     }
     .filter(|u| u.state != "pending")
     .ok_or_else(|| ApiError::not_found("User"))?;
-    if target.id == ctx.project.owner_id {
+    if Some(target.id) == ctx.project.owner_id {
         return Err(ApiError::conflict("Member already exists"));
     }
     let res = sqlx::query("INSERT INTO project_members (project_id, user_id, access_level, expires_at, created_by_id, created_at) VALUES (?,?,?,?,?,?)")
@@ -866,7 +958,7 @@ async fn update_member(
 ) -> ApiResult<Json<Value>> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(MAINTAINER)?;
-    if uid == ctx.project.owner_id {
+    if Some(uid) == ctx.project.owner_id {
         return Err(ApiError::forbidden_msg(
             "The namespace owner's access level cannot be changed",
         ));
@@ -898,7 +990,7 @@ async fn remove_member(
     if me.id != uid {
         ctx.require(MAINTAINER)?;
     }
-    if uid == ctx.project.owner_id {
+    if Some(uid) == ctx.project.owner_id {
         return Err(ApiError::forbidden_msg(
             "The namespace owner cannot be removed",
         ));
@@ -912,6 +1004,7 @@ async fn remove_member(
         .bind(uid)
         .execute(&app.db)
         .await?;
+    super::prune_todos(&app, ctx.id()).await?;
     Ok(no_content())
 }
 
@@ -933,7 +1026,7 @@ fn protected_json(b: &crate::git::hooks::ProtectedBranch) -> Value {
     };
     json!({
         "id": b.id, "name": b.name, "push_access_levels": access(1, b.push_access_level), "merge_access_levels": access(2, b.merge_access_level),
-        "allow_force_push": b.allow_force_push, "unprotect_access_levels": [], "code_owner_approval_required": false, "inherited": false,
+        "allow_force_push": b.allow_force_push, "unprotect_access_levels": [], "code_owner_approval_required": b.code_owner_approval_required, "inherited": false,
     })
 }
 
@@ -988,7 +1081,6 @@ async fn protect(
         "allowed_to_push",
         "allowed_to_merge",
         "allowed_to_unprotect",
-        "code_owner_approval_required",
     ] {
         if p.value(k).is_some_and(|v| v != &Value::Bool(false)) {
             return Err(ApiError::bad_request(format!(
@@ -996,12 +1088,13 @@ async fn protect(
             )));
         }
     }
-    let res = sqlx::query("INSERT INTO protected_branches (project_id, name, push_access_level, merge_access_level, allow_force_push) VALUES (?,?,?,?,?)")
+    let res = sqlx::query("INSERT INTO protected_branches (project_id, name, push_access_level, merge_access_level, allow_force_push, code_owner_approval_required) VALUES (?,?,?,?,?,?)")
         .bind(ctx.id())
         .bind(&name)
         .bind(protect_level(&p, "push_access_level")?)
         .bind(protect_level(&p, "merge_access_level")?)
         .bind(p.flag("allow_force_push")?)
+        .bind(p.flag("code_owner_approval_required")?)
         .execute(&app.db)
         .await;
     if let Err(e) = res {
@@ -1018,6 +1111,34 @@ async fn protect(
         .find(|r| r.name == name)
         .ok_or_else(|| ApiError::internal("protected branch vanished"))?;
     Ok(created(protected_json(b)))
+}
+
+/// `PATCH P/protected_branches/:name`: `allow_force_push`, `code_owner_approval_required`.
+async fn update_protected(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, name)): Path<(String, String)>,
+    p: Params,
+) -> ApiResult<Json<Value>> {
+    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    ctx.require(MAINTAINER)?;
+    let rows = crate::git::hooks::protected_branches(&app, ctx.id()).await?;
+    let b = rows
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| ApiError::not_found("Protected Branch"))?;
+    sqlx::query("UPDATE protected_branches SET allow_force_push = ?, code_owner_approval_required = ? WHERE id = ?")
+        .bind(p.bool("allow_force_push")?.unwrap_or(b.allow_force_push))
+        .bind(p.bool("code_owner_approval_required")?.unwrap_or(b.code_owner_approval_required))
+        .bind(b.id)
+        .execute(&app.db)
+        .await?;
+    let rows = crate::git::hooks::protected_branches(&app, ctx.id()).await?;
+    let b = rows
+        .iter()
+        .find(|r| r.name == name)
+        .ok_or_else(|| ApiError::internal("protected branch vanished"))?;
+    Ok(Json(protected_json(b)))
 }
 
 async fn get_protected(
@@ -1056,17 +1177,17 @@ async fn unprotect(
 // ---- CI/CD variables ----
 
 #[derive(sqlx::FromRow)]
-struct VarRow {
-    key: String,
-    value_enc: Vec<u8>,
-    variable_type: String,
-    protected: bool,
-    masked: bool,
-    raw: bool,
-    description: Option<String>,
+pub(super) struct VarRow {
+    pub key: String,
+    pub value_enc: Vec<u8>,
+    pub variable_type: String,
+    pub protected: bool,
+    pub masked: bool,
+    pub raw: bool,
+    pub description: Option<String>,
 }
 
-fn var_json(app: &App, v: &VarRow) -> Value {
+pub(super) fn var_json(app: &App, v: &VarRow) -> Value {
     json!({
         "variable_type": v.variable_type, "key": v.key, "value": app.key.decrypt_str(&v.value_enc).unwrap_or_default(),
         "hidden": false, "protected": v.protected, "masked": v.masked, "raw": v.raw, "environment_scope": "*",
@@ -1083,7 +1204,7 @@ async fn load_var(app: &App, project_id: i64, key: &str) -> ApiResult<VarRow> {
         .ok_or_else(|| ApiError::not_found("Variable"))
 }
 
-fn check_scope(p: &Params) -> ApiResult<()> {
+pub(super) fn check_scope(p: &Params) -> ApiResult<()> {
     match p.str("environment_scope").as_deref() {
         None | Some("*") => {}
         Some(_) => {
@@ -1103,7 +1224,7 @@ fn check_scope(p: &Params) -> ApiResult<()> {
     Ok(())
 }
 
-fn check_var(key: &str, value: &str, masked: bool, vtype: &str) -> ApiResult<()> {
+pub(super) fn check_var(key: &str, value: &str, masked: bool, vtype: &str) -> ApiResult<()> {
     if key.is_empty()
         || key.len() > 255
         || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
@@ -1271,6 +1392,8 @@ pub struct HookRow {
     pub pipeline_events: bool,
     pub job_events: bool,
     pub releases_events: bool,
+    pub deployment_events: bool,
+    pub wiki_page_events: bool,
     pub enable_ssl_verification: bool,
     pub created_at: String,
 }
@@ -1284,13 +1407,13 @@ const HOOK_EVENTS: &[&str] = &[
     "pipeline_events",
     "job_events",
     "releases_events",
+    "deployment_events",
+    "wiki_page_events",
 ];
 
 const UNSUPPORTED_HOOK_EVENTS: &[&str] = &[
     "confidential_issues_events",
     "confidential_note_events",
-    "wiki_page_events",
-    "deployment_events",
     "feature_flag_events",
     "repository_update_events",
     "milestone_events",
@@ -1310,8 +1433,8 @@ fn hook_json(h: &HookRow) -> Value {
         "branch_filter_strategy": "wildcard", "custom_webhook_template": null, "custom_headers": [],
         "token_present": h.token_enc.is_some(), "signing_token_present": false, "project_id": h.project_id,
         "issues_events": h.issues_events, "confidential_issues_events": false, "note_events": h.note_events,
-        "confidential_note_events": false, "pipeline_events": h.pipeline_events, "wiki_page_events": false,
-        "deployment_events": false, "feature_flag_events": false, "job_events": h.job_events, "releases_events": h.releases_events,
+        "confidential_note_events": false, "pipeline_events": h.pipeline_events, "wiki_page_events": h.wiki_page_events,
+        "deployment_events": h.deployment_events, "feature_flag_events": false, "job_events": h.job_events, "releases_events": h.releases_events,
         "milestone_events": false, "emoji_events": false, "resource_access_token_events": false,
         "resource_deploy_token_events": false, "vulnerability_events": false,
     });
@@ -1415,8 +1538,8 @@ async fn create_hook(
     }
     let hid: i64 = sqlx::query_scalar(
         "INSERT INTO webhooks (project_id, url, name, description, token_enc, push_events, push_events_branch_filter, tag_push_events, issues_events, \
-         merge_requests_events, note_events, pipeline_events, job_events, releases_events, enable_ssl_verification, created_at) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+         merge_requests_events, note_events, pipeline_events, job_events, releases_events, deployment_events, wiki_page_events, enable_ssl_verification, created_at) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(ctx.id())
     .bind(&url)
@@ -1432,6 +1555,8 @@ async fn create_hook(
     .bind(flags[5])
     .bind(flags[6])
     .bind(flags[7])
+    .bind(flags[8])
+    .bind(flags[9])
     .bind(p.bool("enable_ssl_verification")?.unwrap_or(true))
     .bind(db::now())
     .fetch_one(&app.db)
@@ -1470,6 +1595,8 @@ async fn update_hook(
         h.pipeline_events,
         h.job_events,
         h.releases_events,
+        h.deployment_events,
+        h.wiki_page_events,
     ];
     let mut flags = vec![];
     for (i, k) in HOOK_EVENTS.iter().enumerate() {
@@ -1482,7 +1609,7 @@ async fn update_hook(
     };
     sqlx::query(
         "UPDATE webhooks SET url = ?, name = ?, description = ?, token_enc = ?, push_events = ?, push_events_branch_filter = ?, tag_push_events = ?, \
-         issues_events = ?, merge_requests_events = ?, note_events = ?, pipeline_events = ?, job_events = ?, releases_events = ?, enable_ssl_verification = ? WHERE id = ?",
+         issues_events = ?, merge_requests_events = ?, note_events = ?, pipeline_events = ?, job_events = ?, releases_events = ?, deployment_events = ?, wiki_page_events = ?, enable_ssl_verification = ? WHERE id = ?",
     )
     .bind(&url)
     .bind(if p.has("name") { p.str("name") } else { h.name.clone() })
@@ -1497,6 +1624,8 @@ async fn update_hook(
     .bind(flags[5])
     .bind(flags[6])
     .bind(flags[7])
+    .bind(flags[8])
+    .bind(flags[9])
     .bind(p.bool("enable_ssl_verification")?.unwrap_or(h.enable_ssl_verification))
     .bind(hid)
     .execute(&app.db)

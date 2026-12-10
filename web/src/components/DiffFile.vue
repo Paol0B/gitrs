@@ -19,6 +19,7 @@
       </span>
       <div class="gl-grow"></div>
       <span class="gl-text-sm"><span class="gl-text-success">+{{ added }}</span> <span class="gl-text-danger">−{{ removed }}</span></span>
+      <gl-form-checkbox v-if="viewed !== null" :checked="viewed" class="gl-mb-0 gl-text-sm" @change="$emit('viewed', $event)">Viewed</gl-form-checkbox>
       <gl-button v-if="viewUrl" :to="viewUrl" size="small">View file</gl-button>
     </div>
     <template v-if="open">
@@ -52,9 +53,22 @@
                     <slot name="discussion" :discussion="d"></slot>
                   </div>
                   <div v-if="formAt === i" class="gl-rounded-base gl-border-1 gl-border-solid gl-border-default gl-bg-default gl-p-3">
-                    <markdown-editor ref="editor" v-model="draft" :project="project" :rows="4" @submit="submit(row)" />
-                    <div class="gl-mt-2 gl-flex gl-gap-2">
-                      <gl-button variant="confirm" size="small" :loading="busy" :disabled="!draft.trim()" @click="submit(row)">
+                    <markdown-editor
+                      ref="editor"
+                      v-model="draft"
+                      :project="project"
+                      :rows="4"
+                      :suggestion="suggestions && row.type !== 'old' ? row.text : null"
+                      @submit="submit(row, reviewing)"
+                    />
+                    <div class="gl-mt-2 gl-flex gl-flex-wrap gl-gap-2">
+                      <template v-if="submitDraft">
+                        <gl-button variant="confirm" size="small" :loading="busy" :disabled="!draft.trim()" @click="submit(row, true)">
+                          {{ reviewing ? 'Add to review' : 'Start a review' }}
+                        </gl-button>
+                        <gl-button size="small" :loading="busy" :disabled="!draft.trim()" @click="submit(row, false)">Add comment now</gl-button>
+                      </template>
+                      <gl-button v-else variant="confirm" size="small" :loading="busy" :disabled="!draft.trim()" @click="submit(row, false)">
                         Add comment
                       </gl-button>
                       <gl-button size="small" @click="formAt = null">Cancel</gl-button>
@@ -72,16 +86,18 @@
 </template>
 
 <script>
-import { GlBadge, GlButton, GlIcon } from '@gitlab/ui';
+import { GlBadge, GlButton, GlFormCheckbox, GlIcon } from '@gitlab/ui';
 import { parseDiff, rowLines, rowMatches } from '../diff';
 import { highlightLines } from '../highlight';
 import MarkdownEditor from './MarkdownEditor.vue';
 
 // One file of a diff (GitLab diff object). Line comments call `submitComment(lines, body)`
-// where lines = {old_line, new_line}; matching discussions render through the "discussion" slot.
+// where lines = {old_line, new_line}, or `submitDraft` (same arguments) for "Start a review";
+// matching discussions render through the "discussion" slot. With `viewed` (not null) the header has
+// a "Viewed" checkbox (emits "viewed") and a viewed file starts collapsed.
 export default {
   name: 'DiffFile',
-  components: { GlBadge, GlButton, GlIcon, MarkdownEditor },
+  components: { GlBadge, GlButton, GlFormCheckbox, GlIcon, MarkdownEditor },
   props: {
     file: { type: Object, required: true },
     project: { type: Object, required: true },
@@ -89,9 +105,13 @@ export default {
     discussions: { type: Array, default: () => [] },
     canComment: { type: Boolean, default: false },
     submitComment: { type: Function, default: null },
+    submitDraft: { type: Function, default: null },
+    reviewing: { type: Boolean, default: false }, // the user has draft comments: "Add to review"
+    suggestions: { type: Boolean, default: false }, // "Insert suggestion" in new-side line comments
+    viewed: { type: Boolean, default: null },
   },
   data() {
-    return { open: !this.file.collapsed || this.file.too_large, formAt: null, draft: '', busy: false, error: '', hl: null };
+    return { open: !this.viewed && (!this.file.collapsed || this.file.too_large), formAt: null, draft: '', busy: false, error: '', hl: null };
   },
   computed: {
     rows() {
@@ -119,6 +139,9 @@ export default {
   },
   watch: {
     file: { handler: 'highlight', immediate: true },
+    viewed(v) {
+      this.open = !v;
+    },
   },
   methods: {
     // Highlights the code rows of this file as one text (best effort across hunks).
@@ -153,11 +176,12 @@ export default {
         (Array.isArray(ed) ? ed[0] : ed)?.focus();
       });
     },
-    async submit(row) {
+    async submit(row, asDraft) {
+      if (this.busy || !this.draft.trim()) return;
       this.busy = true;
       this.error = '';
       try {
-        await this.submitComment(rowLines(row), this.draft);
+        await (asDraft && this.submitDraft ? this.submitDraft : this.submitComment)(rowLines(row), this.draft);
         this.formAt = null;
         this.draft = '';
       } catch (e) {

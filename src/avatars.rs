@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use crate::auth::Auth;
 use crate::error::{ApiError, ApiResult};
-use crate::models::{MAINTAINER, Project, User};
+use crate::models::{MAINTAINER, Namespace, OWNER, Project, User};
 use crate::perm;
 use crate::state::{App, AppState};
 
@@ -24,6 +24,7 @@ const MAX_SIZE: u64 = 200 * 1024;
 enum Kind {
     User,
     Project,
+    Group,
 }
 
 impl Kind {
@@ -31,12 +32,14 @@ impl Kind {
         match self {
             Kind::User => "user",
             Kind::Project => "project",
+            Kind::Group => "group",
         }
     }
     fn table(self) -> &'static str {
         match self {
             Kind::User => "users",
             Kind::Project => "projects",
+            Kind::Group => "namespaces",
         }
     }
 }
@@ -55,6 +58,16 @@ pub fn router() -> Router<AppState> {
                 .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route("/api/v4/projects/{id}/avatar", get(project_avatar))
+        .route(
+            "/-/groups/{id}/avatar",
+            put(upload_group)
+                .delete(remove_group)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
+        )
+        .route(
+            "/uploads/-/system/group/avatar/{id}/{file}",
+            get(serve_group),
+        )
         .route("/uploads/-/system/user/avatar/{id}/{file}", get(serve_user))
         .route(
             "/uploads/-/system/project/avatar/{id}/{file}",
@@ -78,6 +91,50 @@ pub fn user_url(app: &App, u: &User) -> Value {
 
 pub fn project_url(app: &App, p: &Project) -> Value {
     url(app, Kind::Project, p.id, p.avatar.as_deref())
+}
+
+pub fn group_url(app: &App, g: &Namespace) -> Value {
+    url(app, Kind::Group, g.id, g.avatar.as_deref())
+}
+
+async fn upload_group(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    mp: Multipart,
+) -> ApiResult<Json<Value>> {
+    let ctx = perm::group_ctx(&app, &auth, &id).await?;
+    ctx.require(OWNER)?;
+    Ok(Json(
+        json!({"avatar_url": store(&app, Kind::Group, ctx.id(), mp).await?}),
+    ))
+}
+
+async fn remove_group(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+) -> ApiResult<Response> {
+    let ctx = perm::group_ctx(&app, &auth, &id).await?;
+    ctx.require(OWNER)?;
+    set(&app, Kind::Group, ctx.id(), None).await?;
+    Ok(crate::api::no_content())
+}
+
+async fn serve_group(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, file)): Path<(i64, String)>,
+) -> ApiResult<Response> {
+    let ctx = perm::group_ctx(&app, &auth, &id.to_string()).await?;
+    serve(
+        &app,
+        Kind::Group,
+        ctx.id(),
+        &file,
+        ctx.group.visibility != "public",
+    )
+    .await
 }
 
 /// The image type from its first bytes (never SVG: it can carry scripts).

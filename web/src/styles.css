@@ -617,6 +617,30 @@ kbd {
   border-radius: 50%;
   flex-shrink: 0;
 }
+.label-swatch {
+  width: 1.5rem;
+  height: 1.5rem;
+  border: 0;
+  border-radius: 0.25rem;
+  cursor: pointer;
+}
+.label-swatch[aria-pressed='true'] {
+  outline: 2px solid var(--gl-text-color-default);
+  outline-offset: 2px;
+}
+
+/* Markdown flowing inside a sentence (system notes). */
+.md-inline,
+.md-inline > *,
+.md-inline .md > * {
+  display: inline;
+  margin: 0;
+}
+.md-inline .md {
+  color: inherit;
+  font-size: inherit;
+  line-height: inherit;
+}
 
 .md-textarea {
   font-family: var(--gl-font-family-monospace, monospace);
@@ -628,6 +652,53 @@ kbd {
 }
 .md img {
   max-width: 100%;
+}
+.md-editor-dragging {
+  outline: 2px dashed var(--gl-border-color-strong);
+  outline-offset: -2px;
+}
+/* Editor autocomplete popup. */
+.md-suggest {
+  position: absolute;
+  left: 0.5rem;
+  z-index: 20;
+  min-width: 16rem;
+  max-width: calc(100% - 1rem);
+  max-height: 15rem;
+  overflow-y: auto;
+  margin: 0;
+  padding: 0.25rem 0;
+  list-style: none;
+  background: var(--gl-background-color-default);
+  border: 1px solid var(--gl-border-color-default);
+  border-radius: 0.25rem;
+  box-shadow: 0 4px 12px var(--gl-shadow-color-default);
+}
+.md-suggest li {
+  display: flex;
+  gap: 0.5rem;
+  padding: 0.25rem 0.75rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.md-suggest li[aria-selected='true'] {
+  background: var(--gl-background-color-strong);
+}
+/* The comment a #note_<id> URL points at. */
+.note-target {
+  background: var(--gl-highlight-target-background-color);
+}
+.task-list-item-checkbox:not([disabled]) {
+  cursor: pointer;
+}
+/* Transient message (quick action results), like GitLab's toast. */
+.app-toast {
+  position: fixed;
+  bottom: 1.5rem;
+  left: 50%;
+  z-index: 1000;
+  width: min(32rem, calc(100vw - 2rem));
+  transform: translateX(-50%);
 }
 
 /* Choice cards (preferences): compact sample + radio and name, like GitLab's Preferences. */
@@ -794,6 +865,21 @@ kbd {
 }
 .diff-old .diff-num {
   background: rgba(248, 81, 73, 0.25);
+}
+/* Conflict resolution (E3.3): ours = source branch, theirs = target branch. */
+.conflict-code {
+  margin: 0;
+  white-space: pre;
+  tab-size: var(--app-tab-size);
+  font-family: var(--gl-font-family-monospace, monospace);
+  font-size: 0.8125rem;
+  background: none;
+}
+.conflict-ours {
+  background: rgba(46, 160, 67, 0.15);
+}
+.conflict-theirs {
+  background: rgba(56, 139, 253, 0.15);
 }
 .diff-hunk,
 .diff-meta {
@@ -1359,6 +1445,41 @@ html.gl-dark {
   gap: 0.375rem;
 }
 
+/* Repository graph: lanes in an SVG gutter beside fixed-height rows */
+.graph {
+  position: relative;
+  overflow-x: auto;
+}
+.graph-lanes {
+  position: absolute;
+  top: 0;
+  left: 0;
+}
+.graph-row {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  height: 2rem;
+  padding-right: 1rem;
+  white-space: nowrap;
+}
+
+/* Contributors */
+.contrib-bar {
+  display: inline-block;
+  width: 8rem;
+  height: 0.5rem;
+  margin-right: 0.5rem;
+  overflow: hidden;
+  border-radius: 1rem;
+  background: var(--gl-background-color-strong);
+  vertical-align: middle;
+}
+.contrib-bar > span {
+  display: block;
+  height: 100%;
+}
+
 /* Avatar crop */
 .crop-box {
   position: relative;
@@ -1588,4 +1709,100 @@ html.gl-dark .auth-card {
 .auth-forgot {
   font-size: 0.8125rem;
   color: var(--gl-text-color-link) !important;
+}
+
+/* Token filter bar (GlFilteredSearch inside .filter-bar) */
+.filter-bar-tokens {
+  flex: 1 1 24rem;
+  min-width: 0;
+}
+
+/* Labels page: prioritized labels reordered by drag or arrow keys */
+.label-handle {
+  display: inline-flex;
+  padding: 0.25rem;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--gl-text-color-subtle);
+  cursor: grab;
+}
+.label-handle:focus-visible {
+  box-shadow: 0 0 0 1px var(--gl-focus-ring-inner-color), 0 0 0 3px var(--gl-focus-ring-outer-color);
+  outline: 0;
+}
+.label-dragging {
+  opacity: 0.5;
+}
+
+/* Issue boards */
+.board {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.75rem;
+  overflow-x: auto;
+  padding-bottom: 0.5rem;
+}
+.board-list {
+  display: flex;
+  flex: 0 0 18rem;
+  flex-direction: column;
+  max-height: calc(100vh - 14rem);
+  min-height: 8rem;
+  border: 1px solid var(--gl-border-color-default);
+  border-radius: 0.5rem;
+  background: var(--gl-background-color-subtle);
+}
+.board-list-header {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  min-height: 3rem;
+  padding: 0.5rem 0.5rem 0.5rem 0.75rem;
+  border-bottom: 1px solid var(--gl-border-color-default);
+}
+.board-new-issue {
+  padding: 0.5rem;
+  border-bottom: 1px solid var(--gl-border-color-default);
+}
+.board-list-body {
+  flex: 1;
+  min-height: 3rem;
+  margin: 0;
+  padding: 0.5rem;
+  overflow-y: auto;
+  list-style: none;
+}
+.board-card {
+  margin-bottom: 0.5rem;
+  padding: 0.5rem 0.75rem;
+  border: 1px solid var(--gl-border-color-default);
+  border-radius: 0.375rem;
+  background: var(--gl-background-color-default);
+}
+.board-card[draggable='true'] {
+  cursor: grab;
+}
+.board-card-title {
+  font-size: 0.875rem;
+  color: var(--gl-text-color-heading);
+}
+.board-card-dragging {
+  opacity: 0.4;
+}
+/* Where a dragged card will land. */
+.board-card-drop-before {
+  box-shadow: 0 -3px 0 var(--gl-focus-ring-outer-color);
+}
+.board-drop-end::after {
+  content: '';
+  display: block;
+  height: 3px;
+  background: var(--gl-focus-ring-outer-color);
+}
+.board-list-empty {
+  padding: 1rem 0;
+  text-align: center;
+  font-size: 0.875rem;
+  color: var(--gl-text-color-subtle);
 }

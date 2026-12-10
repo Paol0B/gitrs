@@ -28,6 +28,7 @@
           </div>
           <div v-if="t.message" class="gl-text-sm">{{ t.message }}</div>
           <div v-if="t.commit" class="gl-text-sm gl-text-subtle">
+            <commit-author :commit="t.commit" /> ·
             <router-link :to="url(`/-/commit/${t.commit.id}`)" class="gl-font-monospace">{{ t.commit.short_id }}</router-link>
             · {{ t.commit.title }} · <time-ago :date="t.created_at || t.commit.committed_date" />
           </div>
@@ -67,6 +68,7 @@
 <script>
 import { GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlFormTextarea, GlIcon, GlLoadingIcon, GlModal } from '@gitlab/ui';
 import { api } from '../../api';
+import CommitAuthor from '../../components/CommitAuthor.vue';
 import PageHeader from '../../components/PageHeader.vue';
 import FilterBar from '../../components/FilterBar.vue';
 import { confirmAction } from '../../confirm';
@@ -78,7 +80,7 @@ import { accessLevel, archiveUrl, compact, projectApi, projectUrl, refUrl } from
 
 export default {
   name: 'ProjectTags',
-  components: { PageHeader, FilterBar, GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlFormTextarea, GlIcon, GlLoadingIcon, GlModal, Pager, RefSelector, TimeAgo },
+  components: { CommitAuthor, PageHeader, FilterBar, GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlFormTextarea, GlIcon, GlLoadingIcon, GlModal, Pager, RefSelector, TimeAgo },
   props: { project: { type: Object, required: true } },
   data() {
     return {

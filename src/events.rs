@@ -71,6 +71,17 @@ pub async fn on_push(
     user_id: Option<i64>,
     updates: Vec<RefUpdate>,
 ) -> ApiResult<()> {
+    on_push_opts(app, project_id, user_id, updates, true).await
+}
+
+/// `on_push`; `ci` false skips pipelines (pull mirrors without `mirror_trigger_builds`).
+pub async fn on_push_opts(
+    app: &App,
+    project_id: i64,
+    user_id: Option<i64>,
+    updates: Vec<RefUpdate>,
+    ci: bool,
+) -> ApiResult<()> {
     let path = app.cfg.repo_path(project_id);
     app.repos.forget(&path);
     let Some(mut project) = load_project(app, project_id).await? else {
@@ -137,6 +148,10 @@ pub async fn on_push(
     for u in &updates {
         if u.new == ZERO_SHA {
             crate::webhooks::push_event(app, &project, user.as_ref(), u).await?;
+            if let Some(b) = u.refname.strip_prefix("refs/heads/") {
+                crate::ci::deploy::stop_for_branch(app, project.id, b, user.as_ref().map(|u| u.id))
+                    .await?;
+            }
             continue;
         }
         crate::webhooks::push_event(app, &project, user.as_ref(), u).await?;
@@ -169,7 +184,7 @@ pub async fn on_push(
                 .await
                 .unwrap_or(false)
         };
-        if !skip {
+        if ci && !skip {
             crate::ci::pipeline::create(
                 app,
                 &project,
@@ -185,6 +200,7 @@ pub async fn on_push(
         }
     }
     crate::queue::enqueue_unique(app, "maintenance", json!({"project_id": project_id}), 60).await?;
+    crate::api::mirrors::after_push(app, project_id).await?;
     Ok(())
 }
 
@@ -198,23 +214,36 @@ async fn update_merge_requests(
     let path = app.cfg.repo_path(project.id);
     if u.new != ZERO_SHA {
         // Open MRs from this branch: move refs/merge-requests/<iid>/head and note the new commits.
-        let mrs: Vec<(i64, i64, Option<String>)> = sqlx::query_as(
-            "SELECT id, iid, head_sha FROM merge_requests WHERE project_id = ? AND source_branch = ? AND state = 'opened'",
+        // Also MRs from this project (a fork) into another one (E4.3).
+        let mrs: Vec<(i64, i64, Option<String>, i64)> = sqlx::query_as(
+            "SELECT id, iid, head_sha, project_id FROM merge_requests WHERE COALESCE(source_project_id, project_id) = ? AND source_branch = ? AND state = 'opened'",
         )
         .bind(project.id)
         .bind(branch)
         .fetch_all(&app.db)
         .await?;
-        for (id, iid, head) in mrs {
+        let source_project = project;
+        for (id, iid, head, target_id) in mrs {
+            let target_project = if target_id == source_project.id {
+                None
+            } else {
+                load_project(app, target_id).await?
+            };
+            let project = target_project.as_ref().unwrap_or(source_project);
             let old = head.clone().unwrap_or_else(|| ZERO_SHA.into());
-            update_ref(
-                app,
-                &path,
-                &format!("refs/merge-requests/{iid}/head"),
-                &u.new,
-                None,
-            )
-            .await?;
+            if target_id == source_project.id {
+                update_ref(
+                    app,
+                    &path,
+                    &format!("refs/merge-requests/{iid}/head"),
+                    &u.new,
+                    None,
+                )
+                .await?;
+            } else {
+                crate::api::mrs::sync_fork_head(app, target_id, source_project.id, branch, iid)
+                    .await?;
+            }
             sqlx::query("UPDATE merge_requests SET head_sha = ?, updated_at = ?, merge_status_key = NULL WHERE id = ?")
                 .bind(&u.new)
                 .bind(db::now())
@@ -222,10 +251,19 @@ async fn update_merge_requests(
                 .execute(&app.db)
                 .await?;
             crate::api::mrs::trace_diff_notes(app, project, id).await?;
-            // Approvals are reset when new commits are pushed (GitLab default for new projects).
-            sqlx::query("DELETE FROM approvals WHERE merge_request_id = ?")
-                .bind(id)
-                .execute(&app.db)
+            // Approvals are reset when new commits are pushed (project setting, default on).
+            if project.reset_approvals_on_push {
+                sqlx::query("DELETE FROM approvals WHERE merge_request_id = ?")
+                    .bind(id)
+                    .execute(&app.db)
+                    .await?;
+                sqlx::query("UPDATE mr_reviewers SET state = 'unreviewed' WHERE merge_request_id = ? AND state = 'approved'")
+                    .bind(id)
+                    .execute(&app.db)
+                    .await?;
+            }
+            // A new push cancels a pending auto-merge (E3.4).
+            crate::api::mrs::cancel_auto_merge(app, project, id, user, "new commits were pushed")
                 .await?;
             if let Some(user) = user {
                 let (newc, oldc) = (u.new.clone(), old.clone());
@@ -263,6 +301,15 @@ async fn update_merge_requests(
                 }
             }
             crate::webhooks::merge_request_event(app, project, id, user, "update").await?;
+            if let Some(mr) = sqlx::query_as::<_, crate::api::mrs::MrRow>(
+                "SELECT * FROM merge_requests WHERE id = ?",
+            )
+            .bind(id)
+            .fetch_optional(&app.db)
+            .await?
+            {
+                crate::api::mrs::mr_pipeline(app, project, &mr, user).await?;
+            }
         }
         // Open MRs into this branch whose head is now contained in it were merged by a push.
         let into: Vec<(i64, Option<String>)> = sqlx::query_as(

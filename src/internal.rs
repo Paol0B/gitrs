@@ -104,6 +104,66 @@ async fn update_profile(
     {
         return Err(ApiError::validation("public_email", "is invalid"));
     }
+    // Like GitLab, the public email must be one of the user's confirmed emails (E2.1).
+    if p.has("public_email")
+        && let Some(e) = email.as_deref()
+    {
+        let ok: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM user_emails WHERE user_id = ? AND email = ? COLLATE NOCASE AND confirmed_at IS NOT NULL",
+        )
+        .bind(u.id)
+        .bind(e)
+        .fetch_optional(&app.db)
+        .await?;
+        if ok.is_none() {
+            return Err(ApiError::validation(
+                "public_email",
+                "must be one of your confirmed emails",
+            ));
+        }
+    }
+    // Web commit email: `null` = default, `0` = noreply, otherwise a confirmed email of the user.
+    let commit_email = if p.has("commit_email_id") {
+        match p.i64("commit_email_id")? {
+            None | Some(0) => p.i64("commit_email_id")?,
+            Some(id) => {
+                let ok: Option<i64> = sqlx::query_scalar(
+                    "SELECT id FROM user_emails WHERE id = ? AND user_id = ? AND confirmed_at IS NOT NULL",
+                )
+                .bind(id)
+                .bind(u.id)
+                .fetch_optional(&app.db)
+                .await?;
+                Some(ok.ok_or_else(|| {
+                    ApiError::validation("commit_email_id", "must be one of your confirmed emails")
+                })?)
+            }
+        }
+    } else {
+        u.commit_email_id
+    };
+    let field = |k: &str, cur: &str| -> ApiResult<String> {
+        match p.str(k) {
+            Some(v) if v.chars().count() > 255 => Err(ApiError::validation(
+                k,
+                "is too long (maximum is 255 characters)",
+            )),
+            Some(v) => Ok(v.trim().to_string()),
+            None => Ok(cur.to_string()),
+        }
+    };
+    let (location, organization, job_title, website_url, pronouns) = (
+        field("location", &u.location)?,
+        field("organization", &u.organization)?,
+        field("job_title", &u.job_title)?,
+        field("website_url", &u.website_url)?,
+        field("pronouns", &u.pronouns)?,
+    );
+    if !website_url.is_empty()
+        && !(website_url.starts_with("https://") || website_url.starts_with("http://"))
+    {
+        return Err(ApiError::validation("website_url", "is not a valid URL"));
+    }
     let pick = |k: &str, allowed: &[i64], cur: i64| -> ApiResult<i64> {
         match p.i64(k)? {
             Some(v) if allowed.contains(&v) => Ok(v),
@@ -128,7 +188,8 @@ async fn update_profile(
         None => u.ui_prefs.clone(),
     };
     sqlx::query(
-        "UPDATE users SET name = ?, public_email = ?, bio = ?, theme_id = ?, color_scheme_id = ?, color_mode_id = ?, ui_prefs = ?, updated_at = ? WHERE id = ?",
+        "UPDATE users SET name = ?, public_email = ?, bio = ?, theme_id = ?, color_scheme_id = ?, color_mode_id = ?, ui_prefs = ?, \
+         commit_email_id = ?, location = ?, organization = ?, job_title = ?, website_url = ?, pronouns = ?, updated_at = ? WHERE id = ?",
     )
     .bind(name.chars().take(255).collect::<String>())
     .bind(email)
@@ -137,7 +198,19 @@ async fn update_profile(
     .bind(scheme)
     .bind(mode)
     .bind(ui_prefs)
+    .bind(commit_email)
+    .bind(location)
+    .bind(organization)
+    .bind(job_title)
+    .bind(website_url)
+    .bind(pronouns)
     .bind(db::now())
+    .bind(u.id)
+    .execute(&app.db)
+    .await?;
+    sqlx::query(
+        "UPDATE namespaces SET name = (SELECT name FROM users WHERE id = ?1) WHERE user_id = ?1",
+    )
     .bind(u.id)
     .execute(&app.db)
     .await?;
@@ -147,6 +220,7 @@ async fn update_profile(
     let mut v = crate::entities::user_self(&app, &u).await?;
     // Internal endpoint: also echo the color mode, which GitLab's user entity has no field for.
     v["color_mode_id"] = serde_json::json!(u.color_mode_id);
+    v["commit_email_id"] = serde_json::json!(u.commit_email_id);
     v["ui_prefs"] = crate::auth::routes::ui_prefs_json(&u);
     Ok(Json(v))
 }
@@ -164,7 +238,14 @@ async fn list_tokens(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<
     )))
 }
 
-const SCOPES: &[&str] = &["api", "read_api", "read_repository", "write_repository"];
+const SCOPES: &[&str] = &[
+    "api",
+    "read_api",
+    "read_repository",
+    "write_repository",
+    "read_registry",
+    "write_registry",
+];
 
 async fn create_token(
     State(app): State<AppState>,
@@ -559,6 +640,12 @@ async fn admin_update_user(
         .bind(id)
         .execute(&app.db)
         .await?;
+    sqlx::query(
+        "UPDATE namespaces SET name = (SELECT name FROM users WHERE id = ?1) WHERE user_id = ?1",
+    )
+    .bind(id)
+    .execute(&app.db)
+    .await?;
     if state == "blocked" {
         sqlx::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(id)
@@ -598,7 +685,7 @@ async fn admin_delete_user(
     if admin.id == id {
         return Err(ApiError::bad_request("You cannot delete yourself"));
     }
-    let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE owner_id = ?")
+    let owned: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects p JOIN namespaces n ON n.id = p.namespace_id WHERE n.user_id = ?")
         .bind(id)
         .fetch_one(&app.db)
         .await?;
@@ -797,7 +884,8 @@ async fn test_hook(
                     .unwrap_or(Value::Null),
             )
         }
-        "note_events" | "pipeline_events" | "job_events" | "releases_events" => {
+        "note_events" | "pipeline_events" | "job_events" | "releases_events"
+        | "deployment_events" | "wiki_page_events" => {
             return Err(ApiError::bad_request(format!(
                 "A test {trigger} delivery needs a real event: trigger one in the project"
             )));

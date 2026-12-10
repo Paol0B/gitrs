@@ -6,13 +6,7 @@
       </template>
     </page-header>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
-    <gl-alert v-if="registered" variant="success" title="Runner created" class="gl-mb-4" @dismiss="registered = null">
-      <p>Register it on the machine where gitlab-runner is installed. The token is shown only now.</p>
-      <gl-form-input-group :value="registered.command" readonly select-on-click class="gl-font-monospace">
-        <template #append><gl-clipboard-button :text="registered.command" title="Copy command" /></template>
-      </gl-form-input-group>
-      <p class="gl-mb-0 gl-mt-3">Token: <code class="gl-break-all">{{ registered.token }}</code> <gl-clipboard-button :text="registered.token" title="Copy token" size="small" category="tertiary" /></p>
-    </gl-alert>
+    <runner-token v-if="registered" :token="registered" @dismiss="registered = ''" />
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
     <gl-table v-else :items="runners" :fields="fields" show-empty empty-text="No runners yet." stacked="md">
       <template #cell(status)="{ item }">
@@ -52,21 +46,19 @@
 </template>
 
 <script>
-import {
-  GlAlert, GlBadge, GlButton, GlClipboardButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlLoadingIcon, GlModal, GlTable,
-} from '@gitlab/ui';
+import { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlLoadingIcon, GlModal, GlTable } from '@gitlab/ui';
 import { api } from '../../api';
 import PageHeader from '../../components/PageHeader.vue';
 import { confirmAction } from '../../confirm';
 import Pager from '../../components/Pager.vue';
+import RunnerToken from '../../components/RunnerToken.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
-import { session } from '../../session';
 
 export default {
   name: 'AdminRunners',
-  components: { PageHeader, GlAlert, GlBadge, GlButton, GlClipboardButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlLoadingIcon, GlModal, GlTable, Pager, TimeAgo },
+  components: { PageHeader, GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlLoadingIcon, GlModal, GlTable, Pager, RunnerToken, TimeAgo },
   data: () => ({
-    runners: [], pageInfo: null, loading: true, error: '', registered: null,
+    runners: [], pageInfo: null, loading: true, error: '', registered: '',
     showForm: false, editing: null, form: {}, formLoading: false, saving: false, formError: '',
     fields: [
       { key: 'status', label: 'Status' },
@@ -120,7 +112,7 @@ export default {
           await api.put(`/runners/${this.editing.id}`, { ...body, tag_list: tags });
         } else {
           const r = await api.post('/user/runners', { ...body, runner_type: 'instance_type', tag_list: tags.join(','), locked: false });
-          this.registered = { token: r.token, command: `gitlab-runner register --url ${session.externalUrl} --token ${r.token}` };
+          this.registered = r.token;
         }
         this.showForm = false;
         await this.load();

@@ -1,8 +1,8 @@
 <template>
   <router-link v-if="to" :to="to" class="hover:gl-no-underline">
-    <gl-label :background-color="color" :title="name" :description="description" />
+    <gl-label :background-color="color" :title="name" :description="description" :scoped="name.includes('::')" />
   </router-link>
-  <gl-label v-else :background-color="color" :title="name" :description="description" />
+  <gl-label v-else :background-color="color" :title="name" :description="description" :scoped="name.includes('::')" />
 </template>
 
 <script>

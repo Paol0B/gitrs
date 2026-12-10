@@ -3,7 +3,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 
 use super::rules;
 
@@ -64,6 +64,8 @@ pub struct ArtifactsDef {
     pub exclude: Vec<String>,
     pub when: String,
     pub expire_in: Option<String>,
+    /// `artifacts:reports:junit` paths (the only report type, E5.2).
+    pub junit: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -99,6 +101,73 @@ pub struct JobDef {
     pub retry: u32,
     pub artifacts: Option<ArtifactsDef>,
     pub cache: Vec<CacheDef>,
+    /// `coverage: '/regex/'` (E5.2).
+    pub coverage: Option<String>,
+    pub environment: Option<EnvironmentDef>,
+    /// `trigger` (bridge job): the validated hash `{project, branch, include, strategy, forward}`.
+    pub trigger: Option<Value>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct EnvironmentDef {
+    pub name: String,
+    pub url: Option<String>,
+    /// `start` | `stop`
+    pub action: String,
+    pub on_stop: Option<String>,
+    pub auto_stop_in: Option<String>,
+    pub tier: Option<String>,
+}
+
+/// A file an `include` asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Include {
+    Local(String),
+    Project {
+        project: String,
+        file: String,
+        r#ref: Option<String>,
+    },
+    Remote(String),
+}
+
+/// What parsing needs from outside: included files, the paths a pipeline changes, file lookup.
+pub trait Env {
+    fn load(&mut self, inc: &Include) -> Result<String, String>;
+    /// Paths changed by the push (or against `compare_to`); None when unknown, e.g. a new
+    /// branch, in which case `rules:changes` holds.
+    fn changed(&mut self, compare_to: Option<&str>) -> Option<Vec<String>>;
+    /// Does a file matching the glob exist in the commit (at most 10,000 paths are looked at)?
+    fn exists(&mut self, pattern: &str) -> bool;
+}
+
+#[cfg(test)]
+struct LocalOnly<'a>(&'a mut dyn FnMut(&str) -> Result<String, String>);
+
+#[cfg(test)]
+impl Env for LocalOnly<'_> {
+    fn load(&mut self, inc: &Include) -> Result<String, String> {
+        match inc {
+            Include::Local(p) => (self.0)(p),
+            _ => Err("only local includes are available here".into()),
+        }
+    }
+    fn changed(&mut self, _: Option<&str>) -> Option<Vec<String>> {
+        None
+    }
+    fn exists(&mut self, _: &str) -> bool {
+        false
+    }
+}
+
+/// Glob matching of `rules:changes` / `rules:exists` patterns (`**` crosses directories).
+pub fn path_matches(pattern: &str, path: &str) -> bool {
+    let opts = glob::MatchOptions {
+        case_sensitive: true,
+        require_literal_separator: true,
+        require_literal_leading_dot: false,
+    };
+    glob::Pattern::new(pattern.trim_start_matches('/')).is_ok_and(|p| p.matches_with(path, opts))
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -118,7 +187,9 @@ pub enum ParseOutcome {
 
 const MAX_FILE_BYTES: usize = 1 << 20;
 const MAX_TOTAL_BYTES: usize = 4 << 20;
-const MAX_INCLUDES: usize = 20;
+const MAX_INCLUDES: usize = 50;
+const MAX_INCLUDE_DEPTH: usize = 10;
+const MAX_PARALLEL: usize = 200;
 const MAX_EXTENDS_DEPTH: usize = 11;
 /// Bounds the copies made by `extends`/`default`, which the YAML budget cannot see.
 const MAX_EXPANDED_NODES: usize = 200_000;
@@ -151,6 +222,10 @@ const JOB_KEYS: &[&str] = &[
     "rules",
     "artifacts",
     "cache",
+    "coverage",
+    "environment",
+    "parallel",
+    "trigger",
 ];
 const DEFAULT_KEYS: &[&str] = &[
     "image",
@@ -164,21 +239,38 @@ const DEFAULT_KEYS: &[&str] = &[
     "artifacts",
 ];
 
+#[derive(Clone)]
 struct Rule {
     cond: Option<String>,
     when: Option<String>,
+    /// (paths, compare_to)
+    changes: Option<(Vec<String>, Option<String>)>,
+    exists: Option<Vec<String>>,
+    variables: Vec<Var>,
+    allow_failure: Option<bool>,
 }
 
 /// `vars`: predefined + project + pipeline variables available to `rules:if` (later entries win).
 /// `load_local`: returns the content of a repository file for `include:local` (path as written,
 /// leading '/' allowed) or an error text.
+#[cfg(test)]
 pub fn parse(
     yaml: &str,
     vars: &[(String, String)],
     load_local: &mut dyn FnMut(&str) -> Result<String, String>,
 ) -> Result<ParseOutcome, String> {
+    parse_with(yaml, vars, &mut LocalOnly(load_local))
+}
+
+/// `parse` with every include kind, `rules:changes` and `rules:exists` (E5.4).
+pub fn parse_with(
+    yaml: &str,
+    vars: &[(String, String)],
+    env: &mut dyn Env,
+) -> Result<ParseOutcome, String> {
     let mut counts = (0, yaml.len());
-    let doc = expand(load(yaml, ".gitlab-ci.yml")?, load_local, &mut counts)?;
+    let doc = expand(load(yaml, ".gitlab-ci.yml")?, env, &mut counts, 0)?;
+    let doc = resolve_references(doc)?;
 
     let mut stages = vec!["build".to_string(), "test".into(), "deploy".into()];
     let (mut globals, mut default, mut workflow) = (vec![], Obj::new(), None);
@@ -223,6 +315,7 @@ pub fn parse(
         left: MAX_EXPANDED_NODES,
     };
     let mut cands = vec![];
+    let mut parallel_names: HashMap<String, Vec<String>> = HashMap::new();
     for (name, v) in &raw {
         if name.starts_with('.') {
             continue; // hidden: template only, may hold any value
@@ -238,7 +331,64 @@ pub fn parse(
                 job.insert(k.clone(), dv.clone());
             }
         }
-        cands.push(job_def(name, &job, &all)?);
+        let (def, rules) = job_def(name, &job, &all)?;
+        match job.get("parallel") {
+            None => cands.push((def, rules)),
+            Some(p) => {
+                let copies = parallel(p, &def.name)?;
+                let total = copies.len();
+                for (i, (suffix, extra)) in copies.into_iter().enumerate() {
+                    let mut d = def.clone();
+                    d.name = format!("{}{suffix}", def.name);
+                    d.variables.extend(extra);
+                    d.variables.push(Var {
+                        key: "CI_NODE_INDEX".into(),
+                        value: (i + 1).to_string(),
+                        raw: false,
+                    });
+                    d.variables.push(Var {
+                        key: "CI_NODE_TOTAL".into(),
+                        value: total.to_string(),
+                        raw: false,
+                    });
+                    cands.push((d, rules.as_ref().map(|r| r.to_vec())));
+                }
+                parallel_names.insert(
+                    def.name.clone(),
+                    cands[cands.len() - total..]
+                        .iter()
+                        .map(|c| c.0.name.clone())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+    }
+    // `needs` and `dependencies` on a parallel job mean all of its copies.
+    for (d, _) in &mut cands {
+        if let Some(needs) = &mut d.needs {
+            let mut out = vec![];
+            for n in needs.drain(..) {
+                match parallel_names.get(&n.job) {
+                    Some(names) => out.extend(names.iter().map(|x| Need {
+                        job: x.clone(),
+                        ..n.clone()
+                    })),
+                    None => out.push(n),
+                }
+            }
+            *needs = out;
+        }
+        if let Some(deps) = &mut d.dependencies {
+            *deps = deps
+                .iter()
+                .flat_map(|x| {
+                    parallel_names
+                        .get(x)
+                        .cloned()
+                        .unwrap_or_else(|| vec![x.clone()])
+                })
+                .collect();
+        }
     }
     check_needs(&cands)?;
 
@@ -251,13 +401,19 @@ pub fn parse(
     // Precedence: caller (project/pipeline) variables, then job yaml variables, then global ones.
     if let Some(list) = &workflow {
         let look = |k: &str| caller(k).or_else(|| find(&globals, k));
-        match matched(list, &look, "workflow")? {
+        match matched(list, &look, "workflow", env)? {
             Some(r) if r.when.as_deref() != Some("never") => {}
             _ => return Ok(ParseOutcome::Filtered),
         }
     }
     let mut jobs = vec![];
+    // Without `rules`, a job only runs in branch and tag pipelines (GitLab's default
+    // `only: [branches, tags]`): MR pipelines exist only if some job asks for them.
+    let mr_pipeline = caller("CI_PIPELINE_SOURCE").as_deref() == Some("merge_request_event");
     for (mut def, list) in cands {
+        if list.is_none() && mr_pipeline {
+            continue;
+        }
         if let Some(list) = &list {
             let look = |k: &str| {
                 caller(k)
@@ -269,11 +425,31 @@ pub fn parse(
                         _ => None,
                     })
             };
-            match matched(list, &look, &format!("jobs:{}", def.name))?.map(|r| r.when.as_deref()) {
-                None | Some(Some("never")) => continue,
-                Some(Some(w)) => def.when = When::parse(w).expect("validated"),
-                Some(None) => {} // GitLab falls back to the job-level `when`
+            let Some(rule) = matched(list, &look, &format!("jobs:{}", def.name), env)? else {
+                continue;
+            };
+            match rule.when.as_deref() {
+                Some("never") => continue,
+                Some(w) => def.when = When::parse(w).expect("validated"),
+                None => {} // GitLab falls back to the job-level `when`
             }
+            for v in &rule.variables {
+                def.variables.retain(|x| x.key != v.key);
+                def.variables.push(v.clone());
+            }
+            if let Some(a) = rule.allow_failure {
+                def.allow_failure = a;
+            }
+        }
+        let dv = def.variables.clone();
+        if let Some(env) = &mut def.environment {
+            let look = |k: &str| {
+                caller(k)
+                    .or_else(|| find(&dv, k))
+                    .or_else(|| find(&globals, k))
+            };
+            env.name = expand_vars(&env.name, &look);
+            env.url = env.url.as_deref().map(|u| expand_vars(u, &look));
         }
         jobs.push(def);
     }
@@ -296,6 +472,10 @@ pub fn parse(
         if let Some(deps) = &mut j.dependencies {
             deps.retain(|d| present.contains(d));
         }
+    }
+    // No job accepts an MR pipeline: there is none (not an error pipeline).
+    if mr_pipeline && jobs.is_empty() {
+        return Ok(ParseOutcome::Filtered);
     }
     // A pipeline with only `.pre`/`.post` jobs does not run on GitLab either.
     if jobs.iter().all(|j| j.stage == ".pre" || j.stage == ".post") {
@@ -352,10 +532,106 @@ pub fn parse_duration(s: &str) -> Option<u64> {
     }
 }
 
+/// `!reference [job, key…]` becomes `{"!reference": [job, key…]}` before YAML parsing (the YAML
+/// reader keeps rejecting every other tag); `resolve_references` substitutes it afterwards.
+fn mark_references(src: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(src.len());
+    let mut rest = src;
+    while let Some(i) = rest.find("!reference") {
+        out.push_str(&rest[..i]);
+        let after = rest[i + "!reference".len()..].trim_start_matches([' ', '\t']);
+        if !after.starts_with('[') {
+            return Err("!reference must be followed by a flow sequence like [job, key]".into());
+        }
+        let (mut depth, mut end, mut quote) = (0, None, None::<char>);
+        for (j, c) in after.char_indices() {
+            match (quote, c) {
+                (Some(q), c) if c == q => quote = None,
+                (Some(_), _) => {}
+                (None, '"' | '\'') => quote = Some(c),
+                (None, '[') => depth += 1,
+                (None, ']') => {
+                    depth -= 1;
+                    if depth == 0 {
+                        end = Some(j);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let end = end.ok_or("unterminated !reference")?;
+        out.push_str(&format!("{{\"!reference\": {}}}", &after[..=end]));
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
+}
+
+/// Substitutes `!reference` markers with the referenced values (up to 10 levels deep); a
+/// reference to a list inside a list is spliced in, like GitLab does for scripts.
+fn resolve_references(doc: Obj) -> Result<Obj, String> {
+    fn lookup(doc: &Obj, path: &[Value]) -> Result<Value, String> {
+        let mut cur = Value::Object(doc.clone());
+        for k in path {
+            let k = k.as_str().ok_or("!reference keys must be strings")?;
+            cur = cur.get(k).cloned().ok_or_else(|| {
+                format!(
+                    "!reference [{}] could not be found",
+                    path.iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            })?;
+        }
+        Ok(cur)
+    }
+    fn walk(v: Value, doc: &Obj, depth: usize) -> Result<Value, String> {
+        if depth > 10 {
+            return Err("!reference nesting is deeper than 10 levels".into());
+        }
+        match v {
+            Value::Object(m) if m.len() == 1 && m.contains_key("!reference") => {
+                let path = m["!reference"]
+                    .as_array()
+                    .cloned()
+                    .ok_or("!reference needs a list")?;
+                walk(lookup(doc, &path)?, doc, depth + 1)
+            }
+            Value::Object(m) => Ok(Value::Object(
+                m.into_iter()
+                    .map(|(k, v)| Ok((k, walk(v, doc, depth)?)))
+                    .collect::<Result<_, String>>()?,
+            )),
+            Value::Array(a) => {
+                let mut out = vec![];
+                for x in a {
+                    let is_ref = x
+                        .as_object()
+                        .is_some_and(|m| m.len() == 1 && m.contains_key("!reference"));
+                    match walk(x, doc, depth)? {
+                        Value::Array(inner) if is_ref => out.extend(inner),
+                        y => out.push(y),
+                    }
+                }
+                Ok(Value::Array(out))
+            }
+            v => Ok(v),
+        }
+    }
+    let snapshot = doc.clone();
+    doc.into_iter()
+        .map(|(k, v)| Ok((k, walk(v, &snapshot, 0)?)))
+        .collect()
+}
+
 fn load(src: &str, file: &str) -> Result<Obj, String> {
     if src.len() > MAX_FILE_BYTES {
         return Err(format!("{file}: file is larger than 1 MiB"));
     }
+    let marked = mark_references(src).map_err(|e| format!("{file}: {e}"))?;
+    let src = marked.as_str();
     let opts = serde_saphyr::options! {
         budget: serde_saphyr::budget! {
             max_depth: 64,
@@ -395,36 +671,77 @@ fn load(src: &str, file: &str) -> Result<Obj, String> {
     }
 }
 
-/// Resolves `include:local` like GitLab: included files first (in order), then the including file
-/// deep-merged on top.
+/// Resolves `include` like GitLab: included files first (in order), then the including file
+/// deep-merged on top. `local`, `project` + `file` (+ `ref`) and `remote` (HTTPS) are supported;
+/// at most 50 includes and 10 levels.
 fn expand(
     mut doc: Obj,
-    load_local: &mut dyn FnMut(&str) -> Result<String, String>,
+    env: &mut dyn Env,
     counts: &mut (usize, usize),
+    depth: usize,
 ) -> Result<Obj, String> {
     let Some(inc) = doc.remove("include") else {
         return Ok(doc);
     };
+    if depth >= MAX_INCLUDE_DEPTH {
+        return Err(format!(
+            "Maximum of {MAX_INCLUDE_DEPTH} nested includes are allowed"
+        ));
+    }
     let mut merged = Obj::new();
+    let mut wanted: Vec<Include> = vec![];
     for item in match inc {
         Value::Array(a) => a,
         v => vec![v],
     } {
-        let path = match item {
-            Value::String(s) => s,
+        match item {
+            Value::String(s) if s.contains("://") => wanted.push(Include::Remote(s)),
+            Value::String(s) => wanted.push(Include::Local(s)),
             Value::Object(m) => {
-                check_keys(&m, &["local"], "include", "include:")?;
-                m.get("local")
-                    .and_then(Value::as_str)
-                    .ok_or("include:local should be a string")?
-                    .to_string()
+                for k in ["template", "component", "artifact", "inputs", "rules"] {
+                    if m.contains_key(k) {
+                        return Err(format!("include:{k} is not supported"));
+                    }
+                }
+                check_keys(
+                    &m,
+                    &["local", "project", "file", "ref", "remote"],
+                    "include",
+                    "include:",
+                )?;
+                if let Some(l) = m.get("local") {
+                    wanted.push(Include::Local(string(l, "include:local")?));
+                } else if let Some(r) = m.get("remote") {
+                    wanted.push(Include::Remote(string(r, "include:remote")?));
+                } else if let Some(pr) = m.get("project") {
+                    let project = string(pr, "include:project")?;
+                    let r = m.get("ref").map(|r| string(r, "include:ref")).transpose()?;
+                    let files = m.get("file").ok_or("include:project needs file")?;
+                    for f in strings(files, "include:file")? {
+                        wanted.push(Include::Project {
+                            project: project.clone(),
+                            file: f,
+                            r#ref: r.clone(),
+                        });
+                    }
+                } else {
+                    return Err("include config should name local, project or remote".into());
+                }
             }
             _ => return Err("include config should be a string, a hash or an array".into()),
-        };
-        if path.contains("://") {
-            return Err(format!("include:remote is not supported ({path})"));
         }
-        if path.contains('*') {
+    }
+    for inc in wanted {
+        let path = match &inc {
+            Include::Local(p) | Include::Project { file: p, .. } => p.clone(),
+            Include::Remote(u) => u.clone(),
+        };
+        if let Include::Remote(u) = &inc
+            && !u.starts_with("https://")
+        {
+            return Err(format!("include:remote must be an HTTPS URL ({u})"));
+        }
+        if matches!(inc, Include::Local(_)) && path.contains('*') {
             return Err(format!(
                 "include:local wildcard paths are not supported ({path})"
             ));
@@ -438,16 +755,98 @@ fn expand(
         if counts.0 > MAX_INCLUDES {
             return Err(format!("Maximum of {MAX_INCLUDES} includes are allowed"));
         }
-        let src = load_local(&path).map_err(|e| format!("Local file `{path}`: {e}"))?;
+        let src = env.load(&inc).map_err(|e| match &inc {
+            Include::Local(_) => format!("Local file `{path}`: {e}"),
+            Include::Project { project, .. } => format!("Project `{project}` file `{path}`: {e}"),
+            Include::Remote(_) => format!("Remote file `{path}`: {e}"),
+        })?;
         counts.1 += src.len();
         if counts.1 > MAX_TOTAL_BYTES {
             return Err("included files are larger than 4 MiB in total".into());
         }
-        let sub = expand(load(&src, &path)?, load_local, counts)?;
+        let sub = expand(load(&src, &path)?, env, counts, depth + 1)?;
         deep_merge(&mut merged, sub);
     }
     deep_merge(&mut merged, doc);
     Ok(merged)
+}
+
+/// `parallel: N` or `parallel: {matrix: [...]}`: (name suffix, variables) of each copy.
+fn parallel(v: &Value, name: &str) -> Result<Vec<(String, Vec<Var>)>, String> {
+    let ctx = format!("jobs:{name}:parallel");
+    if let Some(n) = v.as_u64() {
+        if !(2..=MAX_PARALLEL as u64).contains(&n) {
+            return Err(format!(
+                "{ctx} should be an integer between 2 and {MAX_PARALLEL}"
+            ));
+        }
+        return Ok((1..=n).map(|i| (format!(" {i}/{n}"), vec![])).collect());
+    }
+    let m = obj(v, &ctx)?;
+    check_keys(m, &["matrix"], &format!("jobs:{name}"), "parallel:")?;
+    let list = m
+        .get("matrix")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{ctx}:matrix should be an array of hashes"))?;
+    let mut out = vec![];
+    for entry in list {
+        let e = obj(entry, &format!("{ctx}:matrix"))?;
+        // Cartesian product of the entry's variables, in order.
+        let mut combos: Vec<Vec<(String, String)>> = vec![vec![]];
+        for (k, vals) in e {
+            let vals = match vals {
+                Value::Array(a) => a.iter().map(scalar).collect::<Option<Vec<_>>>(),
+                v => scalar(v).map(|x| vec![x]),
+            }
+            .ok_or_else(|| format!("{ctx}:matrix values should be strings or lists of strings"))?;
+            combos = combos
+                .into_iter()
+                .flat_map(|c| {
+                    vals.iter().map(move |v| {
+                        let mut c = c.clone();
+                        c.push((k.clone(), v.clone()));
+                        c
+                    })
+                })
+                .collect();
+            if combos.len() > MAX_PARALLEL {
+                break;
+            }
+        }
+        out.extend(combos);
+        if out.len() > MAX_PARALLEL {
+            return Err(format!("{ctx} generates more than {MAX_PARALLEL} jobs"));
+        }
+    }
+    Ok(out
+        .into_iter()
+        .map(|c| {
+            let label = c
+                .iter()
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            (
+                format!(": [{label}]"),
+                c.into_iter()
+                    .map(|(key, value)| Var {
+                        key,
+                        value,
+                        raw: false,
+                    })
+                    .collect(),
+            )
+        })
+        .collect())
+}
+
+fn scalar(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        Value::Bool(b) => Some(b.to_string()),
+        _ => None,
+    }
 }
 
 /// Hashes are merged recursively; arrays and scalars are replaced.
@@ -555,9 +954,30 @@ fn job_def(name: &str, m: &Obj, stages: &[String]) -> Result<(JobDef, Option<Vec
             .map(Option::unwrap_or_default)
     };
     let script = script_of("script")?;
-    if script.is_empty() {
+    let trigger = m.get("trigger").map(|t| trigger_def(t, &ctx)).transpose()?;
+    if trigger.is_some() {
+        for k in [
+            "script",
+            "before_script",
+            "after_script",
+            "image",
+            "services",
+            "artifacts",
+            "cache",
+        ] {
+            if m.contains_key(k) {
+                return Err(format!(
+                    "{ctx} config contains unknown keys for a trigger job: {k}"
+                ));
+            }
+        }
+    } else if script.is_empty() {
         return Err(format!("{ctx} config should implement the script: keyword"));
     }
+    let environment = m
+        .get("environment")
+        .map(|e| environment(e, &ctx))
+        .transpose()?;
     // GitLab rejects job-level `when` together with `rules` (a rule's own `when` applies instead).
     if m.contains_key("when") && m.contains_key("rules") {
         return Err(format!(
@@ -661,6 +1081,24 @@ fn job_def(name: &str, m: &Obj, stages: &[String]) -> Result<(JobDef, Option<Vec
         timeout_secs,
         retry,
         artifacts: m.get("artifacts").map(|v| artifacts(v, &ctx)).transpose()?,
+        coverage: match m.get("coverage") {
+            None => None,
+            Some(v) => {
+                let c = string(v, &format!("{ctx}:coverage"))?;
+                let inner = c
+                    .strip_prefix('/')
+                    .and_then(|x| x.strip_suffix('/'))
+                    .filter(|x| regex::Regex::new(x).is_ok());
+                if inner.is_none() {
+                    return Err(format!(
+                        "{ctx}:coverage config must be a regular expression enclosed in slashes"
+                    ));
+                }
+                Some(c)
+            }
+        },
+        environment,
+        trigger,
         cache: m
             .get("cache")
             .map(|v| caches(v, &ctx))
@@ -754,10 +1192,23 @@ fn parse_rules(v: &Value, ctx: &str, allowed_when: &[&str]) -> Result<Vec<Rule>,
     let list = v
         .as_array()
         .ok_or_else(|| format!("{ctx}:rules config should be an array of hashes"))?;
+    let workflow = ctx == "workflow";
     list.iter()
         .map(|r| {
             let r = obj(r, &format!("{ctx}:rules:rule"))?;
-            check_keys(r, &["if", "when"], ctx, "rules:")?;
+            let keys: &[&str] = if workflow {
+                &["if", "when", "changes", "exists", "variables"]
+            } else {
+                &[
+                    "if",
+                    "when",
+                    "changes",
+                    "exists",
+                    "variables",
+                    "allow_failure",
+                ]
+            };
+            check_keys(r, keys, ctx, "rules:")?;
             let cond = r
                 .get("if")
                 .map(|c| string(c, &format!("{ctx}:rules:if")))
@@ -772,7 +1223,53 @@ fn parse_rules(v: &Value, ctx: &str, allowed_when: &[&str]) -> Result<Vec<Rule>,
                     _ => return Err(format!("{ctx}:rules:when {w} is not supported")),
                 },
             };
-            Ok(Rule { cond, when })
+            let changes = match r.get("changes") {
+                None => None,
+                Some(Value::Object(c)) => {
+                    check_keys(c, &["paths", "compare_to"], ctx, "rules:changes:")?;
+                    let paths = strings(
+                        c.get("paths")
+                            .ok_or_else(|| format!("{ctx}:rules:changes:paths is missing"))?,
+                        &format!("{ctx}:rules:changes:paths"),
+                    )?;
+                    let cmp = c
+                        .get("compare_to")
+                        .map(|x| string(x, &format!("{ctx}:rules:changes:compare_to")))
+                        .transpose()?;
+                    Some((paths, cmp))
+                }
+                Some(c) => Some((strings(c, &format!("{ctx}:rules:changes"))?, None)),
+            };
+            let exists = match r.get("exists") {
+                None => None,
+                Some(Value::Object(e)) => {
+                    check_keys(e, &["paths"], ctx, "rules:exists:")?;
+                    Some(strings(
+                        e.get("paths")
+                            .ok_or_else(|| format!("{ctx}:rules:exists:paths is missing"))?,
+                        &format!("{ctx}:rules:exists"),
+                    )?)
+                }
+                Some(e) => Some(strings(e, &format!("{ctx}:rules:exists"))?),
+            };
+            let variables = r
+                .get("variables")
+                .map(|v| variables(v, &format!("{ctx}:rules:variables"), false))
+                .transpose()?
+                .unwrap_or_default();
+            let allow_failure = match r.get("allow_failure") {
+                None => None,
+                Some(Value::Bool(b)) => Some(*b),
+                Some(_) => return Err(format!("{ctx}:rules:allow_failure should be a boolean")),
+            };
+            Ok(Rule {
+                cond,
+                when,
+                changes,
+                exists,
+                variables,
+                allow_failure,
+            })
         })
         .collect()
 }
@@ -781,17 +1278,45 @@ fn matched<'r>(
     list: &'r [Rule],
     look: &dyn Fn(&str) -> Option<String>,
     ctx: &str,
+    env: &mut dyn Env,
 ) -> Result<Option<&'r Rule>, String> {
     for r in list {
-        let hit = match &r.cond {
+        let mut hit = match &r.cond {
             None => true,
             Some(c) => rules::eval(c, look).map_err(|e| format!("{ctx}:rules:if {e}"))?,
         };
+        if hit && let Some((paths, cmp)) = &r.changes {
+            // Unknown changes (a new branch) count as a change, like GitLab.
+            hit = match env.changed(cmp.as_deref()) {
+                None => true,
+                Some(files) => files
+                    .iter()
+                    .any(|f| paths.iter().any(|p| path_matches(&expand_vars(p, look), f))),
+            };
+        }
+        if hit && let Some(paths) = &r.exists {
+            hit = paths.iter().any(|p| env.exists(&expand_vars(p, look)));
+        }
         if hit {
             return Ok(Some(r));
         }
     }
     Ok(None)
+}
+
+/// `$VAR` / `${VAR}` expansion with the variables visible to rules.
+pub fn expand_vars(s: &str, look: &dyn Fn(&str) -> Option<String>) -> String {
+    let re = regex::Regex::new(r"\$\{([A-Za-z_][A-Za-z0-9_]*)\}|\$([A-Za-z_][A-Za-z0-9_]*)")
+        .expect("regex");
+    re.replace_all(s, |c: &regex::Captures| {
+        let k = c
+            .get(1)
+            .or_else(|| c.get(2))
+            .map(|m| m.as_str())
+            .unwrap_or("");
+        look(k).unwrap_or_default()
+    })
+    .to_string()
 }
 
 fn need(v: &Value, ctx: &str) -> Result<Need, String> {
@@ -915,10 +1440,22 @@ fn artifacts(v: &Value, ctx: &str) -> Result<ArtifactsDef, String> {
     let m = obj(v, &what)?;
     check_keys(
         m,
-        &["paths", "exclude", "name", "when", "expire_in"],
+        &["paths", "exclude", "name", "when", "expire_in", "reports"],
         ctx,
         "artifacts:",
     )?;
+    let junit = match m.get("reports") {
+        None => vec![],
+        Some(r) => {
+            let r = obj(r, &format!("{what}:reports"))?;
+            check_keys(r, &["junit"], ctx, "artifacts:reports:")?;
+            match r.get("junit") {
+                Some(Value::String(j)) => vec![j.clone()],
+                Some(j) => strings(j, &format!("{what}:reports:junit"))?,
+                None => vec![],
+            }
+        }
+    };
     let list = |k: &str| {
         m.get(k)
             .map(|x| strings(x, &format!("{what}:{k}")))
@@ -948,7 +1485,131 @@ fn artifacts(v: &Value, ctx: &str) -> Result<ArtifactsDef, String> {
             &format!("{what}:when"),
         )?,
         expire_in,
+        junit,
     })
+}
+
+fn environment(v: &Value, ctx: &str) -> Result<EnvironmentDef, String> {
+    let what = format!("{ctx}:environment");
+    if let Value::String(name) = v {
+        return Ok(EnvironmentDef {
+            name: name.clone(),
+            url: None,
+            action: "start".into(),
+            on_stop: None,
+            auto_stop_in: None,
+            tier: None,
+        });
+    }
+    let m = obj(v, &what)?;
+    check_keys(
+        m,
+        &[
+            "name",
+            "url",
+            "action",
+            "on_stop",
+            "auto_stop_in",
+            "deployment_tier",
+        ],
+        ctx,
+        "environment:",
+    )?;
+    let get = |k: &str| {
+        m.get(k)
+            .map(|x| string(x, &format!("{what}:{k}")))
+            .transpose()
+    };
+    let action = get("action")?.unwrap_or_else(|| "start".into());
+    if !matches!(action.as_str(), "start" | "stop") {
+        return Err(format!("{what}:action should be start or stop"));
+    }
+    let tier = get("deployment_tier")?;
+    if tier.as_deref().is_some_and(|t| {
+        !matches!(
+            t,
+            "production" | "staging" | "testing" | "development" | "other"
+        )
+    }) {
+        return Err(format!(
+            "{what}:deployment_tier must be one of production, staging, testing, development, other"
+        ));
+    }
+    let auto_stop_in = get("auto_stop_in")?;
+    if auto_stop_in
+        .as_deref()
+        .is_some_and(|a| a != "never" && parse_duration(a).is_none())
+    {
+        return Err(format!("{what}:auto_stop_in should be a duration"));
+    }
+    Ok(EnvironmentDef {
+        name: get("name")?.ok_or_else(|| format!("{what}:name is missing"))?,
+        url: get("url")?,
+        action,
+        on_stop: get("on_stop")?,
+        auto_stop_in,
+        tier,
+    })
+}
+
+/// `trigger`: a project path, or `{project, branch, strategy, forward}`, or child pipelines
+/// `{include, strategy, forward}` with `include` local, from an artifact or from a project.
+fn trigger_def(v: &Value, ctx: &str) -> Result<Value, String> {
+    let what = format!("{ctx}:trigger");
+    let m = match v {
+        Value::String(p) => return Ok(json!({"project": p})),
+        v => obj(v, &what)?,
+    };
+    check_keys(
+        m,
+        &["project", "branch", "strategy", "forward", "include"],
+        ctx,
+        "trigger:",
+    )?;
+    if m.contains_key("project") == m.contains_key("include") {
+        return Err(format!("{what} needs either project or include"));
+    }
+    if let Some(st) = m.get("strategy")
+        && st.as_str() != Some("depend")
+    {
+        return Err(format!("{what}:strategy should be depend"));
+    }
+    if let Some(f) = m.get("forward") {
+        let f = obj(f, &format!("{what}:forward"))?;
+        check_keys(
+            f,
+            &["yaml_variables", "pipeline_variables"],
+            ctx,
+            "trigger:forward:",
+        )?;
+    }
+    let mut out = m.clone();
+    if let Some(inc) = m.get("include") {
+        let items: Vec<Value> = match inc {
+            Value::String(s) => vec![json!({"local": s})],
+            Value::Array(a) => a.clone(),
+            v => vec![v.clone()],
+        };
+        for it in &items {
+            let o = obj(it, &format!("{what}:include"))?;
+            check_keys(
+                o,
+                &["local", "artifact", "job", "project", "file", "ref"],
+                ctx,
+                "trigger:include:",
+            )?;
+            let ok = o.contains_key("local")
+                || (o.contains_key("artifact") && o.contains_key("job"))
+                || (o.contains_key("project") && o.contains_key("file"));
+            if !ok {
+                return Err(format!(
+                    "{what}:include must be local, artifact + job, or project + file"
+                ));
+            }
+        }
+        out.insert("include".into(), Value::Array(items));
+    }
+    Ok(Value::Object(out))
 }
 
 fn caches(v: &Value, ctx: &str) -> Result<Vec<CacheDef>, String> {
@@ -1199,6 +1860,7 @@ test:
                 exclude: vec!["*.d".into()],
                 when: "on_success".into(),
                 expire_in: Some("1 week".into()),
+                junit: vec![],
             }
         );
         assert_eq!(b.cache[0].key, "cargo");
@@ -1350,9 +2012,6 @@ test:
     #[test]
     fn unsupported_keywords_are_named() {
         let job_cases = [
-            ("trigger: other", "trigger"),
-            ("parallel: 2", "parallel"),
-            ("environment: prod", "environment"),
             ("only: [main]", "only"),
             ("except: [main]", "except"),
             ("release: { tag_name: x }", "release"),
@@ -1362,23 +2021,18 @@ test:
             ("resource_group: r", "resource_group"),
             ("inherit: { default: false }", "inherit"),
             ("interruptible: true", "interruptible"),
-            ("coverage: /x/", "coverage"),
             ("hooks: {}", "hooks"),
             ("identity: google_cloud", "identity"),
             ("start_in: 1 hour", "start_in"),
             ("manual_confirmation: sure?", "manual_confirmation"),
             ("scirpt: typo", "scirpt"),
-            ("rules: [{ changes: [a] }]", "rules:changes"),
-            ("rules: [{ exists: [a] }]", "rules:exists"),
-            (
-                "rules: [{ if: $A, variables: { X: y } }]",
-                "rules:variables",
-            ),
-            ("rules: [{ allow_failure: true }]", "rules:allow_failure"),
             ("rules: [{ needs: [] }]", "rules:needs"),
             ("rules: [{ when: delayed, start_in: 1h }]", "rules:start_in"),
             ("rules: [{ when: delayed }]", "delayed"),
-            ("artifacts: { reports: { junit: x } }", "artifacts:reports"),
+            (
+                "artifacts: { reports: { coverage_report: x } }",
+                "coverage_report",
+            ),
             ("artifacts: { expose_as: x }", "artifacts:expose_as"),
             ("artifacts: { public: false }", "artifacts:public"),
             ("artifacts: { access: none }", "artifacts:access"),
@@ -1418,12 +2072,12 @@ test:
                 "variables: { A: { value: x, description: d } }",
                 "A:description",
             ),
-            ("script: !reference [.x, script]", "!reference"),
+            ("script: !secret x", "!secret"),
         ];
         for (snippet, kw) in job_cases {
             let e = err(&format!("myjob:\n  script: x\n  {snippet}\n"));
             assert!(e.contains(kw), "{snippet}: {e}");
-            if kw != "!reference" {
+            if kw != "!secret" {
                 assert!(e.contains("myjob"), "{snippet}: {e}");
             }
         }
@@ -1435,24 +2089,18 @@ test:
             ("after_script: [x]", "after_script"),
             ("pages: { script: x }", "pages"),
             ("spec: { inputs: {} }", "spec"),
-            ("include: https://example.com/ci.yml", "include:remote"),
-            (
-                "include: { remote: https://example.com/ci.yml }",
-                "include:remote",
-            ),
             (
                 "include: { template: Auto-DevOps.gitlab-ci.yml }",
                 "include:template",
-            ),
-            (
-                "include: [{ project: g/p, file: ci.yml }]",
-                "include:project",
             ),
             ("include: { component: x/y@1 }", "include:component"),
             ("default: { interruptible: true }", "interruptible"),
             ("default: { hooks: {} }", "hooks"),
             ("workflow: { name: x }", "workflow:name"),
-            ("workflow: { rules: [{ changes: [a] }] }", "rules:changes"),
+            (
+                "workflow: { rules: [{ allow_failure: true }] }",
+                "allow_failure",
+            ),
             ("variables: { A: { value: x, options: [x] } }", "options"),
         ];
         for (snippet, kw) in top_cases {
@@ -1650,13 +2298,13 @@ excluded: { script: x, rules: [] }
             raw: false
         }));
         let e = |y: &str| run_with(y, &[], &files).unwrap_err();
-        assert!(e("include: /ci/loop.yml\nj: { script: x }\n").contains("Maximum of 20 includes"));
+        assert!(e("include: /ci/loop.yml\nj: { script: x }\n").contains("nested includes"));
         assert!(e("include: missing.yml\nj: { script: x }\n").contains("missing.yml not found"));
         assert!(e("include: ci/base.txt\nj: { script: x }\n").contains("YAML extension"));
         assert!(e("include: 'ci/*.yml'\nj: { script: x }\n").contains("wildcard"));
         assert!(
             e("include: { remote: 'https://x/y.yml' }\nj: { script: x }\n")
-                .contains("include:remote")
+                .contains("only local includes")
         );
     }
 

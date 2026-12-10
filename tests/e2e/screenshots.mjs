@@ -2,8 +2,12 @@
 // headless Chromium that listens for DevTools on port 9222:
 //   chromium --headless=new --remote-debugging-port=9222 --user-data-dir=/tmp/gitrs-shots &
 //   GITRS_URL=http://localhost:8080 node screenshots.mjs <user> <password> <out-dir>
+// GITRS_SHOTS=name,name… captures only those. The 1.1–2.0 shots need the data of their GITRS_SHOT_*
+// variables: a group with a project in a subgroup, a CI project with a JUnit pipeline, an MR with a
+// suggestion, one with conflicts, a wiki home page, packages and container images.
 // Each entry is a path plus the color scheme to emulate; `prefs` sets the user's appearance first,
-// `scroll` brings the section with that heading to the top.
+// `scroll` brings the section with that heading to the top, `click` presses the first element
+// matching a selector (and, if given, with that text) once the page has loaded.
 import * as opaque from "@serenity-kit/opaque";
 import { mkdirSync, writeFileSync } from "node:fs";
 
@@ -11,18 +15,31 @@ const [user, password, out] = process.argv.slice(2);
 const base = process.env.GITRS_URL || "http://localhost:8080";
 const project = process.env.GITRS_SHOT_PROJECT || "root/gitrs";
 const demo = process.env.GITRS_SHOT_DEMO || "root/demo";
-const pipeline = process.env.GITRS_SHOT_PIPELINE || "1";
+const group = process.env.GITRS_SHOT_GROUP || "acme";
+const inGroup = process.env.GITRS_SHOT_GROUP_PROJECT || `${group}/tools/cli`;
+const ci = process.env.GITRS_SHOT_CI || "root/ci-demo";
+const ciPipeline = process.env.GITRS_SHOT_CI_PIPELINE || "1";
+const suggestionMr = process.env.GITRS_SHOT_SUGGESTION_MR || "2";
+const conflictMr = process.env.GITRS_SHOT_CONFLICT_MR || "3";
+const registryRepo = process.env.GITRS_SHOT_REGISTRY_REPO || "1";
+const only = process.env.GITRS_SHOTS?.split(",");
 const SHOTS = [
   { name: "project-dark", path: `/${project}`, scheme: "dark" },
-  { name: "merge-request-dark", path: `/${project}/-/merge_requests/1/diffs`, scheme: "dark" },
-  { name: "pipeline-dark", path: `/${demo}/-/pipelines/${pipeline}`, scheme: "dark" },
-  { name: "editor-dark", path: `/${project}/-/edit/main/.gitlab-ci.yml`, scheme: "dark" },
+  { name: "editor-dark", path: `/${project}/-/edit/main/.gitlab-ci.yml`, scheme: "dark", prefs: { color_scheme_id: 2 } },
   { name: "themes-dark", path: "/-/user_settings/preferences", scheme: "dark" },
   { name: "mcp-dark", path: "/-/user_settings/mcp", scheme: "dark", scroll: "Tokens" },
-  { name: "file-light", path: `/${project}/-/blob/main/src/git/languages.rs`, scheme: "light", prefs: { theme_id: 1, color_scheme_id: 102 } },
-  { name: "issues-light", path: `/${demo}/-/issues`, scheme: "light", prefs: { theme_id: 105, color_scheme_id: 1 } },
-  { name: "sign-in", path: "/users/sign_in", scheme: "dark", signedOut: true },
-];
+  { name: "issue-dark", path: `/${demo}/-/issues/1`, scheme: "dark" },
+  { name: "board-light", path: `/${demo}/-/boards`, scheme: "light" },
+  { name: "suggestion-dark", path: `/${demo}/-/merge_requests/${suggestionMr}/diffs`, scheme: "dark" },
+  { name: "conflicts-dark", path: `/${demo}/-/merge_requests/${conflictMr}/conflicts`, scheme: "dark" },
+  { name: "graph-dark", path: `/${demo}/-/network/main`, scheme: "dark" },
+  { name: "tests-dark", path: `/${ci}/-/pipelines/${ciPipeline}/test_report`, scheme: "dark", click: ["table a, table button", "unit"] },
+  { name: "environments-dark", path: `/${ci}/-/environments`, scheme: "dark" },
+  { name: "group-dark", path: `/groups/${group}`, scheme: "dark", click: ['button[aria-label^="Expand"]'] },
+  { name: "wiki-light", path: `/${demo}/-/wikis/home`, scheme: "light" },
+  { name: "packages-light", path: `/${demo}/-/packages`, scheme: "light" },
+  { name: "registry-dark", path: `/${inGroup}/-/container_registry/${registryRepo}`, scheme: "dark" },
+].filter((s) => !only || only.includes(s.name));
 
 await opaque.ready;
 let cookie = "";
@@ -73,12 +90,17 @@ await send("Emulation.setDeviceMetricsOverride", { width: 1440, height: 900, dev
 mkdirSync(out, { recursive: true });
 try {
   for (const shot of SHOTS) {
-    if (shot.signedOut) await send("Network.clearBrowserCookies");
-    else await send("Network.setCookie", { name, value, url: base, secure: true, httpOnly: true, sameSite: "Lax" });
+    await send("Network.setCookie", { name, value, url: base, secure: true, httpOnly: true, sameSite: "Lax" });
     await profile({ theme_id: original.theme_id, color_scheme_id: original.color_scheme_id, ...shot.prefs });
     await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: shot.scheme }] });
     await send("Page.navigate", { url: base + shot.path });
     await sleep(3500);
+    if (shot.click) {
+      const [sel, text] = shot.click;
+      const pick = `[...document.querySelectorAll(${JSON.stringify(sel)})].find((e) => ${text ? `e.textContent.trim() === ${JSON.stringify(text)}` : "true"})`;
+      await send("Runtime.evaluate", { expression: `${pick}?.click()` });
+      await sleep(1500);
+    }
     if (shot.scroll) {
       // The scroll margin keeps the heading clear of the fixed top bar.
       const find = `[...document.querySelectorAll("h2")].find((e) => e.textContent.trim() === ${JSON.stringify(shot.scroll)})`;

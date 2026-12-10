@@ -54,7 +54,8 @@ import { page } from '../page';
 import { session } from '../session';
 import { localPath, projectUrl } from '../utils';
 
-// Top bar "Search or go to…": places, plus projects / issues / merge requests from GET /search.
+// Top bar "Search or go to…": search in the current project, places, plus projects / issues /
+// merge requests from GET /search.
 export default {
   name: 'GlobalSearch',
   components: { GlIcon, GlLoadingIcon },
@@ -81,7 +82,10 @@ export default {
       let index = 0;
       const mk = (title, items) => ({ title, options: items.map((o) => ({ ...o, index: index++ })) });
       const r = this.results;
+      const p = page.project;
+      const term = this.term.trim();
       return [
+        mk('Search', p && term ? [{ text: `Search for “${term}” in ${p.name}`, icon: 'search', to: { path: '/search', query: { search: term, project_id: p.id, scope: 'blobs' } } }] : []),
         mk('Places', this.places),
         mk('Projects', r.projects.map((p) => ({ text: p.name_with_namespace || p.path_with_namespace, icon: 'project', to: `/${p.path_with_namespace}` }))),
         mk('Issues', r.issues.map((i) => ({ text: i.title, hint: i.references ? i.references.full : `#${i.iid}`, icon: 'issues', to: localPath(i.web_url) }))),

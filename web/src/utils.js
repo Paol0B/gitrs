@@ -1,3 +1,4 @@
+import { groupUrl } from './paths';
 import { session } from './session';
 
 export const ACCESS = { NONE: 0, GUEST: 10, REPORTER: 20, DEVELOPER: 30, MAINTAINER: 40, OWNER: 50 };
@@ -21,6 +22,21 @@ export const encSegments = (s) => String(s).split('/').map(encodeURIComponent).j
 
 export const projectUrl = (project, suffix = '') => `/${project.path_with_namespace}${suffix}`;
 export const projectApi = (project, suffix = '') => `/projects/${project.id}${suffix}`;
+export const groupApi = (group, suffix = '') => `/groups/${group.id}${suffix}`;
+
+// The current user's role in a group (`access_level` from /-/namespaces/resolve); admins act as Owner.
+export function groupLevel(group) {
+  if (!session.user) return 0;
+  if (session.user.is_admin) return ACCESS.OWNER;
+  return group?.access_level || 0;
+}
+
+// Pages shared by projects and groups (issue lists, labels, milestones, members, CI/CD) get either a
+// `project` or a `group` prop: their API base, page URL and the user's role.
+export const scopeOf = ({ project, group }) =>
+  group
+    ? { api: (s = '') => groupApi(group, s), url: (s = '') => groupUrl(group, s), level: groupLevel(group) }
+    : { api: (s = '') => projectApi(project, s), url: (s = '') => projectUrl(project, s), level: accessLevel(project) };
 export const fileApi = (project, path, suffix = '') =>
   projectApi(project, `/repository/files/${encodeURIComponent(path)}${suffix}`);
 
@@ -93,6 +109,15 @@ export function formatSize(bytes) {
   return `${i ? v.toFixed(1) : v} ${units[i]}`;
 }
 
+const VISIBILITY = {
+  public: { icon: 'earth', text: 'Public' },
+  internal: { icon: 'shield', text: 'Internal' },
+  private: { icon: 'lock', text: 'Private' },
+};
+// Icon and label of a project's, group's or snippet's visibility.
+export const visibilityOf = (x) => VISIBILITY[x.visibility] || VISIBILITY.private;
+export const VISIBILITY_LEVELS = ['private', 'internal', 'public'];
+
 export const slugify = (s) =>
   s
     .toLowerCase()
@@ -121,6 +146,8 @@ export function ciStatus(status) {
 }
 export const ACTIVE_STATUSES = ['created', 'pending', 'running', 'preparing', 'waiting_for_resource', 'canceling'];
 export const isActive = (status) => ACTIVE_STATUSES.includes(status);
+const SOURCES = { merge_request_event: 'merge request', parent_pipeline: 'child pipeline', pipeline: 'multi-project' };
+export const pipelineSource = (source) => SOURCES[source] || source;
 
 export function download(filename, text) {
   const url = URL.createObjectURL(new Blob([text], { type: 'text/plain' }));

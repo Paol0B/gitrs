@@ -61,6 +61,22 @@ pub struct Config {
     pub default_artifact_expiry: u64,
     pub allow_local_network: bool,
     pub mcp_enabled: bool,
+    /// `identity.auto_confirm_emails`: commit emails are confirmed when added (E2.1).
+    pub auto_confirm_emails: bool,
+    /// `search.code_timeout` (seconds).
+    pub code_search_timeout: u64,
+    pub lfs_enabled: bool,
+    pub max_lfs_object_size: u64,
+    /// `limits.max_junit_size`: a gzip JUnit report (E5.2).
+    pub max_junit_size: u64,
+    /// `mirrors.min_interval` (seconds) between pull mirror updates.
+    pub mirror_interval: u64,
+    /// `groups.creation`: who creates top-level groups, every user (`users`) or `admins` (E6.1).
+    pub groups_admins_only: bool,
+    pub packages_enabled: bool,
+    pub registry_enabled: bool,
+    pub max_package_size: u64,
+    pub max_registry_blob_size: u64,
     pub mcp_max_calls_per_minute: u32,
     pub mcp_audit_retention: u64,
 }
@@ -162,8 +178,27 @@ impl Config {
             default_artifact_expiry: r
                 .duration("ci.default_artifact_expiry")?
                 .unwrap_or(30 * 86400),
-            allow_local_network: r.bool("webhooks.allow_local_network")?.unwrap_or(false),
+            // One SSRF switch for webhooks, mirrors and `include:remote` (`webhooks.` is the 1.0 name).
+            allow_local_network: match r.bool("outbound.allow_local_network")? {
+                Some(b) => b,
+                None => r.bool("webhooks.allow_local_network")?.unwrap_or(false),
+            },
             mcp_enabled: r.bool("mcp.enabled")?.unwrap_or(false),
+            auto_confirm_emails: r.bool("identity.auto_confirm_emails")?.unwrap_or(false),
+            code_search_timeout: r.duration("search.code_timeout")?.unwrap_or(10).max(1),
+            lfs_enabled: r.bool("lfs.enabled")?.unwrap_or(true),
+            max_lfs_object_size: r.size("limits.max_lfs_object_size")?.unwrap_or(2 << 30),
+            max_junit_size: r.size("limits.max_junit_size")?.unwrap_or(10 << 20),
+            mirror_interval: r.duration("mirrors.min_interval")?.unwrap_or(1800).max(60),
+            groups_admins_only: match r.str("groups.creation").as_deref() {
+                None | Some("users") => false,
+                Some("admins") => true,
+                Some(o) => bail!("groups.creation must be users or admins, not {o}"),
+            },
+            packages_enabled: r.bool("packages.enabled")?.unwrap_or(true),
+            registry_enabled: r.bool("registry.enabled")?.unwrap_or(true),
+            max_package_size: r.size("limits.max_package_size")?.unwrap_or(512 << 20),
+            max_registry_blob_size: r.size("limits.max_registry_blob_size")?.unwrap_or(2 << 30),
             mcp_max_calls_per_minute: r.num("mcp.max_calls_per_minute")?.unwrap_or(120).max(1)
                 as u32,
             mcp_audit_retention: r.duration("mcp.audit_retention")?.unwrap_or(90 * 86400),
@@ -175,6 +210,9 @@ impl Config {
     }
     pub fn repo_path(&self, project_id: i64) -> PathBuf {
         self.repos_dir().join(format!("{project_id}.git"))
+    }
+    pub fn wiki_path(&self, project_id: i64) -> PathBuf {
+        self.repos_dir().join(format!("{project_id}.wiki.git"))
     }
     /// Hook socket. Unix socket paths are limited to ~107 bytes, so a long `data_dir` falls back
     /// to a private (0700) directory under the system temp dir, keyed by the data dir.
@@ -390,6 +428,7 @@ pub fn describe(c: &Config) -> BTreeMap<&'static str, serde_json::Value> {
         ("default_job_timeout", json!(c.default_job_timeout)),
         ("default_artifact_expiry", json!(c.default_artifact_expiry)),
         ("allow_local_network", json!(c.allow_local_network)),
+        ("max_lfs_object_size", json!(c.max_lfs_object_size)),
     ])
 }
 

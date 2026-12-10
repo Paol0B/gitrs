@@ -22,6 +22,7 @@
         class="gl-border-b-1 gl-border-b-solid gl-border-default last:gl-border-b-0"
         @changed="$emit('changed')"
       />
+      <draft-note v-for="d in drafts" :key="d.id" :draft="d" :project="project" :mr-api="mrApi" class="gl-mt-3" @changed="$emit('drafts-changed')" />
     </div>
     <div
       v-if="discussion.resolvable || canReply"
@@ -29,9 +30,15 @@
     >
       <div v-if="canReply" class="gl-min-w-0 gl-grow">
         <template v-if="replying">
-          <markdown-editor ref="editor" v-model="reply" :project="project" :rows="3" placeholder="Reply…" @submit="send" />
-          <div class="gl-mt-2 gl-flex gl-gap-2">
-            <gl-button variant="confirm" size="small" :loading="busy" :disabled="!reply.trim()" @click="send">Reply</gl-button>
+          <markdown-editor ref="editor" v-model="reply" :project="project" :rows="3" label="Reply" placeholder="Reply…" @submit="send(reviewing)" />
+          <div class="gl-mt-2 gl-flex gl-flex-wrap gl-gap-2">
+            <template v-if="addDraft">
+              <gl-button variant="confirm" size="small" :loading="busy" :disabled="!reply.trim()" @click="send(true)">
+                {{ reviewing ? 'Add to review' : 'Start a review' }}
+              </gl-button>
+              <gl-button size="small" :loading="busy" :disabled="!reply.trim()" @click="send(false)">Reply now</gl-button>
+            </template>
+            <gl-button v-else variant="confirm" size="small" :loading="busy" :disabled="!reply.trim()" @click="send(false)">Reply</gl-button>
             <gl-button size="small" @click="replying = false">Cancel</gl-button>
           </div>
         </template>
@@ -50,21 +57,27 @@
 import { GlBadge, GlButton, GlFormInput, GlIcon } from '@gitlab/ui';
 import { api } from '../api';
 import MarkdownEditor from './MarkdownEditor.vue';
+import DraftNote from './DraftNote.vue';
 import NoteItem from './NoteItem.vue';
 
-// A merge request discussion: notes, reply box and resolve toggle. Emits "changed".
+// An issue or merge request discussion: notes, reply box and resolve toggle. Emits "changed" (with the
+// reply response and body after a reply). With `addDraft(discussionId, body)` replies can go to the
+// user's review; their pending `drafts` show at the end (emits "drafts-changed" after edits).
 export default {
   name: 'DiscussionThread',
-  components: { GlBadge, GlButton, GlFormInput, GlIcon, MarkdownEditor, NoteItem },
+  components: { DraftNote, GlBadge, GlButton, GlFormInput, GlIcon, MarkdownEditor, NoteItem },
   props: {
     discussion: { type: Object, required: true },
     project: { type: Object, required: true },
-    mrApi: { type: String, required: true }, // /projects/:id/merge_requests/:iid
+    mrApi: { type: String, required: true }, // /projects/:id/merge_requests/:iid or /projects/:id/issues/:iid
     canReply: { type: Boolean, default: false },
     canResolve: { type: Boolean, default: false },
     diffRefs: { type: Object, default: null },
     showPosition: { type: Boolean, default: false },
     diffsUrl: { type: String, default: null },
+    addDraft: { type: Function, default: null },
+    reviewing: { type: Boolean, default: false },
+    drafts: { type: Array, default: () => [] },
   },
   data: () => ({ replying: false, reply: '', busy: false, resolving: false, error: '' }),
   computed: {
@@ -86,14 +99,22 @@ export default {
       this.replying = true;
       this.$nextTick(() => this.$refs.editor?.focus());
     },
-    async send() {
+    async send(asDraft) {
+      if (this.busy || !this.reply.trim()) return;
       this.busy = true;
       this.error = '';
       try {
-        await api.post(`${this.mrApi}/discussions/${this.discussion.id}/notes`, { body: this.reply });
+        const body = this.reply;
+        if (asDraft && this.addDraft) {
+          await this.addDraft(this.discussion.id, body);
+          this.reply = '';
+          this.replying = false;
+          return;
+        }
+        const res = await api.post(`${this.mrApi}/discussions/${this.discussion.id}/notes`, { body });
         this.reply = '';
         this.replying = false;
-        this.$emit('changed');
+        this.$emit('changed', res, body); // the page reloads more when the reply held quick actions
       } catch (e) {
         this.error = e.message;
       } finally {

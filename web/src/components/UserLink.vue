@@ -1,7 +1,7 @@
 <template>
   <span v-if="!user" class="gl-text-subtle">{{ fallback }}</span>
   <router-link v-else :to="`/${user.username}`" class="gl-inline-flex gl-items-center gl-gap-2 gl-text-default" :title="`@${user.username}`">
-    <gl-avatar :src="avatar" :entity-name="user.name || user.username" :size="size" />
+    <gl-avatar :src="avatar" :entity-name="user.name || user.username" :entity-id="user.id" :size="size" />
     <span v-if="showName" class="gl-font-bold">{{ user.name || user.username }}</span>
     <span v-if="showUsername" class="gl-text-subtle">@{{ user.username }}</span>
   </router-link>

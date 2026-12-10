@@ -6,7 +6,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use super::notes::system_note;
+use super::notes::{system_note, system_note_tx};
 use super::{created, no_content};
 use crate::auth::Auth;
 use crate::db;
@@ -20,6 +20,19 @@ use crate::state::{App, AppState};
 pub fn router() -> Router<AppState> {
     Router::new()
         .route("/api/v4/issues", get(global_list))
+        .route("/api/v4/issues_statistics", get(global_statistics))
+        .route(
+            "/api/v4/projects/{id}/issues_statistics",
+            get(project_statistics),
+        )
+        .route(
+            "/api/v4/projects/{id}/milestones/{mid}/issues",
+            get(milestone_items),
+        )
+        .route(
+            "/api/v4/projects/{id}/milestones/{mid}/merge_requests",
+            get(milestone_items),
+        )
         .route(
             "/api/v4/projects/{id}/issues",
             get(project_list).post(create),
@@ -112,6 +125,8 @@ pub async fn issue_entity(app: &App, p: &Project, i: &IssueRow) -> ApiResult<Val
     let web = format!("{}/-/issues/{}", entities::project_url(app, p), i.iid);
     let api = format!("{}/api/v4/projects/{}", app.cfg.external_url, p.id);
     let tasks = entities::task_status(&i.description);
+    let (up, down) = super::awards::votes(app, "Issue", i.id).await?;
+    let blocking = super::links::blocking_count(app, i.id).await?;
     Ok(json!({
         "id": i.id, "iid": i.iid, "project_id": p.id, "title": i.title, "description": i.description, "state": i.state,
         "created_at": i.created_at, "updated_at": i.updated_at, "closed_at": i.closed_at,
@@ -120,8 +135,8 @@ pub async fn issue_entity(app: &App, p: &Project, i: &IssueRow) -> ApiResult<Val
         "milestone": milestone.as_ref().map(|m| entities::milestone(app, p, m)),
         "assignees": assignees_json, "author": entities::user_opt(app, users.get(&i.author_id)), "type": "ISSUE",
         "assignee": assignees_json.first().cloned().unwrap_or(Value::Null),
-        "user_notes_count": notes, "merge_requests_count": mr_count, "upvotes": 0, "downvotes": 0,
-        "start_date": null, "due_date": i.due_date, "confidential": false, "discussion_locked": i.discussion_locked,
+        "user_notes_count": notes, "merge_requests_count": mr_count, "upvotes": up, "downvotes": down,
+        "start_date": null, "due_date": i.due_date, "blocking_issues_count": blocking, "confidential": false, "discussion_locked": i.discussion_locked,
         "issue_type": "issue", "web_url": web, "time_stats": entities::time_stats(),
         "task_completion_status": tasks, "has_tasks": tasks["count"].as_i64().unwrap_or(0) > 0,
         "task_status": format!("{} of {} checklist items completed", tasks["completed_count"], tasks["count"]),
@@ -152,6 +167,9 @@ pub struct Filter {
     pub binds: Vec<String>,
 }
 
+/// Filters shared by issue and MR lists. `user_id` is the caller (for `my_reaction_emoji`).
+/// `not[...]` negates labels, milestone, assignee, author and reaction filters (E1.11).
+#[allow(clippy::too_many_arguments)]
 pub async fn common_filters(
     app: &App,
     p: &Params,
@@ -160,7 +178,9 @@ pub async fn common_filters(
     labels_col: &str,
     assignee_table: &str,
     assignee_col: &str,
+    user_id: Option<i64>,
 ) -> ApiResult<Filter> {
+    let _ = app;
     let mut f = Filter {
         sql: vec![],
         binds: vec![],
@@ -173,6 +193,49 @@ pub async fn common_filters(
         }
         Some(_) => return Err(ApiError::param("state does not have a valid value")),
     }
+    let cols = (
+        alias,
+        labels_table,
+        labels_col,
+        assignee_table,
+        assignee_col,
+        user_id,
+    );
+    filters(&mut f, p, cols)?;
+    if let Some(Value::Object(n)) = p.value("not") {
+        let keys = [
+            "labels",
+            "milestone",
+            "milestone_id",
+            "assignee_id",
+            "assignee_username",
+            "author_id",
+            "author_username",
+            "my_reaction_emoji",
+            "iids",
+        ];
+        let np = Params::from_map(
+            n.iter()
+                .filter(|(k, _)| keys.contains(&k.as_str()))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        );
+        let mut neg = Filter {
+            sql: vec![],
+            binds: vec![],
+        };
+        filters(&mut neg, &np, cols)?;
+        f.sql
+            .extend(neg.sql.into_iter().map(|c| format!("NOT ({c})")));
+        f.binds.extend(neg.binds);
+    }
+    Ok(f)
+}
+
+type Cols<'a> = (&'a str, &'a str, &'a str, &'a str, &'a str, Option<i64>);
+
+fn filters(f: &mut Filter, p: &Params, cols: Cols) -> ApiResult<()> {
+    let (alias, labels_table, labels_col, assignee_table, assignee_col, user_id) = cols;
     if let Some(labels) = p.list("labels") {
         match labels.first().map(|s| s.as_str()) {
             Some("None") | Some("none") => f.sql.push(format!(
@@ -261,19 +324,109 @@ pub async fn common_filters(
             f.binds.push(t);
         }
     }
-    let _ = app;
-    Ok(f)
+    if let Some(m) = p.str("milestone_id") {
+        match m.to_ascii_lowercase().as_str() {
+            "none" => f.sql.push(format!("{alias}.milestone_id IS NULL")),
+            "any" => f.sql.push(format!("{alias}.milestone_id IS NOT NULL")),
+            // The active milestone(s) with the nearest future due date, per project.
+            "upcoming" => f.sql.push(format!(
+                "{alias}.milestone_id IN (SELECT m1.id FROM milestones m1 WHERE m1.state = 'active' AND m1.due_date > date('now') \
+                 AND m1.due_date = (SELECT MIN(m2.due_date) FROM milestones m2 WHERE COALESCE(m2.project_id, -m2.group_id) = COALESCE(m1.project_id, -m1.group_id) AND m2.state = 'active' AND m2.due_date > date('now')))"
+            )),
+            "started" => f.sql.push(format!(
+                "{alias}.milestone_id IN (SELECT id FROM milestones WHERE state = 'active' AND start_date <= date('now'))"
+            )),
+            _ => return Err(ApiError::param("milestone_id does not have a valid value")),
+        }
+    }
+    if let Some(d) = p.str("due_date").filter(|_| alias == "i") {
+        let range = |a: &str, b: &str| {
+            format!("{alias}.due_date BETWEEN date('now', {a}) AND date('now', {b})")
+        };
+        f.sql.push(match d.as_str() {
+            "0" | "none" => format!("{alias}.due_date IS NULL"),
+            "any" => format!("{alias}.due_date IS NOT NULL"),
+            "today" => format!("{alias}.due_date = date('now')"),
+            "tomorrow" => format!("{alias}.due_date = date('now', '+1 day')"),
+            "overdue" => format!("{alias}.due_date < date('now')"),
+            "week" => range("'weekday 0', '-6 days'", "'weekday 0'"),
+            "month" => range("'start of month'", "'start of month', '+1 month', '-1 day'"),
+            "next_month_and_previous_two_weeks" => {
+                range("'-14 days'", "'start of month', '+2 months', '-1 day'")
+            }
+            _ => return Err(ApiError::param("due_date does not have a valid value")),
+        });
+    }
+    if let (Some(r), Some(uid)) = (p.str("my_reaction_emoji"), user_id) {
+        let kind = if alias == "i" {
+            "Issue"
+        } else {
+            "MergeRequest"
+        };
+        let mine = format!(
+            "SELECT 1 FROM award_emoji e WHERE e.awardable_type = '{kind}' AND e.awardable_id = {alias}.id AND e.user_id = {uid}"
+        );
+        f.sql.push(match r.as_str() {
+            "None" | "none" => format!("NOT EXISTS ({mine})"),
+            "Any" | "any" => format!("EXISTS ({mine})"),
+            name => {
+                f.binds.push(name.to_string());
+                format!("EXISTS ({mine} AND e.name = ?)")
+            }
+        });
+    }
+    Ok(())
 }
 
-/// Issue list; `project = None` lists across visible projects (`GET /issues`, search).
-pub async fn list(
+/// `ORDER BY` of issue and MR lists: GitLab's `order_by` values; `due_date`, the priorities and
+/// `relative_position` sort ascending by default, with empty values last.
+pub fn order_clause(p: &Params, alias: &str, extra: &[(&str, &'static str)]) -> ApiResult<String> {
+    let (kind, labels, col) = if alias == "i" {
+        ("Issue", "issue_labels", "issue_id")
+    } else {
+        ("MergeRequest", "mr_labels", "merge_request_id")
+    };
+    let mut allowed = vec![
+        ("created_at", "created_at"),
+        ("updated_at", "updated_at"),
+        ("title", "title"),
+        ("priority", "priority"),
+        ("label_priority", "label_priority"),
+        ("milestone_due", "milestone_due"),
+        ("popularity", "popularity"),
+    ];
+    allowed.extend_from_slice(extra);
+    let (by, dir) = p.order(&allowed, "created_at")?;
+    let asc = if p.has("sort") { dir } else { "ASC" };
+    let lp = format!(
+        "(SELECT MIN(l.priority) FROM {labels} x JOIN labels l ON l.id = x.label_id WHERE x.{col} = {alias}.id)"
+    );
+    let md = format!("(SELECT due_date FROM milestones WHERE id = {alias}.milestone_id)");
+    Ok(match by {
+        "due_date" | "relative_position" => {
+            format!("{alias}.{by} IS NULL, {alias}.{by} {asc}, {alias}.id {asc}")
+        }
+        "label_priority" => format!("{lp} IS NULL, {lp} {asc}, {alias}.id DESC"),
+        "priority" => {
+            format!("{md} IS NULL, {md} {asc}, {lp} IS NULL, {lp} {asc}, {alias}.id DESC")
+        }
+        "milestone_due" => format!("{md} IS NULL, {md} {asc}, {alias}.id DESC"),
+        "popularity" => format!(
+            "(SELECT COUNT(*) FROM award_emoji e WHERE e.awardable_type = '{kind}' AND e.awardable_id = {alias}.id \
+             AND e.name IN ('thumbsup', '+1')) {dir}, {alias}.id DESC"
+        ),
+        c => format!("{alias}.{c} {dir}, {alias}.id {dir}"),
+    })
+}
+
+/// WHERE clause of issue lists and statistics; `project = None` means across visible projects.
+async fn issue_filter(
     app: &App,
     auth: &Auth,
     p: &Params,
     project: Option<&ProjectCtx>,
     search: Option<&str>,
-) -> ApiResult<Response> {
-    let page = p.page()?;
+) -> ApiResult<Filter> {
     let mut f = common_filters(
         app,
         p,
@@ -282,6 +435,7 @@ pub async fn list(
         "issue_id",
         "issue_assignees",
         "issue_id",
+        auth.user.as_ref().map(|u| u.id),
     )
     .await?;
     match project {
@@ -292,7 +446,14 @@ pub async fn list(
                 "i.project_id IN (SELECT p.id FROM projects p WHERE {})",
                 perm::visibility_filter(Some(user))
             ));
-            match p.str("scope").as_deref().unwrap_or(if search.is_some() { "all" } else { "created_by_me" }) {
+            // Set by `GET /groups/:id/issues`: the group's traversal prefix.
+            let group = p
+                .str("__group")
+                .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '/'));
+            if let Some(t) = &group {
+                f.sql.push(format!("i.project_id IN (SELECT p.id FROM projects p JOIN namespaces x ON x.id = p.namespace_id WHERE x.traversal LIKE '{t}%')"));
+            }
+            match p.str("scope").as_deref().unwrap_or(if search.is_some() || group.is_some() { "all" } else { "created_by_me" }) {
                 "created_by_me" | "created-by-me" => f.sql.push(format!("i.author_id = {}", user.id)),
                 "assigned_to_me" | "assigned-to-me" => f.sql.push(format!("EXISTS (SELECT 1 FROM issue_assignees a WHERE a.issue_id = i.id AND a.user_id = {})", user.id)),
                 "all" => {}
@@ -318,23 +479,33 @@ pub async fn list(
             f.sql.push(format!("({})", ors.join(" OR ")));
         }
     }
-    let (col, dir) = p.order(
+    Ok(f)
+}
+
+/// Issue list; `project = None` lists across visible projects (`GET /issues`, search).
+pub async fn list(
+    app: &App,
+    auth: &Auth,
+    p: &Params,
+    project: Option<&ProjectCtx>,
+    search: Option<&str>,
+) -> ApiResult<Response> {
+    let page = p.page()?;
+    let f = issue_filter(app, auth, p, project, search).await?;
+    let order = order_clause(
+        p,
+        "i",
         &[
-            ("created_at", "i.created_at"),
-            ("updated_at", "i.updated_at"),
-            ("due_date", "i.due_date"),
-            ("title", "i.title"),
+            ("due_date", "due_date"),
+            ("relative_position", "relative_position"),
         ],
-        "i.created_at",
-    );
+    )?;
     let where_ = if f.sql.is_empty() {
         "1=1".to_string()
     } else {
         f.sql.join(" AND ")
     };
-    let sql = format!(
-        "SELECT i.* FROM issues i WHERE {where_} ORDER BY {col} {dir}, i.id {dir} LIMIT ? OFFSET ?"
-    );
+    let sql = format!("SELECT i.* FROM issues i WHERE {where_} ORDER BY {order} LIMIT ? OFFSET ?");
     let mut q = sqlx::query_as::<_, IssueRow>(sqlx::AssertSqlSafe(&*sql));
     for b in &f.binds {
         q = q.bind(b);
@@ -373,6 +544,72 @@ async fn global_list(State(app): State<AppState>, auth: Auth, p: Params) -> ApiR
     list(&app, &auth, &p, None, None).await
 }
 
+/// `GET /issues_statistics`, `GET P/issues_statistics`: counts with the list filters (state ignored).
+pub(super) async fn statistics(
+    app: &App,
+    auth: &Auth,
+    p: &Params,
+    project: Option<&ProjectCtx>,
+) -> ApiResult<Json<Value>> {
+    let mut map = p.map.clone();
+    map.remove("state");
+    let f = issue_filter(app, auth, &Params::from_map(map), project, None).await?;
+    let where_ = if f.sql.is_empty() {
+        "1=1".to_string()
+    } else {
+        f.sql.join(" AND ")
+    };
+    let sql = format!(
+        "SELECT COUNT(*), COALESCE(SUM(i.state = 'opened'), 0), COALESCE(SUM(i.state = 'closed'), 0) FROM issues i WHERE {where_}"
+    );
+    let mut q = sqlx::query_as::<_, (i64, i64, i64)>(sqlx::AssertSqlSafe(&*sql));
+    for b in &f.binds {
+        q = q.bind(b);
+    }
+    let (all, opened, closed) = q.fetch_one(&app.db).await?;
+    Ok(Json(
+        json!({"statistics": {"counts": {"all": all, "closed": closed, "opened": opened}}}),
+    ))
+}
+
+async fn global_statistics(
+    State(app): State<AppState>,
+    auth: Auth,
+    p: Params,
+) -> ApiResult<Json<Value>> {
+    statistics(&app, &auth, &p, None).await
+}
+
+async fn project_statistics(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+    p: Params,
+) -> ApiResult<Json<Value>> {
+    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    statistics(&app, &auth, &p, Some(&ctx)).await
+}
+
+/// `GET P/milestones/:id/issues` and `…/merge_requests`: the milestone's items, paginated.
+async fn milestone_items(
+    State(app): State<AppState>,
+    auth: Auth,
+    uri: axum::http::Uri,
+    Path((id, mid)): Path<(String, i64)>,
+    p: Params,
+) -> ApiResult<Response> {
+    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    let m = find_milestone(&app, &ctx, mid).await?;
+    let mut map = p.map.clone();
+    map.insert("milestone".into(), json!(m.title));
+    let p = Params::from_map(map);
+    if uri.path().ends_with("/merge_requests") {
+        super::mrs::list(&app, &auth, &p, Some(&ctx), None).await
+    } else {
+        list(&app, &auth, &p, Some(&ctx), None).await
+    }
+}
+
 async fn project_list(
     State(app): State<AppState>,
     auth: Auth,
@@ -392,19 +629,41 @@ async fn show(
     Ok(Json(issue_json(&app, &ctx, iid).await?))
 }
 
+/// Label names GitLab's filters and id lookups could not tell apart (C24).
+pub fn check_label_name(name: &str) -> ApiResult<()> {
+    let n = name.trim();
+    if n.is_empty()
+        || n.contains(',')
+        || n.eq_ignore_ascii_case("none")
+        || n.eq_ignore_ascii_case("any")
+        || n.chars().all(|c| c.is_ascii_digit())
+    {
+        return Err(ApiError::validation("title", "is invalid"));
+    }
+    Ok(())
+}
+
 /// Resolves label names to ids, creating missing labels (GitLab does so for Reporters+).
-pub async fn label_ids(app: &App, ctx: &ProjectCtx, names: &[String]) -> ApiResult<Vec<i64>> {
+pub async fn label_ids(
+    tx: &mut sqlx::SqliteConnection,
+    project: &crate::models::Project,
+    names: &[String],
+) -> ApiResult<Vec<i64>> {
+    let project_id = project.id;
     let mut out = vec![];
     for n in names {
-        let id: Option<i64> =
-            sqlx::query_scalar("SELECT id FROM labels WHERE project_id = ? AND name = ?")
-                .bind(ctx.id())
-                .bind(n)
-                .fetch_optional(&app.db)
-                .await?;
+        // The project's own label wins over a group's of the same name.
+        let id: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT id FROM labels WHERE {} AND name = ? ORDER BY project_id IS NULL LIMIT 1",
+            project.scope_sql("")
+        )))
+        .bind(n)
+        .fetch_optional(&mut *tx)
+        .await?;
         let id = match id {
             Some(id) => id,
             None => {
+                check_label_name(n)?;
                 let now = db::now();
                 let palette = [
                     "#009966", "#8fbc8f", "#3cb371", "#ed9121", "#6699cc", "#dc143c", "#5843ad",
@@ -413,12 +672,12 @@ pub async fn label_ids(app: &App, ctx: &ProjectCtx, names: &[String]) -> ApiResu
                 let color =
                     palette[(crate::crypto::random_bytes::<1>()[0] as usize) % palette.len()];
                 sqlx::query_scalar("INSERT INTO labels (project_id, name, color, created_at, updated_at) VALUES (?,?,?,?,?) RETURNING id")
-                    .bind(ctx.id())
+                    .bind(project_id)
                     .bind(n)
                     .bind(color)
                     .bind(&now)
                     .bind(&now)
-                    .fetch_one(&app.db)
+                    .fetch_one(&mut *tx)
                     .await?
             }
         };
@@ -449,12 +708,13 @@ pub async fn valid_assignees(app: &App, ctx: &ProjectCtx, ids: &[i64]) -> ApiRes
 }
 
 pub async fn check_milestone(app: &App, ctx: &ProjectCtx, id: i64) -> ApiResult<()> {
-    let ok: Option<(i64,)> =
-        sqlx::query_as("SELECT id FROM milestones WHERE id = ? AND project_id = ?")
-            .bind(id)
-            .bind(ctx.id())
-            .fetch_optional(&app.db)
-            .await?;
+    let ok: Option<(i64,)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id FROM milestones WHERE id = ? AND {}",
+        ctx.project.scope_sql("")
+    )))
+    .bind(id)
+    .fetch_optional(&app.db)
+    .await?;
     ok.map(|_| ())
         .ok_or_else(|| ApiError::not_found("Milestone"))
 }
@@ -501,9 +761,14 @@ async fn create(
     check_unsupported(&p)?;
     let user = ctx.user()?.clone();
     let title = p.req("title")?;
-    let description = p.str("description").unwrap_or_default();
+    let (description, cmds) = super::quick::extract(
+        &p.str("description").unwrap_or_default(),
+        "Issue",
+        &ctx,
+        user.id,
+    );
     let manage = ctx.access >= REPORTER;
-    let due = p.text("due_date");
+    let due = if manage { p.text("due_date") } else { None };
     if due.as_deref().is_some_and(|d| !valid_date(d)) {
         return Err(ApiError::param("due_date is invalid"));
     }
@@ -517,11 +782,6 @@ async fn create(
     }
     let assignees = if manage {
         valid_assignees(&app, &ctx, &assignee_list).await?
-    } else {
-        vec![]
-    };
-    let labels = if manage {
-        label_ids(&app, &ctx, &p.list("labels").unwrap_or_default()).await?
     } else {
         vec![]
     };
@@ -558,6 +818,12 @@ async fn create(
             .execute(&mut *tx)
             .await?;
     }
+    let labels = if manage {
+        let l = label_ids(&mut tx, &ctx.project, &p.list("labels").unwrap_or_default()).await?;
+        exclusive_scopes(&mut tx, &[], l).await?
+    } else {
+        vec![]
+    };
     for l in &labels {
         sqlx::query("INSERT INTO issue_labels (issue_id, label_id) VALUES (?,?)")
             .bind(issue_id)
@@ -584,17 +850,24 @@ async fn create(
         user.id,
         "Issue",
         issue_id,
+        "",
         &description,
         None,
     )
     .await?;
     crate::webhooks::issue_event(&app, &ctx.project, issue_id, Some(&user), "open").await?;
+    if !cmds.is_empty() {
+        super::quick::apply(&app, &auth, &ctx, "Issue", iid, &cmds).await?;
+    }
     Ok(created(issue_json(&app, &ctx, iid).await?))
 }
 
-/// Applies assignee changes with system notes and todos. Returns true if something changed.
+/// Applies assignee changes with a system note inside `tx`. Returns the newly added users
+/// (for `assigned` / `review_requested` todos, created by the caller after commit), or None if
+/// nothing changed.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_assignees(
+    tx: &mut sqlx::SqliteConnection,
     app: &App,
     ctx: &ProjectCtx,
     table: &str,
@@ -604,21 +877,26 @@ pub async fn set_assignees(
     new: &[User],
     actor: &User,
     kind: &str,
-) -> ApiResult<bool> {
-    let old = assignee_ids(app, table, col, target_id).await?;
+) -> ApiResult<Option<Vec<i64>>> {
+    let old: Vec<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(&*format!(
+        "SELECT user_id FROM {table} WHERE {col} = ? ORDER BY user_id"
+    )))
+    .bind(target_id)
+    .fetch_all(&mut *tx)
+    .await?;
     let new_ids: Vec<i64> = new.iter().map(|u| u.id).collect();
     if old == {
         let mut s = new_ids.clone();
         s.sort_unstable();
         s
     } {
-        return Ok(false);
+        return Ok(None);
     }
     sqlx::query(sqlx::AssertSqlSafe(&*format!(
         "DELETE FROM {table} WHERE {col} = ?"
     )))
     .bind(target_id)
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?;
     for id in &new_ids {
         sqlx::query(sqlx::AssertSqlSafe(&*format!(
@@ -626,7 +904,7 @@ pub async fn set_assignees(
         )))
         .bind(target_id)
         .bind(id)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
     }
     let users = entities::users_by_ids(app, &old).await?;
@@ -653,8 +931,8 @@ pub async fn set_assignees(
     if !removed.is_empty() {
         parts.push(format!("{} {}", verb.1, removed.join(", ")));
     }
-    system_note(
-        app,
+    system_note_tx(
+        tx,
         ctx.id(),
         target_type,
         target_id,
@@ -662,11 +940,25 @@ pub async fn set_assignees(
         &parts.join(" and "),
     )
     .await?;
-    let fresh: Vec<i64> = new
-        .iter()
-        .filter(|u| !old.contains(&u.id))
-        .map(|u| u.id)
-        .collect();
+    Ok(Some(
+        new.iter()
+            .filter(|u| !old.contains(&u.id))
+            .map(|u| u.id)
+            .collect(),
+    ))
+}
+
+/// Todos for the users `set_assignees` added (after the transaction is committed).
+#[allow(clippy::too_many_arguments)]
+pub async fn assignee_todos(
+    app: &App,
+    ctx: &ProjectCtx,
+    target_type: &str,
+    target_id: i64,
+    fresh: &[i64],
+    actor: &User,
+    kind: &str,
+) -> ApiResult<()> {
     let action = if kind == "reviewer" {
         "review_requested"
     } else {
@@ -679,18 +971,17 @@ pub async fn set_assignees(
         target_type,
         target_id,
         action,
-        &fresh,
+        fresh,
         "",
         None,
     )
-    .await?;
-    Ok(true)
+    .await
 }
 
-/// Applies label changes (full set) with a system note.
+/// Applies label changes (full set) with a system note inside `tx`.
 #[allow(clippy::too_many_arguments)]
 pub async fn set_labels(
-    app: &App,
+    tx: &mut sqlx::SqliteConnection,
     ctx: &ProjectCtx,
     table: &str,
     col: &str,
@@ -703,7 +994,7 @@ pub async fn set_labels(
         "SELECT label_id FROM {table} WHERE {col} = ?"
     )))
     .bind(target_id)
-    .fetch_all(&app.db)
+    .fetch_all(&mut *tx)
     .await?;
     let added: Vec<i64> = new.iter().filter(|l| !old.contains(l)).copied().collect();
     let removed: Vec<i64> = old.iter().filter(|l| !new.contains(l)).copied().collect();
@@ -714,7 +1005,7 @@ pub async fn set_labels(
         "DELETE FROM {table} WHERE {col} = ?"
     )))
     .bind(target_id)
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?;
     for l in new {
         sqlx::query(sqlx::AssertSqlSafe(&*format!(
@@ -722,43 +1013,31 @@ pub async fn set_labels(
         )))
         .bind(target_id)
         .bind(l)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
     }
-    let name = |id: i64| async move {
-        sqlx::query_scalar::<_, String>("SELECT name FROM labels WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&app.db)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or_default()
-    };
     let mut parts = vec![];
-    if !added.is_empty() {
+    for (ids, verb) in [(&added, "added"), (&removed, "removed")] {
+        if ids.is_empty() {
+            continue;
+        }
         let mut n = vec![];
-        for a in &added {
-            n.push(format!("~\"{}\"", name(*a).await));
+        for a in ids {
+            let name: String = sqlx::query_scalar("SELECT name FROM labels WHERE id = ?")
+                .bind(a)
+                .fetch_optional(&mut *tx)
+                .await?
+                .unwrap_or_default();
+            n.push(format!("~\"{name}\""));
         }
         parts.push(format!(
-            "added {} label{}",
+            "{verb} {} label{}",
             n.join(" "),
             if n.len() == 1 { "" } else { "s" }
         ));
     }
-    if !removed.is_empty() {
-        let mut n = vec![];
-        for a in &removed {
-            n.push(format!("~\"{}\"", name(*a).await));
-        }
-        parts.push(format!(
-            "removed {} label{}",
-            n.join(" "),
-            if n.len() == 1 { "" } else { "s" }
-        ));
-    }
-    system_note(
-        app,
+    system_note_tx(
+        tx,
         ctx.id(),
         target_type,
         target_id,
@@ -769,9 +1048,42 @@ pub async fn set_labels(
     Ok(true)
 }
 
+/// Scoped labels (`scope::value`, scope = text before the last `::`) are exclusive (E1.1): of the
+/// labels in `set` sharing a scope, the one added last wins over those already in `current`.
+pub async fn exclusive_scopes(
+    tx: &mut sqlx::SqliteConnection,
+    current: &[i64],
+    set: Vec<i64>,
+) -> ApiResult<Vec<i64>> {
+    let mut names = std::collections::HashMap::new();
+    for id in &set {
+        let n: String = sqlx::query_scalar("SELECT name FROM labels WHERE id = ?")
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+        names.insert(*id, n);
+    }
+    let scope = |id: &i64| names[id].rfind("::").map(|i| names[id][..i].to_string());
+    let mut winner = std::collections::HashMap::new();
+    for id in set
+        .iter()
+        .filter(|l| current.contains(l))
+        .chain(set.iter().filter(|l| !current.contains(l)))
+    {
+        if let Some(s) = scope(id) {
+            winner.insert(s, *id);
+        }
+    }
+    Ok(set
+        .iter()
+        .filter(|id| scope(id).is_none_or(|s| winner[&s] == **id))
+        .copied()
+        .collect())
+}
+
 /// Computes the new label set from `labels` / `add_labels` / `remove_labels`.
 pub async fn label_update(
-    app: &App,
+    tx: &mut sqlx::SqliteConnection,
     ctx: &ProjectCtx,
     p: &Params,
     current: Vec<i64>,
@@ -779,39 +1091,32 @@ pub async fn label_update(
     if !(p.has("labels") || p.has("add_labels") || p.has("remove_labels")) {
         return Ok(None);
     }
+    let before = current.clone();
     let mut set = match p.list("labels") {
-        Some(l) => label_ids(app, ctx, &l).await?,
+        Some(l) => label_ids(tx, &ctx.project, &l).await?,
         None => current,
     };
-    for a in label_ids(app, ctx, &p.list("add_labels").unwrap_or_default()).await? {
+    for a in label_ids(tx, &ctx.project, &p.list("add_labels").unwrap_or_default()).await? {
         if !set.contains(&a) {
             set.push(a);
         }
     }
-    let remove = p.list("remove_labels").unwrap_or_default();
-    if !remove.is_empty() {
-        let ids: Vec<i64> = {
-            let mut v = vec![];
-            for n in &remove {
-                if let Some(id) = sqlx::query_scalar::<_, i64>(
-                    "SELECT id FROM labels WHERE project_id = ? AND name = ?",
-                )
+    for n in &p.list("remove_labels").unwrap_or_default() {
+        if let Some(id) =
+            sqlx::query_scalar::<_, i64>("SELECT id FROM labels WHERE project_id = ? AND name = ?")
                 .bind(ctx.id())
                 .bind(n)
-                .fetch_optional(&app.db)
+                .fetch_optional(&mut *tx)
                 .await?
-                {
-                    v.push(id);
-                }
-            }
-            v
-        };
-        set.retain(|l| !ids.contains(l));
+        {
+            set.retain(|l| *l != id);
+        }
     }
-    Ok(Some(set))
+    Ok(Some(exclusive_scopes(tx, &before, set).await?))
 }
 
 pub async fn milestone_note(
+    tx: &mut sqlx::SqliteConnection,
     app: &App,
     ctx: &ProjectCtx,
     target_type: &str,
@@ -823,7 +1128,7 @@ pub async fn milestone_note(
         Some(m) => format!("changed milestone to %\"{}\"", m.title),
         None => "removed milestone".to_string(),
     };
-    system_note(app, ctx.id(), target_type, target_id, actor.id, &body).await?;
+    system_note_tx(tx, ctx.id(), target_type, target_id, actor.id, &body).await?;
     Ok(())
 }
 
@@ -842,42 +1147,17 @@ async fn update(
     if !manage && i.author_id != user.id {
         return Err(ApiError::forbidden());
     }
-    let now = db::now();
-    let title = p.text("title").unwrap_or(i.title.clone());
-    let description = p.str("description").unwrap_or(i.description.clone());
-    if title != i.title {
-        system_note(
-            &app,
-            ctx.id(),
-            "Issue",
-            i.id,
-            user.id,
-            &format!("changed title from **{}** to **{}**", i.title, title),
-        )
-        .await?;
-    }
-    if description != i.description {
-        system_note(
-            &app,
-            ctx.id(),
-            "Issue",
-            i.id,
-            user.id,
-            "changed the description",
-        )
-        .await?;
-        super::mention_todos(
-            &app,
-            &ctx.project,
-            user.id,
-            "Issue",
-            i.id,
-            &description,
-            None,
-        )
-        .await?;
-    }
-    let due = if p.has("due_date") {
+    // Validate everything before writing anything (C22).
+    let title = match p.text("title") {
+        Some(t) => t,
+        None if p.has("title") => return Err(ApiError::param("title is empty")),
+        None => i.title.clone(),
+    };
+    let (description, cmds) = match p.str("description") {
+        Some(d) => super::quick::extract(&d, "Issue", &ctx, i.author_id),
+        None => (i.description.clone(), vec![]),
+    };
+    let due = if manage && p.has("due_date") {
         p.text("due_date")
     } else {
         i.due_date.clone()
@@ -887,14 +1167,12 @@ async fn update(
     }
     let mut milestone = i.milestone_id;
     let mut locked = i.discussion_locked;
+    let mut assignees = None;
     if manage {
         if p.has("milestone_id") {
             milestone = p.i64("milestone_id")?.filter(|m| *m != 0);
             if let Some(m) = milestone {
                 check_milestone(&app, &ctx, m).await?;
-            }
-            if milestone != i.milestone_id {
-                milestone_note(&app, &ctx, "Issue", i.id, milestone, &user).await?;
             }
         }
         if let Some(l) = p.bool("discussion_locked")? {
@@ -905,28 +1183,96 @@ async fn update(
             if let Some(a) = p.i64("assignee_id")?.filter(|a| *a != 0) {
                 ids = vec![a];
             }
-            let users = valid_assignees(&app, &ctx, &ids).await?;
-            set_assignees(
-                &app,
-                &ctx,
-                "issue_assignees",
-                "issue_id",
-                "Issue",
-                i.id,
-                &users,
-                &user,
-                "assignee",
-            )
-            .await?;
+            assignees = Some(valid_assignees(&app, &ctx, &ids).await?);
         }
+    }
+    let state_event = p.str("state_event");
+    if !matches!(state_event.as_deref(), None | Some("close" | "reopen")) {
+        return Err(ApiError::param("state_event does not have a valid value"));
+    }
+    let now = db::now();
+    let mut tx = app.db.begin().await?;
+    if title != i.title {
+        system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "Issue",
+            i.id,
+            user.id,
+            &format!("changed title from **{}** to **{}**", i.title, title),
+        )
+        .await?;
+    }
+    if description != i.description {
+        let note = system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "Issue",
+            i.id,
+            user.id,
+            "changed the description",
+        )
+        .await?;
+        super::issuable::save_version(
+            &mut tx,
+            ctx.id(),
+            "Issue",
+            i.id,
+            user.id,
+            &i.description,
+            note,
+        )
+        .await?;
+    }
+    if milestone != i.milestone_id {
+        milestone_note(&mut tx, &app, &ctx, "Issue", i.id, milestone, &user).await?;
+    }
+    if due != i.due_date {
+        let body = match due
+            .as_deref()
+            .and_then(|d| chrono::NaiveDate::parse_from_str(d, "%Y-%m-%d").ok())
+        {
+            Some(d) => format!("changed due date to {}", d.format("%b %-d, %Y")),
+            None => "removed due date".into(),
+        };
+        system_note_tx(&mut tx, ctx.id(), "Issue", i.id, user.id, &body).await?;
+    }
+    if locked != i.discussion_locked {
+        system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "Issue",
+            i.id,
+            user.id,
+            lock_note(locked, "issue"),
+        )
+        .await?;
+    }
+    let mut fresh = None;
+    if let Some(users) = &assignees {
+        fresh = set_assignees(
+            &mut tx,
+            &app,
+            &ctx,
+            "issue_assignees",
+            "issue_id",
+            "Issue",
+            i.id,
+            users,
+            &user,
+            "assignee",
+        )
+        .await?;
+    }
+    if manage {
         let current: Vec<i64> =
             sqlx::query_scalar("SELECT label_id FROM issue_labels WHERE issue_id = ?")
                 .bind(i.id)
-                .fetch_all(&app.db)
+                .fetch_all(&mut *tx)
                 .await?;
-        if let Some(set) = label_update(&app, &ctx, &p, current).await? {
+        if let Some(set) = label_update(&mut tx, &ctx, &p, current).await? {
             set_labels(
-                &app,
+                &mut tx,
                 &ctx,
                 "issue_labels",
                 "issue_id",
@@ -946,30 +1292,65 @@ async fn update(
         .bind(locked)
         .bind(&now)
         .bind(i.id)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
     let mut action = "update";
-    match p.str("state_event").as_deref() {
+    match state_event.as_deref() {
         Some("close") if i.state == "opened" => {
-            close_issue(&app, &ctx.project, i.id, &user, None).await?;
+            sqlx::query("UPDATE issues SET state = 'closed', closed_at = ?, closed_by_id = ?, updated_at = ? WHERE id = ?")
+                .bind(&now)
+                .bind(user.id)
+                .bind(&now)
+                .bind(i.id)
+                .execute(&mut *tx)
+                .await?;
+            system_note_tx(&mut tx, ctx.id(), "Issue", i.id, user.id, "closed").await?;
             action = "close";
         }
         Some("reopen") if i.state == "closed" => {
             sqlx::query("UPDATE issues SET state = 'opened', closed_at = NULL, closed_by_id = NULL, updated_at = ? WHERE id = ?")
                 .bind(&now)
                 .bind(i.id)
-                .execute(&app.db)
+                .execute(&mut *tx)
                 .await?;
-            system_note(&app, ctx.id(), "Issue", i.id, user.id, "reopened").await?;
+            system_note_tx(&mut tx, ctx.id(), "Issue", i.id, user.id, "reopened").await?;
             action = "reopen";
         }
-        Some("close" | "reopen") | None => {}
-        Some(_) => return Err(ApiError::param("state_event does not have a valid value")),
+        _ => {}
     }
-    if action != "close" {
-        crate::webhooks::issue_event(&app, &ctx.project, i.id, Some(&user), action).await?;
+    tx.commit().await?;
+    // Acting on an issue resolves one's own todos on it (C05), before new ones are created.
+    super::resolve_todos(&app, user.id, "Issue", i.id).await?;
+    if let Some(fresh) = fresh {
+        assignee_todos(&app, &ctx, "Issue", i.id, &fresh, &user, "assignee").await?;
+    }
+    if description != i.description {
+        super::mention_todos(
+            &app,
+            &ctx.project,
+            user.id,
+            "Issue",
+            i.id,
+            &i.description,
+            &description,
+            None,
+        )
+        .await?;
+    }
+    crate::webhooks::issue_event(&app, &ctx.project, i.id, Some(&user), action).await?;
+    if !cmds.is_empty() {
+        super::quick::apply(&app, &auth, &ctx, "Issue", iid, &cmds).await?;
     }
     Ok(Json(issue_json(&app, &ctx, iid).await?))
+}
+
+pub fn lock_note(locked: bool, what: &str) -> &'static str {
+    match (locked, what) {
+        (true, "issue") => "locked the discussion in this issue",
+        (false, "issue") => "unlocked the discussion in this issue",
+        (true, _) => "locked the discussion in this merge request",
+        (false, _) => "unlocked the discussion in this merge request",
+    }
 }
 
 /// Closes an issue (also used by merges with `Closes #N`).
@@ -994,6 +1375,7 @@ pub async fn close_issue(
             None => "closed".into(),
         };
         system_note(app, p.id, "Issue", issue_id, user.id, &body).await?;
+        super::resolve_todos(app, user.id, "Issue", issue_id).await?;
         crate::webhooks::issue_event(app, p, issue_id, Some(user), "close").await?;
     }
     Ok(())
@@ -1029,15 +1411,17 @@ async fn remove(
 // ---- Labels ----
 
 #[derive(sqlx::FromRow)]
-struct LabelRow {
+pub(super) struct LabelRow {
     id: i64,
+    #[sqlx(default)]
+    group_id: Option<i64>,
     name: String,
     color: String,
     description: Option<String>,
     priority: Option<i64>,
 }
 
-fn text_color(bg: &str) -> &'static str {
+pub(super) fn text_color(bg: &str) -> &'static str {
     let h = bg.trim_start_matches('#');
     let h = if h.len() == 3 {
         h.chars().flat_map(|c| [c, c]).collect::<String>()
@@ -1049,15 +1433,20 @@ fn text_color(bg: &str) -> &'static str {
     if lum > 160.0 { "#1F1E24" } else { "#FFFFFF" }
 }
 
-fn valid_color(c: &str) -> bool {
+pub(super) fn valid_color(c: &str) -> bool {
     c.starts_with('#') && matches!(c.len(), 4 | 7) && c[1..].chars().all(|x| x.is_ascii_hexdigit())
 }
 
-async fn label_json(app: &App, ctx: &ProjectCtx, l: &LabelRow, counts: bool) -> ApiResult<Value> {
+pub(super) async fn label_json(
+    app: &App,
+    ctx: &ProjectCtx,
+    l: &LabelRow,
+    counts: bool,
+) -> ApiResult<Value> {
     let mut v = json!({
         "id": l.id, "name": l.name, "description": l.description, "text_color": text_color(&l.color),
         "description_html": crate::markdown::render(l.description.as_deref().unwrap_or(""), Some(&ctx.project)),
-        "color": l.color, "archived": false, "subscribed": false, "priority": l.priority, "is_project_label": true,
+        "color": l.color, "archived": false, "subscribed": false, "priority": l.priority, "is_project_label": l.group_id.is_none(),
     });
     if counts {
         let c = |sql: &'static str| async move {
@@ -1073,10 +1462,22 @@ async fn label_json(app: &App, ctx: &ProjectCtx, l: &LabelRow, counts: bool) -> 
     Ok(v)
 }
 
-async fn find_label(app: &App, ctx: &ProjectCtx, key: &str) -> ApiResult<LabelRow> {
+/// A label by id or name: the project's own, or (`inherited`) also its groups' for reading.
+async fn find_label(
+    app: &App,
+    ctx: &ProjectCtx,
+    key: &str,
+    inherited: bool,
+) -> ApiResult<LabelRow> {
     let by_id = key.parse::<i64>().ok();
-    sqlx::query_as("SELECT id, name, color, description, priority FROM labels WHERE project_id = ? AND (id = ? OR name = ?)")
-        .bind(ctx.id())
+    let scope = if inherited {
+        ctx.project.scope_sql("")
+    } else {
+        format!("project_id = {}", ctx.id())
+    };
+    sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, group_id, name, color, description, priority FROM labels WHERE {scope} AND (id = ? OR name = ?) ORDER BY project_id IS NULL LIMIT 1"
+    )))
         .bind(by_id)
         .bind(key)
         .fetch_optional(&app.db)
@@ -1093,22 +1494,28 @@ async fn list_labels(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     let page = p.page()?;
     let search = p.text("search").map(|s| db::like_pattern(&s));
-    let rows: Vec<LabelRow> = sqlx::query_as(
-        "SELECT id, name, color, description, priority FROM labels WHERE project_id = ? AND (? IS NULL OR name LIKE ? ESCAPE '\\') ORDER BY name LIMIT ? OFFSET ?",
-    )
-    .bind(ctx.id())
+    // Labels of the groups above are listed too, unless `include_ancestor_groups=false`.
+    let scope = if p.bool("include_ancestor_groups")?.unwrap_or(true) {
+        ctx.project.scope_sql("")
+    } else {
+        format!("project_id = {}", ctx.id())
+    };
+    let rows: Vec<LabelRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT id, group_id, name, color, description, priority FROM labels WHERE {scope} AND (? IS NULL OR name LIKE ? ESCAPE '\\') ORDER BY name LIMIT ? OFFSET ?"
+    )))
     .bind(&search)
     .bind(&search)
     .bind(page.limit())
     .bind(page.offset())
     .fetch_all(&app.db)
     .await?;
-    let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM labels WHERE project_id = ? AND (? IS NULL OR name LIKE ? ESCAPE '\\')")
-        .bind(ctx.id())
-        .bind(&search)
-        .bind(&search)
-        .fetch_one(&app.db)
-        .await?;
+    let total: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM labels WHERE {scope} AND (? IS NULL OR name LIKE ? ESCAPE '\\')"
+    )))
+    .bind(&search)
+    .bind(&search)
+    .fetch_one(&app.db)
+    .await?;
     let counts = p.flag("with_counts")?;
     let mut items = vec![];
     for l in &rows {
@@ -1129,7 +1536,7 @@ async fn get_label(
     Path((id, key)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
-    let l = find_label(&app, &ctx, &key).await?;
+    let l = find_label(&app, &ctx, &key, true).await?;
     Ok(Json(label_json(&app, &ctx, &l, true).await?))
 }
 
@@ -1142,6 +1549,7 @@ async fn create_label(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(REPORTER)?;
     let name = p.req("name")?;
+    check_label_name(&name)?;
     let color = p.req("color")?;
     if !valid_color(&color) {
         return Err(ApiError::validation("color", "must be a valid color code"));
@@ -1165,7 +1573,7 @@ async fn create_label(
             e
         });
     }
-    let l = find_label(&app, &ctx, name.trim()).await?;
+    let l = find_label(&app, &ctx, name.trim(), false).await?;
     Ok(created(label_json(&app, &ctx, &l, false).await?))
 }
 
@@ -1177,7 +1585,10 @@ async fn update_label(
 ) -> ApiResult<Json<Value>> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(REPORTER)?;
-    let l = find_label(&app, &ctx, &key).await?;
+    let l = find_label(&app, &ctx, &key, false).await?;
+    if let Some(n) = p.text("new_name") {
+        check_label_name(&n)?;
+    }
     let color = p.text("color").unwrap_or(l.color.clone());
     if !valid_color(&color) {
         return Err(ApiError::validation("color", "must be a valid color code"));
@@ -1191,7 +1602,7 @@ async fn update_label(
         .bind(l.id)
         .execute(&app.db)
         .await?;
-    let l = find_label(&app, &ctx, &l.id.to_string()).await?;
+    let l = find_label(&app, &ctx, &l.id.to_string(), false).await?;
     Ok(Json(label_json(&app, &ctx, &l, false).await?))
 }
 
@@ -1202,7 +1613,7 @@ async fn delete_label(
 ) -> ApiResult<Response> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(REPORTER)?;
-    let l = find_label(&app, &ctx, &key).await?;
+    let l = find_label(&app, &ctx, &key, false).await?;
     sqlx::query("DELETE FROM labels WHERE id = ?")
         .bind(l.id)
         .execute(&app.db)
@@ -1229,7 +1640,12 @@ async fn list_milestones(
 ) -> ApiResult<Response> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     let page = p.page()?;
-    let mut sql = vec![format!("project_id = {}", ctx.id())];
+    let ancestors = p.flag("include_ancestors")? || p.flag("include_parent_milestones")?;
+    let mut sql = vec![if ancestors {
+        ctx.project.scope_sql("")
+    } else {
+        format!("project_id = {}", ctx.id())
+    }];
     let mut binds = vec![];
     match p.str("state").as_deref() {
         Some("active") => sql.push("state = 'active'".into()),
@@ -1304,11 +1720,7 @@ async fn create_milestone(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(REPORTER)?;
     let title = p.req("title")?;
-    for k in ["due_date", "start_date"] {
-        if p.text(k).is_some_and(|d| !valid_date(&d)) {
-            return Err(ApiError::param(format!("{k} is invalid")));
-        }
-    }
+    check_milestone_dates(&p, None, None)?;
     let now = db::now();
     let mut tx = app.db.begin().await?;
     let iid: i64 = sqlx::query_scalar("UPDATE projects SET milestone_iid_seq = milestone_iid_seq + 1 WHERE id = ? RETURNING milestone_iid_seq")
@@ -1344,6 +1756,35 @@ async fn create_milestone(
     Ok(created(entities::milestone(&app, &ctx.project, &m)))
 }
 
+/// Valid dates, and a start that is not after the due date (C28).
+pub(super) fn check_milestone_dates(
+    p: &Params,
+    start: Option<&str>,
+    due: Option<&str>,
+) -> ApiResult<()> {
+    for k in ["due_date", "start_date"] {
+        if p.text(k).is_some_and(|d| !valid_date(&d)) {
+            return Err(ApiError::param(format!("{k} is invalid")));
+        }
+    }
+    let pick = |k: &str, old: Option<&str>| {
+        if p.has(k) {
+            p.text(k)
+        } else {
+            old.map(str::to_string)
+        }
+    };
+    if let (Some(s), Some(d)) = (pick("start_date", start), pick("due_date", due))
+        && s > d
+    {
+        return Err(ApiError::validation(
+            "due_date",
+            "must be greater than start date",
+        ));
+    }
+    Ok(())
+}
+
 async fn update_milestone(
     State(app): State<AppState>,
     auth: Auth,
@@ -1359,11 +1800,7 @@ async fn update_milestone(
         None => m.state.clone(),
         Some(_) => return Err(ApiError::param("state_event does not have a valid value")),
     };
-    for k in ["due_date", "start_date"] {
-        if p.text(k).is_some_and(|d| !valid_date(&d)) {
-            return Err(ApiError::param(format!("{k} is invalid")));
-        }
-    }
+    check_milestone_dates(&p, m.start_date.as_deref(), m.due_date.as_deref())?;
     sqlx::query("UPDATE milestones SET title = ?, description = ?, due_date = ?, start_date = ?, state = ?, updated_at = ? WHERE id = ?")
         .bind(p.text("title").unwrap_or(m.title.clone()))
         .bind(p.str("description").unwrap_or(m.description.clone()))

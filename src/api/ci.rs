@@ -27,6 +27,10 @@ pub fn router() -> Router<AppState> {
         .route(&format!("{p}/pipelines/{{pid}}/retry"), post(retry))
         .route(&format!("{p}/pipelines/{{pid}}/cancel"), post(cancel))
         .route(&format!("{p}/pipelines/{{pid}}/jobs"), get(pipeline_jobs))
+        .route(
+            &format!("{p}/pipelines/{{pid}}/bridges"),
+            get(pipeline_bridges),
+        )
         .route(&format!("{p}/jobs"), get(jobs))
         .route(&format!("{p}/jobs/{{jid}}"), get(job))
         .route(&format!("{p}/jobs/{{jid}}/trace"), get(trace))
@@ -134,7 +138,7 @@ async fn list(
             ("user_id", "user_id"),
         ],
         "id",
-    );
+    )?;
     let where_ = sql.join(" AND ");
     let q_sql = format!(
         "SELECT * FROM pipelines WHERE {where_} ORDER BY {col} {dir}, id {dir} LIMIT ? OFFSET ?"
@@ -190,7 +194,7 @@ async fn latest(
         .or_else(|| c.project.default_branch.clone())
         .ok_or_else(|| ApiError::not_found("Pipeline"))?;
     let pl: PipelineRow = sqlx::query_as(
-        "SELECT * FROM pipelines WHERE project_id = ? AND ref = ? ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM pipelines WHERE project_id = ? AND ref = ? AND parent_pipeline_id IS NULL ORDER BY id DESC LIMIT 1",
     )
     .bind(c.id())
     .bind(&r)
@@ -331,6 +335,7 @@ async fn remove(
     for j in &jobs {
         let _ = tokio::fs::remove_file(pipeline::log_path(&app, j)).await;
         let _ = tokio::fs::remove_file(pipeline::artifact_path(&app, j.project_id, j.id)).await;
+        let _ = tokio::fs::remove_file(pipeline::junit_path(&app, j.project_id, j.id)).await;
     }
     sqlx::query("DELETE FROM pipelines WHERE id = ?")
         .bind(pl.id)
@@ -434,7 +439,31 @@ async fn pipeline_jobs(
         &app,
         &c,
         &p,
-        format!("pipeline_id = {}{retried}{}", pl.id, scope_filter(&p)?),
+        format!(
+            "pipeline_id = {}{retried}{}{NOT_BRIDGE}",
+            pl.id,
+            scope_filter(&p)?
+        ),
+    )
+    .await
+}
+
+/// Trigger jobs are listed apart from jobs, as in GitLab.
+const NOT_BRIDGE: &str = " AND json_extract(definition, '$.trigger') IS NULL";
+
+async fn pipeline_bridges(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, pid)): Path<(String, i64)>,
+    p: Params,
+) -> ApiResult<Response> {
+    let c = ctx(&app, &auth, &id).await?;
+    let pl = load_pipeline(&app, &c, pid).await?;
+    job_list(
+        &app,
+        &c,
+        &p,
+        format!("pipeline_id = {} AND retried = 0 AND json_extract(definition, '$.trigger') IS NOT NULL{}", pl.id, scope_filter(&p)?),
     )
     .await
 }
@@ -450,7 +479,7 @@ async fn jobs(
         &app,
         &c,
         &p,
-        format!("project_id = {}{}", c.id(), scope_filter(&p)?),
+        format!("project_id = {}{}{NOT_BRIDGE}", c.id(), scope_filter(&p)?),
     )
     .await
 }

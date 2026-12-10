@@ -12,6 +12,8 @@ The OpenAPI file is downloaded from gitlab.com (tag v19.6.0-ee) when not given. 
 online (any executor) so that the pipeline used for job/artifact endpoints completes.
 """
 
+import base64
+import hashlib
 import json
 import os
 import ssl
@@ -48,6 +50,22 @@ KNOWN_DEVIATIONS = {
     "APIEntitiesCiJob.queued_duration": "number",
     "APIEntitiesCiJobBasic.duration": "number",
     "APIEntitiesCiJobBasic.queued_duration": "number",
+    # 2.0: ids GitLab documents as strings but returns as integers; floats documented as integers;
+    # arrays documented as strings or objects; the pipeline coverage formatted '%.2f'
+    # (app/presenters/ci/pipeline_presenter.rb).
+    "APIEntitiesMilestone.group_id": "integer",
+    "APIEntitiesMilestoneWithStats.group_id": "integer",
+    "APIEntitiesGroup.parent_id": "integer",
+    "APIEntitiesGroupDetail.parent_id": "integer",
+    "APIEntitiesCiPipeline.coverage": "string",
+    "APIEntitiesCiPipelineWithMetadata.coverage": "string",
+    "TestCaseEntity.execution_time": "number",
+    "TestSuiteEntity.total_time": "number",
+    "TestReportEntity.total_time": "number",
+    "TestSuiteSummaryEntity.total_time": "number",
+    "TestReportSummaryEntity.test_suites": "array",
+    "APIEntitiesPackage.tags": "array",
+    "APIEntitiesPackageVersion.tags": "array",
 }
 # Status codes where the generated OpenAPI is wrong; the real code comes from GitLab 19.6's
 # Grape source (no_content!/destroy_conditionally! give 204, `present` in a POST gives 201).
@@ -56,6 +74,20 @@ STATUS_DEVIATIONS = {
     "DELETE /projects/{id}/variables/{key}": [204],  # lib/api/ci/variables.rb: no_content!
     "DELETE /projects/{id}/labels/{label_id}": [204],  # lib/api/helpers/label_helpers.rb: destroy_conditionally!
     "DELETE /runners/{id}": [204],  # lib/api/ci/runners.rb: destroy_conditionally!
+    "DELETE /projects/{id}/runners/{runner_id}": [204],  # lib/api/ci/runners.rb: destroy_conditionally!
+    "DELETE /projects/{id}/environments/{environment_id}": [204],  # lib/api/environments.rb: destroy_conditionally!
+    "POST /projects/{id}/environments/{environment_id}/stop": [200],  # lib/api/environments.rb: status 200
+    "POST /projects/{id}/pipeline_schedules/{pipeline_schedule_id}/take_ownership": [200, 201],  # 200 when already owned
+    "DELETE /groups/{id}/variables/{key}": [204],  # lib/api/group_variables.rb: destroy_conditionally!
+    "DELETE /snippets/{id}": [204],  # lib/api/snippets.rb: destroy_conditionally!
+    "DELETE /projects/{id}/boards/{board_id}": [204],  # lib/api/boards_responses.rb: destroy_conditionally!
+    "DELETE /projects/{id}/boards/{board_id}/lists/{list_id}": [204],  # same file
+    "DELETE /user/keys/{key_id}": [204],  # lib/api/users.rb: destroy_conditionally!
+    "DELETE /projects/{id}/merge_requests/{merge_request_iid}/draft_notes/{draft_note_id}": [204],  # lib/api/draft_notes.rb: status 204
+    "POST /projects/{id}/repository/commits/{sha}/cherry_pick": [201],  # lib/api/commits.rb: present in a POST
+    "POST /projects/{id}/repository/commits/{sha}/revert": [201],  # same
+    "DELETE /projects/{id}/registry/repositories/{repository_id}": [202],  # project_container_repositories.rb: status :accepted
+    "DELETE /projects/{id}/registry/repositories/{repository_id}/tags/{tag_name}": [200],  # same file: status :ok
     "DELETE /projects/{id}/issues/{issue_iid}/notes/{note_id}": [204],  # helpers/notes_helpers.rb: destroy_conditionally!
     "DELETE /projects/{id}/merge_requests/{merge_request_iid}/notes/{note_id}": [204],
     "POST /projects/{id}/repository/commits/{sha}/comments": [201],  # lib/api/commits.rb: present in a POST
@@ -63,12 +95,16 @@ STATUS_DEVIATIONS = {
     "POST /projects/{id}/repository/commits": [201],  # lib/api/commits.rb: present in a POST
 }
 # Endpoints documented as a single object that GitLab (and gitrs) answer with an array.
-ARRAY_RESPONSES = {"GET /projects/{id}/repository/tree", "GET /projects/{id}/repository/files/{file_path}/blame"}
+ARRAY_RESPONSES = {"GET /projects/{id}/repository/tree", "GET /projects/{id}/repository/files/{file_path}/blame",
+                   "GET /projects/{id}/repository/contributors", "PUT /suggestions/batch_apply"}
 # Endpoints whose 2xx body is not JSON (files, archives, logs).
 RAW = {
     "GET /projects/{id}/repository/files/{file_path}/raw", "GET /projects/{id}/repository/blobs/{sha}/raw",
     "GET /projects/{id}/repository/archive", "GET /projects/{id}/jobs/{job_id}/trace", "GET /projects/{id}/jobs/{job_id}/artifacts",
-    "GET /projects/{id}/avatar",
+    "GET /projects/{id}/avatar", "GET /projects/{id}/jobs/{job_id}/artifacts/{artifact_path}",
+    "GET /projects/{id}/jobs/artifacts/{ref_name}/download", "GET /projects/{id}/jobs/artifacts/{ref_name}/raw/{artifact_path}",
+    "GET /snippets/{id}/raw", "GET /projects/{id}/snippets/{snippet_id}/raw",
+    "GET /projects/{id}/packages/generic/{package_name}/{package_version}/{file_name}",
 }
 
 
@@ -118,6 +154,11 @@ def check_value(value, schema, where, owner=None, field=None):
         return
     if "$ref" in schema:
         name = schema["$ref"].split("/")[-1]
+        # A field documented as one object that GitLab returns as a list of them.
+        if owner and field and KNOWN_DEVIATIONS.get(f"{owner}.{field}") == "array" and isinstance(value, list):
+            for i, item in enumerate(value[:20]):
+                check_object(item, name, f"{where}[{i}]")
+            return
         check_object(value, name, where)
         return
     t = schema.get("type")
@@ -143,6 +184,24 @@ def check_object(value, name, where):
         check_value(v, prop, f"{where}.{k}", name, k)
 
 
+def registry_push(username, image):
+    """Pushes a one-layer image to gitrs' OCI registry (`/v2/`) as `image:v1`."""
+    auth = "Basic " + base64.b64encode(f"{username}:{TOKEN}".encode()).decode()
+    def put(path, body, ctype, method="PUT"):
+        req = urllib.request.Request(BASE + path, data=body, method=method, headers={"Authorization": auth, "Content-Type": ctype})
+        with urllib.request.urlopen(req, context=CTX) as r:
+            return r.status
+    descs = []
+    for blob in (b"{}", b"validate-layer"):
+        d = "sha256:" + hashlib.sha256(blob).hexdigest()
+        put(f"/v2/{image}/blobs/uploads/?digest={d}", blob, "application/octet-stream", "POST")
+        descs.append({"mediaType": "application/octet-stream", "digest": d, "size": len(blob)})
+    manifest = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                "config": {**descs[0], "mediaType": "application/vnd.oci.image.config.v1+json"},
+                "layers": [{**descs[1], "mediaType": "application/vnd.oci.image.layer.v1.tar"}]}
+    return put(f"/v2/{image}/manifests/v1", json.dumps(manifest).encode(), "application/vnd.oci.image.manifest.v1+json")
+
+
 def request(method, path, data=None, token=TOKEN, form=False, raw=False, files=None):
     url = (BASE if path.startswith("/-/") else API) + path  # /-/... are gitrs' internal endpoints
     headers = {"PRIVATE-TOKEN": token}
@@ -153,6 +212,9 @@ def request(method, path, data=None, token=TOKEN, form=False, raw=False, files=N
         body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"{field}\"; filename=\"{name}\"\r\n"
                 f"Content-Type: application/octet-stream\r\n\r\n").encode() + content + f"\r\n--{boundary}--\r\n".encode()
         headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+    elif isinstance(data, bytes):  # a raw body (generic packages)
+        body = data
+        headers["Content-Type"] = "application/octet-stream"
     elif data is not None:
         body = json.dumps(data).encode()
         headers["Content-Type"] = "application/json"
@@ -338,9 +400,10 @@ def main():
         call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/commits", f"{M}/commits")
         call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/diffs", f"{M}/diffs")
         call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/pipelines", f"{M}/pipelines")
-        call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/approve", f"{M}/approve")
+        # The author may not approve (1.3, GitLab's default): the second user, a Developer, does.
+        call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/approve", f"{M}/approve", token=TOKEN2)
         call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/approvals", f"{M}/approvals")
-        call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/unapprove", f"{M}/unapprove")
+        call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/unapprove", f"{M}/unapprove", token=TOKEN2)
         n = call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/notes", f"{M}/notes", {"body": "LGTM"})
         call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/notes", f"{M}/notes")
         call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/notes/{note_id}", f"{M}/notes/{n['id']}")
@@ -385,6 +448,19 @@ def main():
             r = call("POST", "/projects/{id}/jobs/{job_id}/retry", f"{C}/jobs/{done['id']}/retry")
             if isinstance(r, dict) and "id" in r:
                 call("POST", "/projects/{id}/jobs/{job_id}/cancel", f"{C}/jobs/{r['id']}/cancel")
+        # SPEC-EVOLUTIVA phase 5 (1.5): test reports, bridges, the artifact browser.
+        call("GET", "/projects/{id}/pipelines/{pipeline_id}/test_report", f"{C}/pipelines/{pl['id']}/test_report")
+        call("GET", "/projects/{id}/pipelines/{pipeline_id}/test_report_summary", f"{C}/pipelines/{pl['id']}/test_report_summary")
+        call("GET", "/projects/{id}/pipelines/{pipeline_id}/bridges", f"{C}/pipelines/{pl['id']}/bridges")
+        if jobs and with_art.get("artifacts_file"):
+            tree = call("GET", "/projects/{id}/jobs/{job_id}/artifacts/tree", f"{C}/jobs/{with_art['id']}/artifacts/tree?recursive=true")
+            blob = next((e for e in tree or [] if e.get("type") == "blob"), None)
+            if blob:
+                call("GET", "/projects/{id}/jobs/{job_id}/artifacts/{artifact_path}", f"{C}/jobs/{with_art['id']}/artifacts/{blob['path']}")
+                call("GET", "/projects/{id}/jobs/artifacts/{ref_name}/raw/{artifact_path}", f"{C}/jobs/artifacts/{q(ref)}/raw/{blob['path']}?job={q(with_art['name'])}")
+            else:
+                failures.append("artifacts/tree: no file in the artifacts of the job")
+            call("GET", "/projects/{id}/jobs/artifacts/{ref_name}/download", f"{C}/jobs/artifacts/{q(ref)}/download?job={q(with_art['name'])}")
         call("POST", "/projects/{id}/pipelines/{pipeline_id}/cancel", f"{C}/pipelines/{pl['id']}/cancel")
         call("POST", "/projects/{id}/pipelines/{pipeline_id}/retry", f"{C}/pipelines/{pl['id']}/retry")
         manual = next((j for j in jobs or [] if j["status"] == "manual"), None)
@@ -413,7 +489,281 @@ def main():
     call("DELETE", "/projects/{id}/releases/{tag_name}", f"{P}/releases/v1.0")
     _ = rel
 
+    # SPEC-EVOLUTIVA phase 1 (1.1): reactions, threads, links, statistics, templates, boards, todos.
+    I = f"{P}/issues/{iid}"
+    aw = call("POST", "/projects/{id}/issues/{issue_iid}/award_emoji", f"{I}/award_emoji", {"name": "thumbsup"})
+    call("GET", "/projects/{id}/issues/{issue_iid}/award_emoji", f"{I}/award_emoji")
+    call("GET", "/projects/{id}/issues/{issue_iid}/award_emoji/{award_id}", f"{I}/award_emoji/{aw['id']}")
+    call("DELETE", "/projects/{id}/issues/{issue_iid}/award_emoji/{award_id}", f"{I}/award_emoji/{aw['id']}")
+    n2 = request("POST", f"{I}/notes", {"body": "react to me"})[1]
+    naw = call("POST", "/projects/{id}/issues/{issue_iid}/notes/{note_id}/award_emoji", f"{I}/notes/{n2['id']}/award_emoji", {"name": "tada"})
+    call("GET", "/projects/{id}/issues/{issue_iid}/notes/{note_id}/award_emoji", f"{I}/notes/{n2['id']}/award_emoji")
+    call("GET", "/projects/{id}/issues/{issue_iid}/notes/{note_id}/award_emoji/{award_id}", f"{I}/notes/{n2['id']}/award_emoji/{naw['id']}")
+    call("DELETE", "/projects/{id}/issues/{issue_iid}/notes/{note_id}/award_emoji/{award_id}", f"{I}/notes/{n2['id']}/award_emoji/{naw['id']}")
+    mrs = request("GET", f"{P}/merge_requests?state=all")[1]
+    if mrs:
+        MR = f"{P}/merge_requests/{mrs[0]['iid']}"
+        maw = call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/award_emoji", f"{MR}/award_emoji", {"name": "rocket"})
+        call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/award_emoji", f"{MR}/award_emoji")
+        call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/award_emoji/{award_id}", f"{MR}/award_emoji/{maw['id']}")
+        call("DELETE", "/projects/{id}/merge_requests/{merge_request_iid}/award_emoji/{award_id}", f"{MR}/award_emoji/{maw['id']}")
+        mn = request("POST", f"{MR}/notes", {"body": "react"})[1]
+        mnaw = call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/notes/{note_id}/award_emoji", f"{MR}/notes/{mn['id']}/award_emoji", {"name": "eyes"})
+        call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/notes/{note_id}/award_emoji", f"{MR}/notes/{mn['id']}/award_emoji")
+        call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/notes/{note_id}/award_emoji/{award_id}", f"{MR}/notes/{mn['id']}/award_emoji/{mnaw['id']}")
+        call("DELETE", "/projects/{id}/merge_requests/{merge_request_iid}/notes/{note_id}/award_emoji/{award_id}", f"{MR}/notes/{mn['id']}/award_emoji/{mnaw['id']}")
+        call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/todo", f"{MR}/todo")
+    d = call("POST", "/projects/{id}/issues/{noteable_id}/discussions", f"{I}/discussions", {"body": "A thread"})
+    call("GET", "/projects/{id}/issues/{noteable_id}/discussions", f"{I}/discussions")
+    call("POST", "/projects/{id}/issues/{noteable_id}/discussions/{discussion_id}/notes", f"{I}/discussions/{d['id']}/notes", {"body": "A reply"})
+    other_issue = request("POST", f"{P}/issues", {"title": "Blocked one"})[1]
+    lk = call("POST", "/projects/{id}/issues/{issue_iid}/links", f"{I}/links", {"target_project_id": str(pid), "target_issue_iid": other_issue["iid"], "link_type": "blocks"})
+    links = call("GET", "/projects/{id}/issues/{issue_iid}/links", f"{I}/links")
+    call("GET", "/projects/{id}/issues/{issue_iid}/links/{issue_link_id}", f"{I}/links/{links[0]['issue_link_id']}")
+    call("DELETE", "/projects/{id}/issues/{issue_iid}/links/{issue_link_id}", f"{I}/links/{links[0]['issue_link_id']}")
+    _ = lk
+    call("GET", "/projects/{id}/issues/{issue_iid}/related_merge_requests", f"{I}/related_merge_requests")
+    call("GET", "/projects/{id}/issues/{issue_iid}/closed_by", f"{I}/closed_by")
+    call("PUT", "/projects/{id}/issues/{issue_iid}/reorder", f"{P}/issues/{other_issue['iid']}/reorder", {"move_after_id": issue["id"]})
+    call("POST", "/projects/{id}/issues/{issue_iid}/todo", f"{P}/issues/{other_issue['iid']}/todo")
+    call("GET", "/projects/{id}/issues_statistics", f"{P}/issues_statistics?labels=bug")
+    call("GET", "/issues_statistics", "/issues_statistics?scope=all")
+    call("GET", "/projects/{id}/templates/{type}", f"{P}/templates/issues")
+    request("POST", f"{P}/repository/files/{q('.gitlab/issue_templates/Bug.md')}", {"branch": "main", "content": "## Bug\n", "commit_message": "template"})
+    call("GET", "/projects/{id}/templates/{type}/{name}", f"{P}/templates/issues/Bug")
+    call("GET", "/projects/{id}/milestones/{milestone_id}/issues", f"{P}/milestones/{ms['id']}/issues")
+    call("GET", "/projects/{id}/milestones/{milestone_id}/merge_requests", f"{P}/milestones/{ms['id']}/merge_requests")
+    bd = call("POST", "/projects/{id}/boards", f"{P}/boards", {"name": "Development"})
+    call("GET", "/projects/{id}/boards", f"{P}/boards")
+    call("GET", "/projects/{id}/boards/{board_id}", f"{P}/boards/{bd['id']}")
+    call("PUT", "/projects/{id}/boards/{board_id}", f"{P}/boards/{bd['id']}", {"hide_closed_list": True})
+    bl = call("POST", "/projects/{id}/boards/{board_id}/lists", f"{P}/boards/{bd['id']}/lists", {"label_id": lab["id"]})
+    call("GET", "/projects/{id}/boards/{board_id}/lists", f"{P}/boards/{bd['id']}/lists")
+    call("GET", "/projects/{id}/boards/{board_id}/lists/{list_id}", f"{P}/boards/{bd['id']}/lists/{bl['id']}")
+    call("PUT", "/projects/{id}/boards/{board_id}/lists/{list_id}", f"{P}/boards/{bd['id']}/lists/{bl['id']}", {"position": 0})
+    call("DELETE", "/projects/{id}/boards/{board_id}/lists/{list_id}", f"{P}/boards/{bd['id']}/lists/{bl['id']}")
+    call("DELETE", "/projects/{id}/boards/{board_id}", f"{P}/boards/{bd['id']}")
+    # Internal (/-/) endpoints of phase 1: status only.
+    for path in ["/-/emojis", f"/-/projects/{pid}/issues/{iid}/reactions", f"/-/projects/{pid}/issues/{iid}/description_versions",
+                 f"/-/projects/{pid}/blocked_issues", "/-/todos/snoozed"]:
+        st, _ = request("GET", path)
+        if st != 200:
+            failures.append(f"GET {path}: status {st}")
+
+    # SPEC-EVOLUTIVA phase 2 (1.2): emails, keys, status, signatures.
+    em = call("POST", "/user/emails", "/user/emails", {"email": f"validate-{stamp}@example.invalid"})
+    call("GET", "/user/emails", "/user/emails")
+    call("GET", "/user/emails/{email_id}", f"/user/emails/{em['id']}")
+    call("DELETE", "/user/emails/{email_id}", f"/user/emails/{em['id']}")
+    sshk = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOGk3c4/xYrbNlJQDGnfgP0GBZNiVnFeymLNrz9oTusT validate"
+    key = call("POST", "/user/keys", "/user/keys", {"title": "validate", "key": sshk, "usage_type": "signing"})
+    call("GET", "/user/keys", "/user/keys")
+    call("GET", "/user/keys/{key_id}", f"/user/keys/{key['id']}")
+    call("GET", "/users/{user_id}/keys", f"/users/{me['id']}/keys")
+    call("DELETE", "/user/keys/{key_id}", f"/user/keys/{key['id']}")
+    call("GET", "/user/gpg_keys", "/user/gpg_keys")
+    call("GET", "/users/{id}/gpg_keys", f"/users/{me['id']}/gpg_keys")
+    call("PUT", "/user/status", "/user/status", {"emoji": "coffee", "message": "validating"})
+    call("GET", "/user/status", "/user/status")
+    call("GET", "/users/{user_id}/status", f"/users/{me['id']}/status")
+    st, _ = request("GET", f"{P}/repository/commits/{sha}/signature")
+    checked.append("GET /projects/{id}/repository/commits/{sha}/signature")
+    if st != 404:  # gitrs' own commits are unsigned
+        failures.append(f"GET /projects/{{id}}/repository/commits/{{sha}}/signature: status {st} for an unsigned commit")
+
+    # SPEC-EVOLUTIVA phase 3 (1.3): reviews, suggestions, rules, rebase, cherry-pick, revert.
+    request("POST", f"{P}/repository/branches", {"branch": "review-x", "ref": "main"})
+    request("POST", f"{P}/repository/files/review.txt", {"branch": "review-x", "content": "one\ntwo\nthree\n", "commit_message": "review file"})
+    rmr = request("POST", f"{P}/merge_requests", {"source_branch": "review-x", "target_branch": "main", "title": "Review me", "reviewer_ids": [other["id"]]})[1]
+    R = f"{P}/merge_requests/{rmr['iid']}"
+    dn = call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes", f"{R}/draft_notes", {"note": "draft"})
+    call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes", f"{R}/draft_notes")
+    call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes/{draft_note_id}", f"{R}/draft_notes/{dn['id']}")
+    call("PUT", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes/{draft_note_id}", f"{R}/draft_notes/{dn['id']}", {"note": "draft (edited)"})
+    call("PUT", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes/{draft_note_id}/publish", f"{R}/draft_notes/{dn['id']}/publish")
+    request("POST", f"{R}/draft_notes", {"note": "second draft"})
+    call("POST", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes/bulk_publish", f"{R}/draft_notes/bulk_publish")
+    gone = request("POST", f"{R}/draft_notes", {"note": "to delete"})[1]
+    call("DELETE", "/projects/{id}/merge_requests/{merge_request_iid}/draft_notes/{draft_note_id}", f"{R}/draft_notes/{gone['id']}")
+    call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/reviewers", f"{R}/reviewers")
+    call("GET", "/projects/{id}/merge_requests/{merge_request_iid}/approval_state", f"{R}/approval_state")
+    rule = call("POST", "/projects/{id}/approval_rules", f"{P}/approval_rules", {"name": f"QA {stamp}", "approvals_required": 1, "user_ids": [other["id"]]})
+    call("GET", "/projects/{id}/approval_rules", f"{P}/approval_rules")
+    call("GET", "/projects/{id}/approval_rules/{approval_rule_id}", f"{P}/approval_rules/{rule['id']}")
+    call("PUT", "/projects/{id}/approval_rules/{approval_rule_id}", f"{P}/approval_rules/{rule['id']}", {"approvals_required": 0})
+    call("DELETE", "/projects/{id}/approval_rules/{approval_rule_id}", f"{P}/approval_rules/{rule['id']}")
+    refs = request("GET", R)[1]["diff_refs"]
+    for line, sugg in ((2, "TWO"), (3, "THREE")):
+        pos = {"position_type": "text", "base_sha": refs["base_sha"], "start_sha": refs["start_sha"], "head_sha": refs["head_sha"],
+               "new_path": "review.txt", "old_path": "review.txt", "new_line": line}
+        request("POST", f"{R}/discussions", {"body": f"```suggestion\n{sugg}\n```", "position": pos})
+    sids = [n["suggestions"][0]["id"] for d in request("GET", f"{R}/discussions")[1] for n in d["notes"] if n.get("suggestions")]
+    call("PUT", "/suggestions/{id}/apply", f"/suggestions/{sids[0]}/apply", {})
+    call("PUT", "/suggestions/batch_apply", "/suggestions/batch_apply", {"ids": sids[1:]})
+    call("PUT", "/projects/{id}/merge_requests/{merge_request_iid}/rebase", f"{R}/rebase")
+    # The MR's first commit (it adds review.txt) applies cleanly to main; later ones edit that file.
+    rsha = request("GET", f"{R}/commits")[1][-1]["id"]
+    request("POST", f"{P}/repository/branches", {"branch": "pick-x", "ref": "main"})
+    pc = call("POST", "/projects/{id}/repository/commits/{sha}/cherry_pick", f"{P}/repository/commits/{rsha}/cherry_pick", {"branch": "pick-x"})
+    if isinstance(pc, dict) and "id" in pc:
+        call("POST", "/projects/{id}/repository/commits/{sha}/revert", f"{P}/repository/commits/{pc['id']}/revert", {"branch": "pick-x"})
+    call("PATCH", "/projects/{id}/protected_branches/{name}", f"{P}/protected_branches/main", {"code_owner_approval_required": False})
+
+    # SPEC-EVOLUTIVA phase 4 (1.4): contributors, forks, mirrors, code search.
+    call("GET", "/projects/{id}/repository/contributors", f"{P}/repository/contributors")
+    fk = call("POST", "/projects/{id}/fork", f"{P}/fork", {"path": f"fork-{stamp}", "name": f"Fork {stamp}"}, token=TOKEN2)
+    call("GET", "/projects/{id}/forks", f"{P}/forks")
+    if fk and "id" in fk:
+        call("DELETE", "/projects/{id}/fork", f"/projects/{fk['id']}/fork", token=TOKEN2)
+        request("DELETE", f"/projects/{fk['id']}", token=TOKEN2)
+    rm = call("POST", "/projects/{id}/remote_mirrors", f"{P}/remote_mirrors", {"url": "https://mirror:secret@example.com/mirror.git", "enabled": False})
+    call("GET", "/projects/{id}/remote_mirrors", f"{P}/remote_mirrors")
+    if rm and "id" in rm:
+        call("GET", "/projects/{id}/remote_mirrors/{mirror_id}", f"{P}/remote_mirrors/{rm['id']}")
+        call("PUT", "/projects/{id}/remote_mirrors/{mirror_id}", f"{P}/remote_mirrors/{rm['id']}", {"only_protected_branches": True})
+        call("POST", "/projects/{id}/remote_mirrors/{mirror_id}/sync", f"{P}/remote_mirrors/{rm['id']}/sync")
+        call("DELETE", "/projects/{id}/remote_mirrors/{mirror_id}", f"{P}/remote_mirrors/{rm['id']}")
+        if "secret" in json.dumps(rm):
+            failures.append("remote mirror JSON shows the password")
+    call("GET", "/projects/{id}/mirror/pull", f"{P}/mirror/pull")
+    for path in [f"{P}/search?scope=blobs&search=README", f"{P}/search?scope=commits&search=Add", f"/-/projects/{pid}/logs_tree", f"/-/projects/{pid}/network"]:
+        st, _ = request("GET", path if path.startswith("/-/") else path)
+        if st != 200:
+            failures.append(f"GET {path}: status {st}")
+
     call("GET", "/search", "/search?scope=issues&search=Broken")
+
+    # SPEC-EVOLUTIVA phase 6 (2.0): package registry.
+    G = f"{P}/packages/generic/validate/1.0.0/hello.txt"
+    call("PUT", "/projects/{id}/packages/generic/{package_name}/{package_version}/{file_name}", G, b"hello package")
+    got = call("GET", "/projects/{id}/packages/generic/{package_name}/{package_version}/{file_name}", G)
+    if got != b"hello package":
+        failures.append(f"generic package download: {got!r}")
+    call("GET", "/projects/{id}/packages/cargo/config.json", f"{P}/packages/cargo/config.json")
+    pkgs = call("GET", "/projects/{id}/packages", f"{P}/packages?package_type=generic")
+    if pkgs:
+        K = f"{P}/packages/{pkgs[0]['id']}"
+        call("GET", "/projects/{id}/packages/{package_id}", K)
+        pf = call("GET", "/projects/{id}/packages/{package_id}/package_files", f"{K}/package_files")
+        if pf:
+            call("DELETE", "/projects/{id}/packages/{package_id}/package_files/{package_file_id}", f"{K}/package_files/{pf[0]['id']}")
+        call("DELETE", "/projects/{id}/packages/{package_id}", K)
+    else:
+        failures.append("packages: the generic package is not listed")
+
+    # SPEC-EVOLUTIVA phase 6 (2.0): container registry.
+    try:
+        registry_push(me["username"], request("GET", P)[1]["path_with_namespace"].lower())
+    except urllib.error.HTTPError as e:
+        failures.append(f"registry push: {e.code} {e.read()[:200]}")
+    repos = call("GET", "/projects/{id}/registry/repositories", f"{P}/registry/repositories?tags=true")
+    if repos:
+        R = f"{P}/registry/repositories/{repos[0]['id']}"
+        call("GET", "/projects/{id}/registry/repositories/{repository_id}/tags", f"{R}/tags")
+        call("GET", "/projects/{id}/registry/repositories/{repository_id}/tags/{tag_name}", f"{R}/tags/v1")
+        call("DELETE", "/projects/{id}/registry/repositories/{repository_id}/tags/{tag_name}", f"{R}/tags/v1")
+        call("DELETE", "/projects/{id}/registry/repositories/{repository_id}", R)
+    else:
+        failures.append("registry: no repository after the push")
+
+    # SPEC-EVOLUTIVA phase 6 (2.0): groups, wiki, snippets.
+    grp = call("POST", "/groups", "/groups", {"name": f"Group {stamp}", "path": f"grp-{stamp}", "visibility": "private"})
+    if grp and "id" in grp:
+        G = f"/groups/{grp['id']}"
+        sub = call("POST", "/groups", "/groups", {"name": "Sub", "path": "sub", "parent_id": grp["id"], "visibility": "private"})
+        call("GET", "/groups", "/groups")
+        call("GET", "/groups/{id}", G)
+        call("PUT", "/groups/{id}", G, {"description": "validated"})
+        call("GET", "/groups/{id}/subgroups", f"{G}/subgroups")
+        call("GET", "/groups/{id}/descendant_groups", f"{G}/descendant_groups")
+        gp = request("POST", "/projects", {"name": "in-group", "namespace_id": sub["id"]})[1] if sub else None
+        call("GET", "/groups/{id}/projects", f"{G}/projects?include_subgroups=true")
+        call("GET", "/groups/{id}/issues", f"{G}/issues")
+        call("GET", "/groups/{id}/merge_requests", f"{G}/merge_requests")
+        call("GET", "/groups/{id}/runners", f"{G}/runners")
+        call("POST", "/groups/{id}/members", f"{G}/members", {"user_id": other["id"], "access_level": 30})
+        call("GET", "/groups/{id}/members", f"{G}/members")
+        call("GET", "/groups/{id}/members/all", f"{G}/members/all")
+        call("GET", "/groups/{id}/members/{user_id}", f"{G}/members/{other['id']}")
+        call("PUT", "/groups/{id}/members/{user_id}", f"{G}/members/{other['id']}", {"access_level": 20})
+        call("DELETE", "/groups/{id}/members/{user_id}", f"{G}/members/{other['id']}")
+        call("POST", "/groups/{id}/variables", f"{G}/variables", {"key": "GV", "value": "x"})
+        call("GET", "/groups/{id}/variables", f"{G}/variables")
+        call("GET", "/groups/{id}/variables/{key}", f"{G}/variables/GV")
+        call("PUT", "/groups/{id}/variables/{key}", f"{G}/variables/GV", {"value": "y"})
+        call("DELETE", "/groups/{id}/variables/{key}", f"{G}/variables/GV")
+        call("POST", "/groups/{id}/labels", f"{G}/labels", {"name": "grp-label", "color": "#123456"})
+        call("GET", "/groups/{id}/labels", f"{G}/labels")
+        call("POST", "/groups/{id}/milestones", f"{G}/milestones", {"title": "G1"})
+        call("GET", "/groups/{id}/milestones", f"{G}/milestones")
+        tp = request("POST", "/projects", {"name": f"transfer-{stamp}"})[1]
+        if isinstance(tp, dict) and "id" in tp:
+            call("PUT", "/projects/{id}/transfer", f"/projects/{tp['id']}/transfer", {"namespace": grp["id"]})
+            request("DELETE", f"/projects/{tp['id']}")
+        if isinstance(gp, dict) and "id" in gp:
+            request("DELETE", f"/projects/{gp['id']}")
+        if sub and "id" in sub:
+            request("DELETE", f"/groups/{sub['id']}")
+        call("DELETE", "/groups/{id}", G)
+    call("POST", "/projects/{id}/wikis", f"{P}/wikis", {"title": "home", "content": "# Home"})
+    call("GET", "/projects/{id}/wikis", f"{P}/wikis?with_content=1")
+    call("GET", "/projects/{id}/wikis/{slug}", f"{P}/wikis/home")
+    call("PUT", "/projects/{id}/wikis/{slug}", f"{P}/wikis/home", {"content": "# Home 2"})
+    call("POST", "/projects/{id}/wikis/attachments", f"{P}/wikis/attachments", files=("note.txt", b"attached"))
+    call("DELETE", "/projects/{id}/wikis/{slug}", f"{P}/wikis/home")
+    sn = call("POST", "/snippets", "/snippets", {"title": "s", "visibility": "private", "files": [{"file_path": "a.txt", "content": "a"}]})
+    call("GET", "/snippets", "/snippets")
+    call("GET", "/snippets/public", "/snippets/public")
+    if sn and "id" in sn:
+        call("GET", "/snippets/{id}", f"/snippets/{sn['id']}")
+        call("PUT", "/snippets/{id}", f"/snippets/{sn['id']}", {"title": "s2"})
+        call("GET", "/snippets/{id}/raw", f"/snippets/{sn['id']}/raw")
+        call("DELETE", "/snippets/{id}", f"/snippets/{sn['id']}")
+    ps = call("POST", "/projects/{id}/snippets", f"{P}/snippets", {"title": "p", "visibility": "private", "file_name": "p.txt", "content": "p"})
+    call("GET", "/projects/{id}/snippets", f"{P}/snippets")
+    if ps and "id" in ps:
+        call("GET", "/projects/{id}/snippets/{snippet_id}", f"{P}/snippets/{ps['id']}")
+        call("PUT", "/projects/{id}/snippets/{snippet_id}", f"{P}/snippets/{ps['id']}", {"title": "p2"})
+        call("GET", "/projects/{id}/snippets/{snippet_id}/raw", f"{P}/snippets/{ps['id']}/raw")
+        call("DELETE", "/projects/{id}/snippets/{snippet_id}", f"{P}/snippets/{ps['id']}")
+
+    # SPEC-EVOLUTIVA phase 5 (1.5): schedules, environments, deployments, project runners.
+    sc = call("POST", "/projects/{id}/pipeline_schedules", f"{P}/pipeline_schedules", {"description": "nightly", "ref": "main", "cron": "0 3 * * *", "cron_timezone": "Europe/Rome", "active": False})
+    call("GET", "/projects/{id}/pipeline_schedules", f"{P}/pipeline_schedules")
+    if sc and "id" in sc:
+        S = f"{P}/pipeline_schedules/{sc['id']}"
+        call("GET", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}", S)
+        call("PUT", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}", S, {"cron": "30 4 * * 1-5"})
+        call("POST", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/variables", f"{S}/variables", {"key": "MODE", "value": "full"})
+        call("GET", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/variables/{key}", f"{S}/variables/MODE")
+        call("PUT", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/variables/{key}", f"{S}/variables/MODE", {"value": "quick"})
+        call("DELETE", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/variables/{key}", f"{S}/variables/MODE")
+        call("POST", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/take_ownership", f"{S}/take_ownership")
+        call("POST", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/play", f"{S}/play")
+        call("GET", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}/pipelines", f"{S}/pipelines")
+        call("DELETE", "/projects/{id}/pipeline_schedules/{pipeline_schedule_id}", S)
+    en = call("POST", "/projects/{id}/environments", f"{P}/environments", {"name": f"staging-{stamp}", "external_url": "https://staging.example.com", "tier": "staging"})
+    call("GET", "/projects/{id}/environments", f"{P}/environments")
+    if en and "id" in en:
+        E = f"{P}/environments/{en['id']}"
+        call("GET", "/projects/{id}/environments/{environment_id}", E)
+        call("PUT", "/projects/{id}/environments/{environment_id}", E, {"external_url": "https://staging2.example.com"})
+        call("POST", "/projects/{id}/environments/{environment_id}/stop", f"{E}/stop")
+        call("DELETE", "/projects/{id}/environments/{environment_id}", E)
+    deps = call("GET", "/projects/{id}/deployments", f"/projects/{ci_pid}/deployments")
+    if deps:
+        call("GET", "/projects/{id}/deployments/{deployment_id}", f"/projects/{ci_pid}/deployments/{deps[0]['id']}")
+    else:
+        failures.append("deployments: the CI ref made none (give one of its jobs an environment)")
+    prn = call("POST", "/user/runners", "/user/runners", {"runner_type": "project_type", "project_id": ci_pid, "description": "validate-project"})
+    if prn and "id" in prn:
+        if ci_pid != pid:
+            call("POST", "/projects/{id}/runners", f"{P}/runners", {"runner_id": prn["id"]})
+            call("GET", "/projects/{id}/runners", f"{P}/runners")
+            call("DELETE", "/projects/{id}/runners/{runner_id}", f"{P}/runners/{prn['id']}")
+        else:
+            failures.append("project runners: set GITRS_CI_PROJECT to a project other than the one under test")
+        request("DELETE", f"/runners/{prn['id']}")
 
     # Destructive calls last.
     call("DELETE", "/projects/{id}/repository/tags/{tag_name}", f"{P}/repository/tags/v1.0")

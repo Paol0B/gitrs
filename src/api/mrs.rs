@@ -12,7 +12,7 @@ use super::issues::{
     assignee_ids, label_names, label_update, milestone_note, set_assignees, set_labels,
     valid_assignees,
 };
-use super::notes::system_note;
+use super::notes::{system_note, system_note_tx};
 use super::repository::{commit_info, diff, oid};
 use super::{created, no_content};
 use crate::auth::Auth;
@@ -22,7 +22,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::git::cmd::{self, ZERO_SHA};
 use crate::git::hooks::RefUpdate;
 use crate::git::repo;
-use crate::models::{DEVELOPER, OWNER, Project, REPORTER};
+use crate::models::{DEVELOPER, OWNER, Project, REPORTER, User};
 use crate::params::{Params, paginated};
 use crate::perm::{self, ProjectCtx};
 use crate::state::{App, AppState};
@@ -38,7 +38,14 @@ pub fn router() -> Router<AppState> {
         )
         .route(&format!("{m}/{{iid}}/commits"), get(commits))
         .route(&format!("{m}/{{iid}}/diffs"), get(diffs))
-        .route(&format!("{m}/{{iid}}/pipelines"), get(pipelines))
+        .route(
+            &format!("{m}/{{iid}}/pipelines"),
+            get(pipelines).post(create_mr_pipeline),
+        )
+        .route(
+            &format!("{m}/{{iid}}/cancel_merge_when_pipeline_succeeds"),
+            post(cancel_mwps),
+        )
         .route(&format!("{m}/{{iid}}/merge"), put(merge))
         .route(&format!("{m}/{{iid}}/approve"), post(approve))
         .route(&format!("{m}/{{iid}}/unapprove"), post(unapprove))
@@ -76,6 +83,12 @@ pub struct MrRow {
     pub discussion_locked: bool,
     pub created_at: String,
     pub updated_at: String,
+    pub merge_user_id: Option<i64>,
+    pub merge_params: Option<String>,
+    pub merge_when_pipeline_succeeds: bool,
+    pub rebase_in_progress: bool,
+    pub source_project_id: Option<i64>,
+    pub allow_collaboration: bool,
 }
 
 pub async fn load(app: &App, ctx: &ProjectCtx, iid: i64) -> ApiResult<MrRow> {
@@ -85,6 +98,60 @@ pub async fn load(app: &App, ctx: &ProjectCtx, iid: i64) -> ApiResult<MrRow> {
         .fetch_optional(&app.db)
         .await?
         .ok_or_else(|| ApiError::not_found("Merge Request"))
+}
+
+/// Fetches a fork's branch into the target's `refs/merge-requests/<iid>/head` (E4.3).
+pub async fn sync_fork_head(
+    app: &App,
+    target_id: i64,
+    fork_id: i64,
+    branch: &str,
+    iid: i64,
+) -> ApiResult<()> {
+    let spec = format!("+refs/heads/{branch}:refs/merge-requests/{iid}/head");
+    let fork = app.cfg.repo_path(fork_id).display().to_string();
+    cmd::run_ok(
+        app,
+        &app.cfg.repo_path(target_id),
+        &["fetch", "--no-tags", "--quiet", &fork, &spec],
+        None,
+        &[],
+    )
+    .await?;
+    app.repos.forget(&app.cfg.repo_path(target_id));
+    Ok(())
+}
+
+/// The project whose branch the MR merges from (the fork, or the MR's own project).
+pub fn source_project_id(mr: &MrRow) -> i64 {
+    mr.source_project_id.unwrap_or(mr.project_id)
+}
+
+/// The source branch head: in the fork for MRs from forks (if the fork still exists, else the
+/// saved `refs/merge-requests/<iid>/head`), else in the project.
+pub async fn source_head(app: &App, mr: &MrRow) -> ApiResult<Option<gix::ObjectId>> {
+    let sp = source_project_id(mr);
+    if sp != mr.project_id {
+        if crate::events::load_project(app, sp).await?.is_some() {
+            return branch_head(app, sp, &mr.source_branch).await;
+        }
+        let r = format!("refs/merge-requests/{}/head", mr.iid);
+        return app
+            .repos
+            .with(app.cfg.repo_path(mr.project_id), move |rp| {
+                Ok(repo::resolve_commit(rp, &r))
+            })
+            .await;
+    }
+    branch_head(app, mr.project_id, &mr.source_branch).await
+}
+
+pub async fn target_head(
+    app: &App,
+    project_id: i64,
+    mr: &MrRow,
+) -> ApiResult<Option<gix::ObjectId>> {
+    branch_head(app, project_id, &mr.target_branch).await
 }
 
 async fn branch_head(app: &App, project_id: i64, branch: &str) -> ApiResult<Option<gix::ObjectId>> {
@@ -175,6 +242,21 @@ async fn conflicts(app: &App, project_id: i64, mr: &MrRow) -> ApiResult<Option<b
     };
     // A cache; MCP `read` tools must not write (SPEC-MCP §7.6), they just recompute.
     if !crate::mcp::read_only() {
+        if conflict && !mr.has_conflicts {
+            // An open MR entering conflict: `unmergeable` todo for its author (E1.13).
+            super::add_todos(
+                app,
+                project_id,
+                mr.author_id,
+                "MergeRequest",
+                mr.id,
+                "unmergeable",
+                &[mr.author_id],
+                "",
+                None,
+            )
+            .await?;
+        }
         sqlx::query(
             "UPDATE merge_requests SET merge_status_key = ?, has_conflicts = ? WHERE id = ?",
         )
@@ -187,13 +269,40 @@ async fn conflicts(app: &App, project_id: i64, mr: &MrRow) -> ApiResult<Option<b
     Ok(Some(conflict))
 }
 
-async fn approval_count(app: &App, mr_id: i64) -> ApiResult<i64> {
-    Ok(
-        sqlx::query_scalar("SELECT COUNT(*) FROM approvals WHERE merge_request_id = ?")
-            .bind(mr_id)
-            .fetch_one(&app.db)
-            .await?,
+/// A failed pipeline at the head of open MRs: `build_failed` todo for their authors (E1.13).
+pub async fn pipeline_failed(app: &App, pl: &crate::ci::pipeline::PipelineRow) -> ApiResult<()> {
+    let mrs: Vec<(i64, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT id, author_id, merge_user_id FROM merge_requests WHERE project_id = ? AND state = 'opened' AND head_sha = ? \
+         AND (source_branch = ? OR ? = 'refs/merge-requests/' || iid || '/head')",
     )
+    .bind(pl.project_id)
+    .bind(&pl.sha)
+    .bind(&pl.r#ref)
+    .bind(&pl.r#ref)
+    .fetch_all(&app.db)
+    .await?;
+    let project = crate::events::load_project(app, pl.project_id).await?;
+    for (id, author, merge_user) in mrs {
+        let author_of_pipeline = pl.user_id.unwrap_or(author);
+        let mut to = vec![author];
+        to.extend(merge_user.filter(|m| *m != author));
+        super::add_todos(
+            app,
+            pl.project_id,
+            author_of_pipeline,
+            "MergeRequest",
+            id,
+            "build_failed",
+            &to,
+            "",
+            None,
+        )
+        .await?;
+        if let Some(p) = &project {
+            cancel_auto_merge(app, p, id, None, "the pipeline failed").await?;
+        }
+    }
+    Ok(())
 }
 
 async fn latest_pipeline(
@@ -205,9 +314,11 @@ async fn latest_pipeline(
         return Ok(None);
     };
     Ok(sqlx::query_as(
-        "SELECT * FROM pipelines WHERE project_id = ? AND sha = ? ORDER BY id DESC LIMIT 1",
+        // Downstream (child, multi-project) pipelines never stand for the MR.
+        "SELECT * FROM pipelines WHERE project_id IN (?, ?) AND sha = ? AND parent_pipeline_id IS NULL ORDER BY id DESC LIMIT 1",
     )
     .bind(project_id)
+    .bind(source_project_id(mr))
     .bind(head)
     .fetch_optional(&app.db)
     .await?)
@@ -248,7 +359,7 @@ async fn detailed_status(
         Some(false) => "can_be_merged",
         None => "unchecked",
     };
-    if mr.head_sha.is_none() || branch_head(app, p.id, &mr.source_branch).await?.is_none() {
+    if mr.head_sha.is_none() || source_head(app, mr).await?.is_none() {
         return Ok(("broken_status", "cannot_be_merged", conflict));
     }
     if mr.draft {
@@ -266,7 +377,10 @@ async fn detailed_status(
     if p.only_allow_merge_if_all_discussions_are_resolved && unresolved(app, mr.id).await? > 0 {
         return Ok(("discussions_not_resolved", merge_status, conflict));
     }
-    if p.approvals_before_merge > 0 && approval_count(app, mr.id).await? < p.approvals_before_merge
+    if super::approvals::rules_for(app, p, mr)
+        .await?
+        .iter()
+        .any(|r| !r.approved())
     {
         return Ok(("not_approved", merge_status, conflict));
     }
@@ -274,7 +388,7 @@ async fn detailed_status(
         Some(true) => Ok(("conflict", merge_status, conflict)),
         None => Ok(("unchecked", merge_status, conflict)),
         Some(false) => {
-            if p.merge_method == "ff" {
+            if p.merge_method == "ff" || p.merge_method == "rebase_merge" {
                 let (Some(t), Some(h)) = (
                     branch_head(app, p.id, &mr.target_branch).await?,
                     mr.head_sha.as_ref(),
@@ -324,25 +438,32 @@ pub async fn mr_entity(app: &App, ctx: &ProjectCtx, mr: &MrRow, full: bool) -> A
         v
     });
     let merged_by = entities::user_opt(app, mr.merged_by_id.and_then(|i| users.get(&i)));
+    // `merge_user`: who merged, or who set the auto-merge while it is pending.
+    let merge_user = match (mr.merged_by_id, mr.merge_user_id) {
+        (None, Some(u)) => entities::user_opt(app, crate::auth::user_by_id(app, u).await?.as_ref()),
+        _ => merged_by.clone(),
+    };
     let remove_source = mr
         .should_remove_source_branch
         .unwrap_or(p.remove_source_branch_after_merge)
         || mr.force_remove_source_branch;
+    let (up, down) = super::awards::votes(app, "MergeRequest", mr.id).await?;
     let mut v = json!({
         "id": mr.id, "iid": mr.iid, "project_id": p.id, "title": mr.title, "description": mr.description, "state": mr.state,
-        "created_at": mr.created_at, "updated_at": mr.updated_at, "merged_by": merged_by, "merge_user": merged_by,
+        "created_at": mr.created_at, "updated_at": mr.updated_at, "merged_by": merged_by, "merge_user": merge_user,
         "merged_at": mr.merged_at, "closed_by": entities::user_opt(app, mr.closed_by_id.and_then(|i| users.get(&i))),
         "closed_at": mr.closed_at, "target_branch": mr.target_branch, "source_branch": mr.source_branch,
-        "user_notes_count": notes, "upvotes": 0, "downvotes": 0, "author": author,
+        "user_notes_count": notes, "upvotes": up, "downvotes": down, "author": author,
         "assignees": ujson(&assignees), "assignee": ujson(&assignees).first().cloned().unwrap_or(Value::Null),
-        "reviewers": ujson(&reviewers), "source_project_id": p.id, "target_project_id": p.id,
+        "reviewers": ujson(&reviewers), "source_project_id": source_project_id(mr), "target_project_id": p.id,
         "labels": label_names(app, "mr_labels", "merge_request_id", mr.id).await?, "draft": mr.draft, "imported": false,
         "imported_from": "none", "work_in_progress": mr.draft,
-        "milestone": milestone.as_ref().map(|m| entities::milestone(app, p, m)), "merge_when_pipeline_succeeds": false,
+        "milestone": milestone.as_ref().map(|m| entities::milestone(app, p, m)), "merge_when_pipeline_succeeds": mr.merge_when_pipeline_succeeds,
+        "auto_merge_enabled": mr.merge_when_pipeline_succeeds,
         "merge_status": merge_status, "detailed_merge_status": detailed, "merge_after": null, "sha": mr.head_sha,
         "merge_commit_sha": mr.merge_commit_sha, "squash_commit_sha": mr.squash_commit_sha, "discussion_locked": mr.discussion_locked,
         "should_remove_source_branch": mr.should_remove_source_branch, "force_remove_source_branch": remove_source,
-        "prepared_at": mr.created_at, "allow_collaboration": false, "allow_maintainer_to_push": false,
+        "prepared_at": mr.created_at, "allow_collaboration": mr.allow_collaboration, "allow_maintainer_to_push": mr.allow_collaboration,
         "reference": format!("!{}", mr.iid), "references": entities::references(p, '!', mr.iid),
         "web_url": format!("{}/-/merge_requests/{}", entities::project_url(app, p), mr.iid), "time_stats": entities::time_stats(),
         "squash": mr.squash, "squash_on_merge": mr.squash, "task_completion_status": entities::task_status(&mr.description),
@@ -393,7 +514,7 @@ pub async fn mr_entity(app: &App, ctx: &ProjectCtx, mr: &MrRow, full: bool) -> A
                 .unwrap_or(Value::Null),
         );
         o.insert("merge_error".into(), json!(mr.merge_error));
-        o.insert("rebase_in_progress".into(), json!(false));
+        o.insert("rebase_in_progress".into(), json!(mr.rebase_in_progress));
         o.insert("diverged_commits_count".into(), Value::Null);
         o.insert("first_contribution".into(), json!(false));
         o.insert(
@@ -426,6 +547,7 @@ pub async fn list(
         "merge_request_id",
         "mr_assignees",
         "merge_request_id",
+        auth.user.as_ref().map(|u| u.id),
     )
     .await?;
     match project {
@@ -440,7 +562,14 @@ pub async fn list(
                 perm::visibility_filter(Some(user)),
                 if user.is_admin { "1=1".to_string() } else { perm::membership_filter(user.id) }
             ));
-            match p.str("scope").as_deref().unwrap_or(if search.is_some() { "all" } else { "created_by_me" }) {
+            // Set by `GET /groups/:id/merge_requests`: the group's traversal prefix.
+            let group = p
+                .str("__group")
+                .filter(|t| !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || c == '/'));
+            if let Some(t) = &group {
+                f.sql.push(format!("m.project_id IN (SELECT p.id FROM projects p JOIN namespaces x ON x.id = p.namespace_id WHERE x.traversal LIKE '{t}%')"));
+            }
+            match p.str("scope").as_deref().unwrap_or(if search.is_some() || group.is_some() { "all" } else { "created_by_me" }) {
                 "created_by_me" | "created-by-me" => f.sql.push(format!("m.author_id = {}", user.id)),
                 "assigned_to_me" | "assigned-to-me" => {
                     f.sql.push(format!("EXISTS (SELECT 1 FROM mr_assignees a WHERE a.merge_request_id = m.id AND a.user_id = {})", user.id))
@@ -475,22 +604,14 @@ pub async fn list(
         f.binds.push(db::like_pattern(&s));
         f.binds.push(db::like_pattern(&s));
     }
-    let (col, dir) = p.order(
-        &[
-            ("created_at", "m.created_at"),
-            ("updated_at", "m.updated_at"),
-            ("title", "m.title"),
-            ("merged_at", "m.merged_at"),
-        ],
-        "m.created_at",
-    );
+    let order = super::issues::order_clause(p, "m", &[("merged_at", "merged_at")])?;
     let where_ = if f.sql.is_empty() {
         "1=1".into()
     } else {
         f.sql.join(" AND ")
     };
     let sql = format!(
-        "SELECT m.* FROM merge_requests m WHERE {where_} ORDER BY {col} {dir}, m.id {dir} LIMIT ? OFFSET ?"
+        "SELECT m.* FROM merge_requests m WHERE {where_} ORDER BY {order} LIMIT ? OFFSET ?"
     );
     let mut q = sqlx::query_as::<_, MrRow>(sqlx::AssertSqlSafe(&*sql));
     for b in &f.binds {
@@ -580,12 +701,13 @@ fn undraft(title: &str) -> String {
     }
 }
 
-fn check_unsupported(p: &Params, ctx: &ProjectCtx) -> ApiResult<()> {
-    if let Some(t) = p.i64("target_project_id")?
+fn check_unsupported(p: &Params, ctx: &ProjectCtx, creating: bool) -> ApiResult<()> {
+    if !creating
+        && let Some(t) = p.i64("target_project_id")?
         && t != ctx.id()
     {
         return Err(ApiError::bad_request(
-            "merge requests between projects (forks) are not supported by gitrs",
+            "the target project of a merge request cannot be changed",
         ));
     }
     for k in ["merge_when_pipeline_succeeds", "auto_merge"] {
@@ -611,8 +733,26 @@ async fn create(
 ) -> ApiResult<Response> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(DEVELOPER)?;
-    check_unsupported(&p, &ctx)?;
+    check_unsupported(&p, &ctx, true)?;
     let user = ctx.user()?.clone();
+    // An MR from a fork is created on the fork with `target_project_id`; it belongs to the target
+    // and its commits are fetched into `refs/merge-requests/<iid>/head` there (E4.3).
+    let source_id = ctx.id();
+    let ctx = match p.i64("target_project_id")?.filter(|t| *t != ctx.id()) {
+        Some(t) => {
+            if ctx.project.forked_from_id != Some(t) {
+                return Err(ApiError::validation(
+                    "validate_fork",
+                    "Source project is not a fork of the target project",
+                ));
+            }
+            let tctx = perm::project_ctx(&app, &auth, &t.to_string()).await?;
+            tctx.require_code()?;
+            tctx
+        }
+        None => ctx,
+    };
+    let fork = (source_id != ctx.id()).then_some(source_id);
     let source = p.req("source_branch")?;
     let target = p.req("target_branch")?;
     let (mut title, mut draft) = draft_title(&p.req("title")?);
@@ -620,22 +760,23 @@ async fn create(
         title = format!("Draft: {title}");
         draft = true;
     }
-    if source == target {
+    if source == target && fork.is_none() {
         return Err(ApiError::validation(
             "validate_branches",
             "You can't use same project/branch for source and target",
         ));
     }
-    let head = branch_head(&app, ctx.id(), &source)
+    let head = branch_head(&app, source_id, &source)
         .await?
         .ok_or_else(|| ApiError::validation("source_branch", "is invalid"))?;
     branch_head(&app, ctx.id(), &target)
         .await?
         .ok_or_else(|| ApiError::validation("target_branch", "is invalid"))?;
-    let dup: Option<(i64,)> = sqlx::query_as("SELECT iid FROM merge_requests WHERE project_id = ? AND source_branch = ? AND target_branch = ? AND state = 'opened'")
+    let dup: Option<(i64,)> = sqlx::query_as("SELECT iid FROM merge_requests WHERE project_id = ? AND source_branch = ? AND target_branch = ? AND state = 'opened' AND COALESCE(source_project_id, project_id) = ?")
         .bind(ctx.id())
         .bind(&source)
         .bind(&target)
+        .bind(source_id)
         .fetch_optional(&app.db)
         .await?;
     if let Some((iid,)) = dup {
@@ -643,7 +784,12 @@ async fn create(
             "Another open merge request already exists for this source branch: !{iid}"
         )));
     }
-    let description = p.str("description").unwrap_or_default();
+    let (description, cmds) = super::quick::extract(
+        &p.str("description").unwrap_or_default(),
+        "MergeRequest",
+        &ctx,
+        user.id,
+    );
     let manage = ctx.access >= REPORTER;
     let milestone = p.i64("milestone_id")?.filter(|m| *m != 0);
     if let Some(m) = milestone {
@@ -656,11 +802,6 @@ async fn create(
     let assignees = valid_assignees(&app, &ctx, &assignee_list).await?;
     let reviewers =
         valid_assignees(&app, &ctx, &p.ids("reviewer_ids")?.unwrap_or_default()).await?;
-    let labels = if manage {
-        super::issues::label_ids(&app, &ctx, &p.list("labels").unwrap_or_default()).await?
-    } else {
-        vec![]
-    };
     let squash = match ctx.project.squash_option.as_str() {
         "always" => true,
         "never" => false,
@@ -677,7 +818,7 @@ async fn create(
     .await?;
     let mr_id: i64 = sqlx::query_scalar(
         "INSERT INTO merge_requests (project_id, iid, author_id, title, description, source_branch, target_branch, head_sha, milestone_id, draft, squash, \
-         should_remove_source_branch, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+         should_remove_source_branch, created_at, updated_at, source_project_id, allow_collaboration) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(ctx.id())
     .bind(iid)
@@ -693,6 +834,8 @@ async fn create(
     .bind(p.bool("remove_source_branch")?)
     .bind(&now)
     .bind(&now)
+    .bind(fork)
+    .bind(p.flag("allow_collaboration")? || p.flag("allow_maintainer_to_push")?)
     .fetch_one(&mut *tx)
     .await?;
     for a in &assignees {
@@ -709,6 +852,14 @@ async fn create(
             .execute(&mut *tx)
             .await?;
     }
+    let labels = if manage {
+        let l =
+            super::issues::label_ids(&mut tx, &ctx.project, &p.list("labels").unwrap_or_default())
+                .await?;
+        super::issues::exclusive_scopes(&mut tx, &[], l).await?
+    } else {
+        vec![]
+    };
     for l in &labels {
         sqlx::query("INSERT INTO mr_labels (merge_request_id, label_id) VALUES (?,?)")
             .bind(mr_id)
@@ -718,14 +869,19 @@ async fn create(
     }
     tx.commit().await?;
     // Keeps the MR's commits reachable even if the source branch is deleted.
-    cmd::update_ref(
-        &app,
-        &app.cfg.repo_path(ctx.id()),
-        &format!("refs/merge-requests/{iid}/head"),
-        &head.to_string(),
-        None,
-    )
-    .await?;
+    match fork {
+        Some(f) => sync_fork_head(&app, ctx.id(), f, &source, iid).await?,
+        None => {
+            cmd::update_ref(
+                &app,
+                &app.cfg.repo_path(ctx.id()),
+                &format!("refs/merge-requests/{iid}/head"),
+                &head.to_string(),
+                None,
+            )
+            .await?;
+        }
+    }
     super::add_todos(
         &app,
         ctx.id(),
@@ -756,11 +912,40 @@ async fn create(
         user.id,
         "MergeRequest",
         mr_id,
+        "",
         &description,
         None,
     )
     .await?;
     crate::webhooks::merge_request_event(&app, &ctx.project, mr_id, Some(&user), "open").await?;
+    let mr = load(&app, &ctx, iid).await?;
+    mr_pipeline(&app, &ctx.project, &mr, Some(&user)).await?;
+    // Approvers a rule requires get an `approval_required` todo (E1.13).
+    for r in super::approvals::rules_for(&app, &ctx.project, &mr).await? {
+        if r.required > 0 && r.rule_type != "any_approver" {
+            let ids: Vec<i64> = r
+                .eligible
+                .iter()
+                .map(|u| u.id)
+                .filter(|u| *u != user.id)
+                .collect();
+            super::add_todos(
+                &app,
+                ctx.id(),
+                user.id,
+                "MergeRequest",
+                mr_id,
+                "approval_required",
+                &ids,
+                &title,
+                None,
+            )
+            .await?;
+        }
+    }
+    if !cmds.is_empty() {
+        super::quick::apply(&app, &auth, &ctx, "MergeRequest", iid, &cmds).await?;
+    }
     Ok(created(mr_json(&app, &ctx, iid, true).await?))
 }
 
@@ -772,13 +957,17 @@ async fn update(
 ) -> ApiResult<Json<Value>> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require_code()?;
-    check_unsupported(&p, &ctx)?;
+    check_unsupported(&p, &ctx, false)?;
     let user = ctx.user()?.clone();
     let mr = load(&app, &ctx, iid).await?;
     if ctx.access < DEVELOPER && mr.author_id != user.id {
         return Err(ApiError::forbidden());
     }
-    let mut title = p.text("title").unwrap_or(mr.title.clone());
+    let mut title = match p.text("title") {
+        Some(t) => t,
+        None if p.has("title") => return Err(ApiError::param("title is empty")),
+        None => mr.title.clone(),
+    };
     let mut draft = mr.draft;
     if p.has("title") {
         let (t, d) = draft_title(&title);
@@ -793,53 +982,10 @@ async fn update(
             undraft(&title)
         };
     }
-    if draft != mr.draft {
-        system_note(
-            &app,
-            ctx.id(),
-            "MergeRequest",
-            mr.id,
-            user.id,
-            if draft {
-                "marked this merge request as **draft**"
-            } else {
-                "marked this merge request as **ready**"
-            },
-        )
-        .await?;
-    } else if title != mr.title {
-        system_note(
-            &app,
-            ctx.id(),
-            "MergeRequest",
-            mr.id,
-            user.id,
-            &format!("changed title from **{}** to **{}**", mr.title, title),
-        )
-        .await?;
-    }
-    let description = p.str("description").unwrap_or(mr.description.clone());
-    if description != mr.description {
-        system_note(
-            &app,
-            ctx.id(),
-            "MergeRequest",
-            mr.id,
-            user.id,
-            "changed the description",
-        )
-        .await?;
-        super::mention_todos(
-            &app,
-            &ctx.project,
-            user.id,
-            "MergeRequest",
-            mr.id,
-            &description,
-            None,
-        )
-        .await?;
-    }
+    let (description, cmds) = match p.str("description") {
+        Some(d) => super::quick::extract(&d, "MergeRequest", &ctx, mr.author_id),
+        None => (mr.description.clone(), vec![]),
+    };
     let mut target = mr.target_branch.clone();
     if let Some(t) = p.text("target_branch")
         && t != mr.target_branch
@@ -853,15 +999,6 @@ async fn update(
                 "You can't use same project/branch for source and target",
             ));
         }
-        system_note(
-            &app,
-            ctx.id(),
-            "MergeRequest",
-            mr.id,
-            user.id,
-            &format!("changed target branch from `{}` to `{t}`", mr.target_branch),
-        )
-        .await?;
         target = t;
     }
     let mut milestone = mr.milestone_id;
@@ -870,65 +1007,21 @@ async fn update(
         if let Some(m) = milestone {
             super::issues::check_milestone(&app, &ctx, m).await?;
         }
-        if milestone != mr.milestone_id {
-            milestone_note(&app, &ctx, "MergeRequest", mr.id, milestone, &user).await?;
-        }
     }
-    if p.has("assignee_ids") || p.has("assignee_id") {
+    let assignees = if p.has("assignee_ids") || p.has("assignee_id") {
         let mut ids = p.ids("assignee_ids")?.unwrap_or_default();
         if let Some(a) = p.i64("assignee_id")?.filter(|a| *a != 0) {
             ids = vec![a];
         }
-        let users = valid_assignees(&app, &ctx, &ids).await?;
-        set_assignees(
-            &app,
-            &ctx,
-            "mr_assignees",
-            "merge_request_id",
-            "MergeRequest",
-            mr.id,
-            &users,
-            &user,
-            "assignee",
-        )
-        .await?;
-    }
-    if p.has("reviewer_ids") {
-        let users =
-            valid_assignees(&app, &ctx, &p.ids("reviewer_ids")?.unwrap_or_default()).await?;
-        set_assignees(
-            &app,
-            &ctx,
-            "mr_reviewers",
-            "merge_request_id",
-            "MergeRequest",
-            mr.id,
-            &users,
-            &user,
-            "reviewer",
-        )
-        .await?;
-    }
-    if ctx.access >= REPORTER {
-        let current: Vec<i64> =
-            sqlx::query_scalar("SELECT label_id FROM mr_labels WHERE merge_request_id = ?")
-                .bind(mr.id)
-                .fetch_all(&app.db)
-                .await?;
-        if let Some(set) = label_update(&app, &ctx, &p, current).await? {
-            set_labels(
-                &app,
-                &ctx,
-                "mr_labels",
-                "merge_request_id",
-                "MergeRequest",
-                mr.id,
-                &set,
-                &user,
-            )
-            .await?;
-        }
-    }
+        Some(valid_assignees(&app, &ctx, &ids).await?)
+    } else {
+        None
+    };
+    let reviewers = if p.has("reviewer_ids") {
+        Some(valid_assignees(&app, &ctx, &p.ids("reviewer_ids")?.unwrap_or_default()).await?)
+    } else {
+        None
+    };
     let squash = match ctx.project.squash_option.as_str() {
         "always" => true,
         "never" => false,
@@ -944,6 +1037,123 @@ async fn update(
     } else {
         mr.discussion_locked
     };
+    if !matches!(
+        p.str("state_event").as_deref(),
+        None | Some("close" | "reopen")
+    ) {
+        return Err(ApiError::param("state_event does not have a valid value"));
+    }
+    let mut tx = app.db.begin().await?;
+    if draft != mr.draft {
+        system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "MergeRequest",
+            mr.id,
+            user.id,
+            if draft {
+                "marked this merge request as **draft**"
+            } else {
+                "marked this merge request as **ready**"
+            },
+        )
+        .await?;
+    } else if title != mr.title {
+        system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "MergeRequest",
+            mr.id,
+            user.id,
+            &format!("changed title from **{}** to **{}**", mr.title, title),
+        )
+        .await?;
+    }
+    if description != mr.description {
+        let note = system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "MergeRequest",
+            mr.id,
+            user.id,
+            "changed the description",
+        )
+        .await?;
+        super::issuable::save_version(
+            &mut tx,
+            ctx.id(),
+            "MergeRequest",
+            mr.id,
+            user.id,
+            &mr.description,
+            note,
+        )
+        .await?;
+    }
+    if target != mr.target_branch {
+        system_note_tx(
+            &mut tx,
+            ctx.id(),
+            "MergeRequest",
+            mr.id,
+            user.id,
+            &format!(
+                "changed target branch from `{}` to `{target}`",
+                mr.target_branch
+            ),
+        )
+        .await?;
+    }
+    if milestone != mr.milestone_id {
+        milestone_note(&mut tx, &app, &ctx, "MergeRequest", mr.id, milestone, &user).await?;
+    }
+    if locked != mr.discussion_locked {
+        let body = super::issues::lock_note(locked, "merge request");
+        system_note_tx(&mut tx, ctx.id(), "MergeRequest", mr.id, user.id, body).await?;
+    }
+    let mut fresh = vec![];
+    for (users, table, kind) in [
+        (&assignees, "mr_assignees", "assignee"),
+        (&reviewers, "mr_reviewers", "reviewer"),
+    ] {
+        if let Some(users) = users
+            && let Some(f) = set_assignees(
+                &mut tx,
+                &app,
+                &ctx,
+                table,
+                "merge_request_id",
+                "MergeRequest",
+                mr.id,
+                users,
+                &user,
+                kind,
+            )
+            .await?
+        {
+            fresh.push((f, kind));
+        }
+    }
+    if ctx.access >= REPORTER {
+        let current: Vec<i64> =
+            sqlx::query_scalar("SELECT label_id FROM mr_labels WHERE merge_request_id = ?")
+                .bind(mr.id)
+                .fetch_all(&mut *tx)
+                .await?;
+        if let Some(set) = label_update(&mut tx, &ctx, &p, current).await? {
+            set_labels(
+                &mut tx,
+                &ctx,
+                "mr_labels",
+                "merge_request_id",
+                "MergeRequest",
+                mr.id,
+                &set,
+                &user,
+            )
+            .await?;
+        }
+    }
     let now = db::now();
     sqlx::query(
         "UPDATE merge_requests SET title = ?, description = ?, draft = ?, target_branch = ?, milestone_id = ?, squash = ?, \
@@ -960,8 +1170,26 @@ async fn update(
     .bind(&target)
     .bind(&now)
     .bind(mr.id)
-    .execute(&app.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    super::resolve_todos(&app, user.id, "MergeRequest", mr.id).await?;
+    for (f, kind) in &fresh {
+        super::issues::assignee_todos(&app, &ctx, "MergeRequest", mr.id, f, &user, kind).await?;
+    }
+    if description != mr.description {
+        super::mention_todos(
+            &app,
+            &ctx.project,
+            user.id,
+            "MergeRequest",
+            mr.id,
+            &mr.description,
+            &description,
+            None,
+        )
+        .await?;
+    }
     let mut action = "update";
     match p.str("state_event").as_deref() {
         Some("close") if mr.state == "opened" => {
@@ -976,25 +1204,34 @@ async fn update(
             action = "close";
         }
         Some("reopen") if mr.state == "closed" => {
-            let head = branch_head(&app, ctx.id(), &mr.source_branch)
-                .await?
-                .ok_or_else(|| {
-                    ApiError::bad_request("Cannot reopen: the source branch does not exist")
-                })?;
+            let head = source_head(&app, &mr).await?.ok_or_else(|| {
+                ApiError::bad_request("Cannot reopen: the source branch does not exist")
+            })?;
             sqlx::query("UPDATE merge_requests SET state = 'opened', closed_at = NULL, closed_by_id = NULL, head_sha = ?, merge_status_key = NULL, updated_at = ? WHERE id = ?")
                 .bind(head.to_string())
                 .bind(&now)
                 .bind(mr.id)
                 .execute(&app.db)
                 .await?;
-            cmd::update_ref(
-                &app,
-                &app.cfg.repo_path(ctx.id()),
-                &format!("refs/merge-requests/{iid}/head"),
-                &head.to_string(),
-                None,
-            )
-            .await?;
+            if source_project_id(&mr) != ctx.id() {
+                sync_fork_head(
+                    &app,
+                    ctx.id(),
+                    source_project_id(&mr),
+                    &mr.source_branch,
+                    iid,
+                )
+                .await?;
+            } else {
+                cmd::update_ref(
+                    &app,
+                    &app.cfg.repo_path(ctx.id()),
+                    &format!("refs/merge-requests/{iid}/head"),
+                    &head.to_string(),
+                    None,
+                )
+                .await?;
+            }
             system_note(&app, ctx.id(), "MergeRequest", mr.id, user.id, "reopened").await?;
             action = "reopen";
         }
@@ -1002,6 +1239,9 @@ async fn update(
         Some(_) => return Err(ApiError::param("state_event does not have a valid value")),
     }
     crate::webhooks::merge_request_event(&app, &ctx.project, mr.id, Some(&user), action).await?;
+    if !cmds.is_empty() {
+        super::quick::apply(&app, &auth, &ctx, "MergeRequest", iid, &cmds).await?;
+    }
     Ok(Json(mr_json(&app, &ctx, iid, true).await?))
 }
 
@@ -1064,12 +1304,13 @@ async fn commits(
     let mr = load(&app, &ctx, iid).await?;
     let list = mr_commits(&app, &ctx, &mr).await?;
     let total = list.len() as i64;
-    let items = list
+    let mut items: Vec<Value> = list
         .iter()
         .skip(page.offset() as usize)
         .take(page.limit() as usize)
         .map(|c| entities::commit(&app, &ctx.project, c))
         .collect();
+    entities::attach_commit_users(&app, &mut items).await?;
     Ok(paginated(
         &app.cfg.external_url,
         &p,
@@ -1132,11 +1373,17 @@ async fn pipelines(
             .map(|s| format!("'{s}'"))
             .collect::<Vec<_>>()
             .join(",");
-        sqlx::query_as(sqlx::AssertSqlSafe(&*format!("SELECT * FROM pipelines WHERE project_id = ? AND ref = ? AND sha IN ({list}) ORDER BY id DESC")))
-            .bind(ctx.id())
-            .bind(&mr.source_branch)
-            .fetch_all(&app.db)
-            .await?
+        // Branch pipelines of the source and MR pipelines (`refs/merge-requests/<iid>/head`, or the
+        // fork's branch for MRs from forks).
+        sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+            "SELECT * FROM pipelines WHERE project_id IN (?1, ?2) AND ref IN (?3, ?4) AND sha IN ({list}) AND parent_pipeline_id IS NULL ORDER BY id DESC"
+        )))
+        .bind(ctx.id())
+        .bind(source_project_id(&mr))
+        .bind(&mr.source_branch)
+        .bind(format!("refs/merge-requests/{}/head", mr.iid))
+        .fetch_all(&app.db)
+        .await?
     };
     let total = rows.len() as i64;
     let items = rows
@@ -1162,22 +1409,28 @@ async fn approvals_json(app: &App, ctx: &ProjectCtx, mr: &MrRow) -> ApiResult<Va
     .fetch_all(&app.db)
     .await?;
     let users = entities::users_by_ids(app, &rows.iter().map(|r| r.0).collect::<Vec<_>>()).await?;
-    let required = ctx.project.approvals_before_merge;
-    let count = rows.len() as i64;
+    let rules = super::approvals::rules_for(app, &ctx.project, mr).await?;
+    let required: i64 = rules.iter().map(|r| r.required).sum();
+    let left: i64 = rules
+        .iter()
+        .map(|r| (r.required - r.approved_by.len() as i64).max(0))
+        .sum();
     let me = ctx.user.as_ref().map(|u| u.id);
-    let (detailed, merge_status, _) = detailed_status(app, &ctx.project, mr, false).await?;
-    let _ = detailed;
+    let (_, merge_status, _) = detailed_status(app, &ctx.project, mr, false).await?;
+    let author_blocked = me == Some(mr.author_id) && !ctx.project.merge_requests_author_approval;
     Ok(json!({
         "id": mr.id, "iid": mr.iid, "project_id": ctx.id(), "title": mr.title, "description": mr.description, "state": mr.state,
         "created_at": mr.created_at, "updated_at": mr.updated_at, "merge_status": merge_status,
-        "approved": count >= required, "approvals_required": required, "approvals_left": (required - count).max(0),
+        "approved": rules.iter().all(|r| r.approved()), "approvals_required": required, "approvals_left": left,
         "require_password_to_approve": false,
         "approved_by": rows.iter().filter_map(|(u, at)| users.get(u).map(|x| json!({"user": entities::user_basic(app, x), "approved_at": at}))).collect::<Vec<_>>(),
         "suggested_approvers": [], "approvers": [], "approver_groups": [],
         "user_has_approved": me.is_some_and(|m| rows.iter().any(|r| r.0 == m)),
-        "user_can_approve": me.is_some() && ctx.access >= DEVELOPER && mr.state == "opened" && !me.is_some_and(|m| rows.iter().any(|r| r.0 == m)),
-        "approval_rules_left": [], "has_approval_rules": false, "merge_request_approvers_available": false,
-        "multiple_approval_rules_available": false, "invalid_approvers_rules": [],
+        "user_can_approve": me.is_some() && ctx.access >= DEVELOPER && mr.state == "opened" && !author_blocked
+            && !me.is_some_and(|m| rows.iter().any(|r| r.0 == m)),
+        "approval_rules_left": rules.iter().filter(|r| !r.approved()).map(|r| json!({"id": r.id, "name": r.name, "rule_type": r.rule_type})).collect::<Vec<_>>(),
+        "has_approval_rules": !rules.is_empty(), "merge_request_approvers_available": true,
+        "multiple_approval_rules_available": true, "invalid_approvers_rules": [],
     }))
 }
 
@@ -1217,6 +1470,10 @@ async fn approve(
             "SHA does not match HEAD of source branch",
         ));
     }
+    // The author may not approve their own MR unless the project allows it (E3.4).
+    if mr.author_id == user.id && !ctx.project.merge_requests_author_approval {
+        return Err(ApiError::unauthorized());
+    }
     let res = sqlx::query(
         "INSERT OR IGNORE INTO approvals (merge_request_id, user_id, created_at) VALUES (?,?,?)",
     )
@@ -1236,6 +1493,13 @@ async fn approve(
         user.id,
         "approved this merge request",
     )
+    .await?;
+    sqlx::query(
+        "UPDATE mr_reviewers SET state = 'approved' WHERE merge_request_id = ? AND user_id = ?",
+    )
+    .bind(mr.id)
+    .bind(user.id)
+    .execute(&app.db)
     .await?;
     super::resolve_todos(&app, user.id, "MergeRequest", mr.id).await?;
     crate::webhooks::merge_request_event(&app, &ctx.project, mr.id, Some(&user), "approved")
@@ -1269,13 +1533,18 @@ async fn unapprove(
         "unapproved this merge request",
     )
     .await?;
+    sqlx::query("UPDATE mr_reviewers SET state = 'unreviewed' WHERE merge_request_id = ? AND user_id = ? AND state = 'approved'")
+        .bind(mr.id)
+        .bind(user.id)
+        .execute(&app.db)
+        .await?;
     crate::webhooks::merge_request_event(&app, &ctx.project, mr.id, Some(&user), "unapproved")
         .await?;
     Ok(created(approvals_json(&app, &ctx, &mr).await?))
 }
 
 /// May the current user merge into `target` (protected branch merge level or Developer)?
-async fn can_merge_target(app: &App, ctx: &ProjectCtx, target: &str) -> ApiResult<bool> {
+pub(super) async fn can_merge_target(app: &App, ctx: &ProjectCtx, target: &str) -> ApiResult<bool> {
     let rules = crate::git::hooks::protected_branches(app, ctx.id()).await?;
     Ok(match crate::git::hooks::matching_rule(&rules, target) {
         Some(r) => r.merge_access_level > 0 && ctx.access >= r.merge_access_level,
@@ -1293,27 +1562,74 @@ async fn merge(
     Path((id, iid)): Path<(String, i64)>,
     p: Params,
 ) -> ApiResult<Json<Value>> {
-    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    merge_mr(&app, &auth, &id, iid, &p).await
+}
+
+/// `PUT MR/merge`, also run by the auto-merge job as the user who set it.
+pub async fn merge_mr(
+    app: &App,
+    auth: &Auth,
+    id: &str,
+    iid: i64,
+    p: &Params,
+) -> ApiResult<Json<Value>> {
+    let ctx = perm::project_ctx(app, auth, id).await?;
     ctx.require_code()?;
     let user = ctx.user()?.clone();
-    for k in ["merge_when_pipeline_succeeds", "auto_merge"] {
-        if p.flag(k)? {
-            return Err(ApiError::bad_request(format!(
-                "{k} is not supported by gitrs"
-            )));
+    let auto = p.flag("merge_when_pipeline_succeeds")? || p.flag("auto_merge")?;
+    let mut mr = load(app, &ctx, iid).await?;
+    // Auto-merge: while the head pipeline runs, remember who asked and with which options (E3.4).
+    if auto
+        && mr.state == "opened"
+        && can_merge_target(app, &ctx, &mr.target_branch).await?
+        && latest_pipeline(app, ctx.id(), &mr)
+            .await?
+            .is_some_and(|pl| crate::ci::pipeline::ACTIVE.contains(&pl.status.as_str()))
+    {
+        let mut opts = p.map.clone();
+        opts.remove("merge_when_pipeline_succeeds");
+        opts.remove("auto_merge");
+        if let Some(h) = &mr.head_sha {
+            opts.insert("sha".into(), json!(h));
         }
+        sqlx::query("UPDATE merge_requests SET merge_when_pipeline_succeeds = 1, merge_user_id = ?, merge_params = ?, updated_at = ? WHERE id = ?")
+            .bind(user.id)
+            .bind(Value::Object(opts).to_string())
+            .bind(db::now())
+            .bind(mr.id)
+            .execute(&app.db)
+            .await?;
+        system_note(
+            app,
+            ctx.id(),
+            "MergeRequest",
+            mr.id,
+            user.id,
+            "enabled an automatic merge when the pipeline for this merge request succeeds",
+        )
+        .await?;
+        return Ok(Json(mr_json(app, &ctx, iid, true).await?));
     }
-    let mut mr = load(&app, &ctx, iid).await?;
-    if !can_merge_target(&app, &ctx, &mr.target_branch).await? {
+    if !can_merge_target(app, &ctx, &mr.target_branch).await? {
         return Err(ApiError::unauthorized());
     }
     if mr.state != "opened" {
         return Err(not_allowed("405 Method Not Allowed"));
     }
     // The MR head follows the source branch; refresh it in case a push is still being processed.
-    if let Some(h) = branch_head(&app, ctx.id(), &mr.source_branch).await?
+    if let Some(h) = source_head(app, &mr).await?
         && Some(h.to_string()) != mr.head_sha
     {
+        if source_project_id(&mr) != ctx.id() {
+            sync_fork_head(
+                app,
+                ctx.id(),
+                source_project_id(&mr),
+                &mr.source_branch,
+                mr.iid,
+            )
+            .await?;
+        }
         mr.head_sha = Some(h.to_string());
         sqlx::query("UPDATE merge_requests SET head_sha = ?, merge_status_key = NULL WHERE id = ?")
             .bind(h.to_string())
@@ -1329,7 +1645,7 @@ async fn merge(
             "SHA does not match HEAD of source branch",
         ));
     }
-    let (status, _, _) = detailed_status(&app, &ctx.project, &mr, true).await?;
+    let (status, _, _) = detailed_status(app, &ctx.project, &mr, true).await?;
     match status {
         "mergeable" => {}
         "conflict" => {
@@ -1360,7 +1676,7 @@ async fn merge(
         .head_sha
         .clone()
         .ok_or_else(|| not_allowed("405 Method Not Allowed"))?;
-    let target = branch_head(&app, ctx.id(), &mr.target_branch)
+    let target = branch_head(app, ctx.id(), &mr.target_branch)
         .await?
         .ok_or_else(|| not_allowed("405 Method Not Allowed"))?
         .to_string();
@@ -1371,8 +1687,8 @@ async fn merge(
         .await?
         .map(|b| b.to_string())
         .unwrap_or(target.clone());
-    let env = cmd::identity_env(&user.name, &cmd::user_email(&app, &user));
-    let source_tree = commit_info(&app, ctx.id(), h).await?.tree;
+    let env = cmd::identity_env(&user.name, &cmd::user_email(app, &user).await);
+    let source_tree = commit_info(app, ctx.id(), h).await?.tree;
     let squash_msg = p
         .str("squash_commit_message")
         .unwrap_or_else(|| undraft(&mr.title));
@@ -1380,7 +1696,7 @@ async fn merge(
     let new_target = if ctx.project.merge_method == "ff" {
         if squash {
             let s = cmd::run_ok(
-                &app,
+                app,
                 &dir,
                 &[
                     "commit-tree",
@@ -1403,7 +1719,7 @@ async fn merge(
     } else {
         let tip = if squash {
             let s = cmd::run_ok(
-                &app,
+                app,
                 &dir,
                 &["commit-tree", &source_tree, "-p", &base, "-m", &squash_msg],
                 None,
@@ -1417,7 +1733,7 @@ async fn merge(
             head.clone()
         };
         let out = cmd::run(
-            &app,
+            app,
             &dir,
             &["merge-tree", "--write-tree", "--no-messages", &target, &tip],
             None,
@@ -1441,7 +1757,7 @@ async fn merge(
         );
         let msg = p.str("merge_commit_message").unwrap_or(default_msg);
         cmd::run_ok(
-            &app,
+            app,
             &dir,
             &["commit-tree", &tree, "-p", &target, "-p", &tip, "-m", &msg],
             None,
@@ -1451,7 +1767,7 @@ async fn merge(
         .text()
     };
     let refname = format!("refs/heads/{}", mr.target_branch);
-    if !cmd::update_ref(&app, &dir, &refname, &new_target, Some(&target)).await? {
+    if !cmd::update_ref(app, &dir, &refname, &new_target, Some(&target)).await? {
         sqlx::query("UPDATE merge_requests SET merge_error = ? WHERE id = ?")
             .bind("The target branch changed during the merge, try again")
             .bind(mr.id)
@@ -1477,8 +1793,8 @@ async fn merge(
     .bind(mr.id)
     .execute(&app.db)
     .await?;
-    system_note(&app, ctx.id(), "MergeRequest", mr.id, user.id, "merged").await?;
-    super::resolve_todos(&app, user.id, "MergeRequest", mr.id).await?;
+    system_note(app, ctx.id(), "MergeRequest", mr.id, user.id, "merged").await?;
+    super::resolve_todos(app, user.id, "MergeRequest", mr.id).await?;
     sqlx::query("UPDATE todos SET state = 'done', updated_at = ? WHERE target_type = 'MergeRequest' AND target_id = ? AND state = 'pending'")
         .bind(&now)
         .bind(mr.id)
@@ -1495,7 +1811,7 @@ async fn merge(
                     .await?;
             if let Some(issue_id) = issue {
                 super::issues::close_issue(
-                    &app,
+                    app,
                     &ctx.project,
                     issue_id,
                     &user,
@@ -1516,13 +1832,16 @@ async fn merge(
         .or(mr.should_remove_source_branch)
         .unwrap_or(ctx.project.remove_source_branch_after_merge)
         || mr.force_remove_source_branch;
-    if remove_source && ctx.project.default_branch.as_deref() != Some(mr.source_branch.as_str()) {
-        let rules = crate::git::hooks::protected_branches(&app, ctx.id()).await?;
+    if remove_source
+        && source_project_id(&mr) == ctx.id()
+        && ctx.project.default_branch.as_deref() != Some(mr.source_branch.as_str())
+    {
+        let rules = crate::git::hooks::protected_branches(app, ctx.id()).await?;
         if crate::git::hooks::matching_rule(&rules, &mr.source_branch).is_none()
             && ctx.access >= DEVELOPER
         {
             let src = format!("refs/heads/{}", mr.source_branch);
-            if cmd::update_ref(&app, &dir, &src, ZERO_SHA, Some(&head)).await? {
+            if cmd::update_ref(app, &dir, &src, ZERO_SHA, Some(&head)).await? {
                 updates.push(RefUpdate {
                     old: head.clone(),
                     new: ZERO_SHA.into(),
@@ -1532,9 +1851,249 @@ async fn merge(
             }
         }
     }
-    crate::webhooks::merge_request_event(&app, &ctx.project, mr.id, Some(&user), "merge").await?;
-    crate::events::on_push(&app, ctx.id(), Some(user.id), updates).await?;
-    Ok(Json(mr_json(&app, &ctx, iid, true).await?))
+    sqlx::query("UPDATE merge_requests SET merge_when_pipeline_succeeds = 0 WHERE id = ?")
+        .bind(mr.id)
+        .execute(&app.db)
+        .await?;
+    crate::webhooks::merge_request_event(app, &ctx.project, mr.id, Some(&user), "merge").await?;
+    crate::events::on_push(app, ctx.id(), Some(user.id), updates).await?;
+    Ok(Json(mr_json(app, &ctx, iid, true).await?))
+}
+
+/// Turns off a pending auto-merge, with a system note saying why.
+pub async fn cancel_auto_merge(
+    app: &App,
+    project: &Project,
+    mr_id: i64,
+    user: Option<&User>,
+    reason: &str,
+) -> ApiResult<()> {
+    let row: Option<Option<i64>> = sqlx::query_scalar("SELECT merge_user_id FROM merge_requests WHERE id = ? AND merge_when_pipeline_succeeds = 1")
+        .bind(mr_id)
+        .fetch_optional(&app.db)
+        .await?;
+    let Some(merge_user) = row else { return Ok(()) };
+    sqlx::query("UPDATE merge_requests SET merge_when_pipeline_succeeds = 0, merge_user_id = NULL, merge_params = NULL WHERE id = ?")
+        .bind(mr_id)
+        .execute(&app.db)
+        .await?;
+    if let Some(author) = user.map(|u| u.id).or(merge_user) {
+        system_note(
+            app,
+            project.id,
+            "MergeRequest",
+            mr_id,
+            author,
+            &format!("aborted the automatic merge because {reason}"),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// A successful pipeline at the head of MRs with auto-merge: queue their merge (a job, so the
+/// merge runs as the user who set it, outside the pipeline update).
+pub async fn pipeline_succeeded(app: &App, pl: &crate::ci::pipeline::PipelineRow) -> ApiResult<()> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT id FROM merge_requests WHERE project_id = ? AND state = 'opened' AND merge_when_pipeline_succeeds = 1 AND head_sha = ?",
+    )
+    .bind(pl.project_id)
+    .bind(&pl.sha)
+    .fetch_all(&app.db)
+    .await?;
+    for id in ids {
+        crate::queue::enqueue(app, "auto_merge", json!({"mr_id": id}), 0).await?;
+    }
+    Ok(())
+}
+
+/// The `auto_merge` job: merges with the stored options, rechecking permissions and conditions.
+pub async fn auto_merge_job(app: &App, payload: &Value) -> Result<(), String> {
+    let mr_id = payload["mr_id"].as_i64().unwrap_or(0);
+    let mr: Option<MrRow> = sqlx::query_as("SELECT * FROM merge_requests WHERE id = ? AND merge_when_pipeline_succeeds = 1 AND state = 'opened'")
+        .bind(mr_id)
+        .fetch_optional(&app.db)
+        .await
+        .map_err(|e| e.to_string())?;
+    let Some(mr) = mr else { return Ok(()) };
+    let project = crate::events::load_project(app, mr.project_id)
+        .await
+        .map_err(|e| format!("{:?}", e.body))?
+        .ok_or("project gone")?;
+    let user = match mr.merge_user_id {
+        Some(u) => crate::auth::user_by_id(app, u)
+            .await
+            .map_err(|e| format!("{:?}", e.body))?,
+        None => None,
+    };
+    let Some(user) = user.filter(|u| u.active()) else {
+        return cancel_auto_merge(
+            app,
+            &project,
+            mr.id,
+            None,
+            "the user who set it is no longer active",
+        )
+        .await
+        .map_err(|e| format!("{:?}", e.body));
+    };
+    let auth = Auth {
+        user: Some(user.clone()),
+        via: crate::auth::Via::Session,
+    };
+    let opts: serde_json::Map<String, Value> = mr
+        .merge_params
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
+    if let Err(e) = merge_mr(
+        app,
+        &auth,
+        &mr.project_id.to_string(),
+        mr.iid,
+        &Params::from_map(opts),
+    )
+    .await
+    {
+        let why = e.body["message"]
+            .as_str()
+            .or(e.body["error"].as_str())
+            .unwrap_or("the merge failed")
+            .to_string();
+        cancel_auto_merge(
+            app,
+            &project,
+            mr.id,
+            Some(&user),
+            &format!("it could not merge: {why}"),
+        )
+        .await
+        .map_err(|e| format!("{:?}", e.body))?;
+    }
+    Ok(())
+}
+
+/// MR pipeline (source `merge_request_event` on `refs/merge-requests/<iid>/head`), created only
+/// if some job accepts it in its `rules` (E3.4).
+pub async fn mr_pipeline(
+    app: &App,
+    project: &Project,
+    mr: &MrRow,
+    user: Option<&User>,
+) -> ApiResult<Option<i64>> {
+    let Some(head) = mr.head_sha.clone() else {
+        return Ok(None);
+    };
+    let base = match refs_of(app, project.id, mr).await? {
+        Some((b, _, _)) => b,
+        None => String::new(),
+    };
+    let vars = [
+        ("CI_MERGE_REQUEST_IID", mr.iid.to_string()),
+        (
+            "CI_MERGE_REQUEST_SOURCE_BRANCH_NAME",
+            mr.source_branch.clone(),
+        ),
+        (
+            "CI_MERGE_REQUEST_TARGET_BRANCH_NAME",
+            mr.target_branch.clone(),
+        ),
+        ("CI_MERGE_REQUEST_TITLE", mr.title.clone()),
+        ("CI_MERGE_REQUEST_PROJECT_ID", project.id.to_string()),
+        ("CI_MERGE_REQUEST_DIFF_BASE_SHA", base),
+        ("CI_COMMIT_REF_NAME", mr.source_branch.clone()),
+    ]
+    .into_iter()
+    .map(|(k, v)| (k.to_string(), v, "env_var".to_string()))
+    .collect();
+    if source_project_id(mr) != project.id {
+        // MRs from forks run their pipelines in the fork (E4.3), on the source branch.
+        let Some(fork) = crate::events::load_project(app, source_project_id(mr)).await? else {
+            return Ok(None);
+        };
+        return crate::ci::pipeline::create(
+            app,
+            &fork,
+            &mr.source_branch,
+            false,
+            &head,
+            "",
+            "merge_request_event",
+            user,
+            vars,
+        )
+        .await;
+    }
+    crate::ci::pipeline::create(
+        app,
+        project,
+        &format!("refs/merge-requests/{}/head", mr.iid),
+        false,
+        &head,
+        "",
+        "merge_request_event",
+        user,
+        vars,
+    )
+    .await
+}
+
+/// `POST MR/pipelines`: runs an MR pipeline now.
+async fn create_mr_pipeline(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, iid)): Path<(String, i64)>,
+) -> ApiResult<Response> {
+    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    ctx.require(DEVELOPER)?;
+    let user = ctx.user()?.clone();
+    let mr = load(&app, &ctx, iid).await?;
+    let pid = mr_pipeline(&app, &ctx.project, &mr, Some(&user))
+        .await?
+        .ok_or_else(|| ApiError::bad_request("No jobs accept merge request pipelines (rules with CI_PIPELINE_SOURCE == \"merge_request_event\")"))?;
+    let pl = crate::ci::pipeline::pipeline(&app, pid)
+        .await?
+        .ok_or_else(|| ApiError::internal("pipeline vanished"))?;
+    Ok(created(crate::ci::pipeline::pipeline_basic(
+        &app,
+        &ctx.project,
+        &pl,
+    )))
+}
+
+/// `POST MR/cancel_merge_when_pipeline_succeeds`.
+async fn cancel_mwps(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, iid)): Path<(String, i64)>,
+) -> ApiResult<Response> {
+    let ctx = perm::project_ctx(&app, &auth, &id).await?;
+    ctx.require_code()?;
+    let user = ctx.user()?.clone();
+    let mr = load(&app, &ctx, iid).await?;
+    if !mr.merge_when_pipeline_succeeds {
+        return Err(ApiError::method_not_allowed(
+            "405 Method Not Allowed".to_string(),
+        ));
+    }
+    if !can_merge_target(&app, &ctx, &mr.target_branch).await? && mr.merge_user_id != Some(user.id)
+    {
+        return Err(ApiError::forbidden());
+    }
+    sqlx::query("UPDATE merge_requests SET merge_when_pipeline_succeeds = 0, merge_user_id = NULL, merge_params = NULL WHERE id = ?")
+        .bind(mr.id)
+        .execute(&app.db)
+        .await?;
+    system_note(
+        &app,
+        ctx.id(),
+        "MergeRequest",
+        mr.id,
+        user.id,
+        "canceled the automatic merge",
+    )
+    .await?;
+    Ok(created(mr_json(&app, &ctx, iid, true).await?))
 }
 
 /// After new commits on an MR, re-anchor diff notes whose line still exists; the rest stay on

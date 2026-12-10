@@ -88,19 +88,27 @@ async fn bootstrap_admin(app: &App) -> Result<(), String> {
 }
 
 pub fn router(app: AppState) -> Router {
-    Router::new()
+    let inner = Router::new()
         .route("/-/health", get(|| async { "OK" }))
         .merge(crate::auth::routes::router())
         .merge(crate::avatars::router())
         .merge(crate::internal::router())
         .merge(crate::git::http::router())
+        .merge(crate::git::lfs::router())
+        .merge(crate::registry::router())
         .merge(crate::ci::runner::router())
         .merge(crate::api::router())
         .merge(crate::mcp::router())
         .route("/api/v4/{*rest}", any(crate::api::not_found))
         .fallback(crate::web::fallback)
         .layer(axum::middleware::from_fn(crate::web::security_headers))
-        .with_state(app)
+        .with_state(app);
+    // Git paths of projects in subgroups are rewritten before routing (E6.1).
+    Router::new().fallback_service(
+        tower::ServiceBuilder::new()
+            .map_request(crate::git::http::nested_path)
+            .service(inner),
+    )
 }
 
 pub async fn serve(cfg: Config) -> Result<(), String> {

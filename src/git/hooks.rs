@@ -17,6 +17,8 @@ pub struct PushCtx {
     pub project_id: i64,
     pub user_id: i64,
     pub access: i64,
+    /// A push to the project's wiki repository: no protected branches, no project events.
+    pub wiki: bool,
 }
 
 static PUSHES: Mutex<Option<TtlMap<String, PushCtx>>> = Mutex::new(None);
@@ -26,7 +28,7 @@ fn pushes<R>(f: impl FnOnce(&TtlMap<String, PushCtx>) -> R) -> R {
     f(g.get_or_insert_with(TtlMap::default))
 }
 
-pub fn register_push(_app: &App, project_id: i64, user_id: i64, access: i64) -> String {
+pub fn register_push(_app: &App, project_id: i64, user_id: i64, access: i64, wiki: bool) -> String {
     let token = crate::crypto::b64url(&crate::crypto::random_bytes::<24>());
     pushes(|m| {
         m.insert(
@@ -35,6 +37,7 @@ pub fn register_push(_app: &App, project_id: i64, user_id: i64, access: i64) -> 
                 project_id,
                 user_id,
                 access,
+                wiki,
             },
             Duration::from_secs(3600),
         )
@@ -219,6 +222,15 @@ async fn handle(app: &AppState, req: HookRequest) -> HookResponse {
         };
     };
     match req.hook.as_str() {
+        "pre-receive" | "post-receive" if ctx.wiki => {
+            if req.hook == "post-receive" {
+                forget(&req.token);
+            }
+            HookResponse {
+                ok: true,
+                message: String::new(),
+            }
+        }
         "pre-receive" => match pre_receive(app, &ctx, &req.updates).await {
             Ok(()) => HookResponse {
                 ok: true,
@@ -268,13 +280,14 @@ pub struct ProtectedBranch {
     pub push_access_level: i64,
     pub merge_access_level: i64,
     pub allow_force_push: bool,
+    pub code_owner_approval_required: bool,
 }
 
 pub async fn protected_branches(
     app: &App,
     project_id: i64,
 ) -> Result<Vec<ProtectedBranch>, sqlx::Error> {
-    sqlx::query_as("SELECT id, name, push_access_level, merge_access_level, allow_force_push FROM protected_branches WHERE project_id = ?")
+    sqlx::query_as("SELECT id, name, push_access_level, merge_access_level, allow_force_push, code_owner_approval_required FROM protected_branches WHERE project_id = ?")
         .bind(project_id)
         .fetch_all(&app.db)
         .await

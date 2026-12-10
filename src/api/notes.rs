@@ -1,7 +1,7 @@
 //! Notes (comments) on issues and merge requests, MR discussions, system notes.
 
 use axum::extract::{Path, State};
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use serde_json::{Value, json};
@@ -36,6 +36,11 @@ pub fn router() -> Router<AppState> {
         )
         .route(&format!("{m}/discussions/{{did}}"), put(mr_resolve))
         .route(&format!("{m}/discussions/{{did}}/notes"), post(mr_reply))
+        .route(
+            &format!("{i}/discussions"),
+            get(issue_discussions).post(issue_new_discussion),
+        )
+        .route(&format!("{i}/discussions/{{did}}/notes"), post(issue_reply))
 }
 
 #[derive(sqlx::FromRow, Clone)]
@@ -76,8 +81,39 @@ pub async fn insert_note(
     discussion: Option<(&str, bool)>,
     system: bool,
 ) -> ApiResult<i64> {
-    let now = db::now();
     let mut tx = app.db.begin().await?;
+    let id = insert_note_tx(
+        &mut tx,
+        project_id,
+        noteable_type,
+        noteable_id,
+        commit_sha,
+        author_id,
+        body,
+        position,
+        discussion,
+        system,
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// `insert_note` inside the caller's transaction.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_note_tx(
+    tx: &mut sqlx::SqliteConnection,
+    project_id: i64,
+    noteable_type: &str,
+    noteable_id: Option<i64>,
+    commit_sha: Option<&str>,
+    author_id: i64,
+    body: &str,
+    position: Option<Value>,
+    discussion: Option<(&str, bool)>,
+    system: bool,
+) -> ApiResult<i64> {
+    let now = db::now();
     let (did, resolvable) = match discussion {
         Some((d, r)) => (d.to_string(), r),
         None => {
@@ -126,8 +162,30 @@ pub async fn insert_note(
         .execute(&mut *tx)
         .await?;
     }
-    tx.commit().await?;
     Ok(id)
+}
+
+pub async fn system_note_tx(
+    tx: &mut sqlx::SqliteConnection,
+    project_id: i64,
+    noteable_type: &str,
+    noteable_id: i64,
+    author_id: i64,
+    body: &str,
+) -> ApiResult<i64> {
+    insert_note_tx(
+        tx,
+        project_id,
+        noteable_type,
+        Some(noteable_id),
+        None,
+        author_id,
+        body,
+        None,
+        None,
+        true,
+    )
+    .await
 }
 
 pub async fn system_note(
@@ -183,7 +241,7 @@ pub fn note_entity(
 }
 
 /// Target of a notes route: (ctx, noteable type, noteable id, iid).
-async fn target(
+pub(super) async fn target(
     app: &App,
     auth: &Auth,
     id: &str,
@@ -239,7 +297,7 @@ async fn list_notes(
     let (col, dir) = p.order(
         &[("created_at", "created_at"), ("updated_at", "updated_at")],
         "created_at",
-    );
+    )?;
     let rows: Vec<NoteRow> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
         "SELECT * FROM notes WHERE noteable_type = ? AND noteable_id = ? ORDER BY {col} {dir}, id {dir} LIMIT ? OFFSET ?"
     )))
@@ -274,6 +332,7 @@ async fn list_notes(
             individual(app, &n.discussion_id).await?,
         ));
     }
+    super::review::attach(app, &mut items).await?;
     Ok(paginated(
         &app.cfg.external_url,
         p,
@@ -302,16 +361,49 @@ async fn note_json(app: &App, n: &NoteRow, iid: i64) -> ApiResult<Value> {
             .collect::<Vec<_>>(),
     )
     .await?;
-    Ok(note_entity(
+    let mut v = note_entity(
         app,
         n,
         &users,
         Some(iid),
         individual(app, &n.discussion_id).await?,
-    ))
+    );
+    super::review::attach(app, std::slice::from_mut(&mut v)).await?;
+    Ok(v)
 }
 
-async fn locked(app: &App, kind: &str, nid: i64) -> ApiResult<bool> {
+/// Quick actions of a comment: (text left, commands), as the comment's author (E1.9).
+async fn quick_split(
+    app: &App,
+    ctx: &ProjectCtx,
+    kind: &str,
+    nid: i64,
+    body: &str,
+) -> ApiResult<(String, Vec<(String, String)>)> {
+    let table = if kind == "Issue" {
+        "issues"
+    } else {
+        "merge_requests"
+    };
+    let author: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT author_id FROM {table} WHERE id = ?"
+    )))
+    .bind(nid)
+    .fetch_one(&app.db)
+    .await?;
+    Ok(super::quick::extract(body, kind, ctx, author))
+}
+
+/// A comment made only of commands: no note, `202` with what the commands did (GitLab behaviour).
+fn commands_only(changes: Value, summary: Vec<String>) -> Response {
+    (
+        axum::http::StatusCode::ACCEPTED,
+        Json(json!({"commands_changes": changes, "summary": summary})),
+    )
+        .into_response()
+}
+
+pub(super) async fn locked(app: &App, kind: &str, nid: i64) -> ApiResult<bool> {
     let table = if kind == "Issue" {
         "issues"
     } else {
@@ -335,13 +427,26 @@ async fn after_comment(
     user: &User,
     body: &str,
 ) -> ApiResult<()> {
-    super::mention_todos(app, &ctx.project, user.id, kind, nid, body, Some(note_id)).await?;
     super::resolve_todos(app, user.id, kind, nid).await?;
+    super::mention_todos(
+        app,
+        &ctx.project,
+        user.id,
+        kind,
+        nid,
+        "",
+        body,
+        Some(note_id),
+    )
+    .await?;
+    if kind == "MergeRequest" {
+        super::review::save(app, ctx.id(), note_id).await?;
+    }
     crate::webhooks::note_event(app, &ctx.project, note_id, user).await
 }
 
 async fn add_note(
-    app: &App,
+    app: &AppState,
     auth: &Auth,
     id: &str,
     iid: i64,
@@ -362,7 +467,11 @@ async fn add_note(
     if p.has("merge_request_diff_head_sha") {
         // accepted and ignored by GitLab for non-quick-action notes; nothing to do
     }
-    let body = p.req("body")?;
+    let (body, cmds) = quick_split(app, &ctx, kind, nid, &p.req("body")?).await?;
+    if !cmds.is_empty() && body.trim().is_empty() {
+        let (changes, summary) = super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        return Ok(commands_only(changes, summary));
+    }
     let note_id = insert_note(
         app,
         ctx.id(),
@@ -378,7 +487,13 @@ async fn add_note(
     .await?;
     after_comment(app, &ctx, kind, nid, note_id, &user, &body).await?;
     let n = load_note(app, nid, kind, note_id).await?;
-    Ok(created(note_json(app, &n, iid).await?))
+    let mut v = note_json(app, &n, iid).await?;
+    if !cmds.is_empty() {
+        v["commands_changes"] = super::quick::apply(app, auth, &ctx, kind, iid, &cmds)
+            .await?
+            .0;
+    }
+    Ok(created(v))
 }
 
 async fn get_note(
@@ -410,12 +525,27 @@ async fn edit_note(
         return Err(ApiError::forbidden());
     }
     if let Some(body) = p.str("body") {
+        if body.trim().is_empty() {
+            return Err(ApiError::param("body is empty"));
+        }
         sqlx::query("UPDATE notes SET body = ?, updated_at = ? WHERE id = ?")
             .bind(&body)
             .bind(db::now())
             .bind(n.id)
             .execute(&app.db)
             .await?;
+        // Editing a comment notifies only the users it newly mentions (C04).
+        super::mention_todos(
+            app,
+            &ctx.project,
+            user.id,
+            kind,
+            nid,
+            &n.body,
+            &body,
+            Some(n.id),
+        )
+        .await?;
     }
     if let Some(r) = p.bool("resolved")? {
         set_resolved(app, &ctx, &n.discussion_id, r, &user).await?;
@@ -547,9 +677,13 @@ pub async fn discussion_json(app: &App, did: &str, iid: i64) -> ApiResult<Value>
     .await?;
     let resolvable = notes.iter().any(|n| n.resolvable);
     let resolved = resolvable && notes.iter().filter(|n| n.resolvable).all(|n| n.resolved);
+    let mut list: Vec<Value> = notes
+        .iter()
+        .map(|n| note_entity(app, n, &users, Some(iid), ind))
+        .collect();
+    super::review::attach(app, &mut list).await?;
     Ok(json!({
-        "id": did, "individual_note": ind, "resolvable": resolvable, "resolved": resolved,
-        "notes": notes.iter().map(|n| note_entity(app, n, &users, Some(iid), ind)).collect::<Vec<_>>(),
+        "id": did, "individual_note": ind, "resolvable": resolvable, "resolved": resolved, "notes": list,
     }))
 }
 
@@ -559,7 +693,27 @@ async fn mr_discussions(
     Path((id, iid)): Path<(String, i64)>,
     p: Params,
 ) -> ApiResult<Response> {
-    let (_ctx, nid) = target(&app, &auth, &id, iid, "MergeRequest").await?;
+    list_discussions(&app, &auth, &id, iid, "MergeRequest", &p).await
+}
+
+async fn issue_discussions(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, iid)): Path<(String, i64)>,
+    p: Params,
+) -> ApiResult<Response> {
+    list_discussions(&app, &auth, &id, iid, "Issue", &p).await
+}
+
+async fn list_discussions(
+    app: &App,
+    auth: &Auth,
+    id: &str,
+    iid: i64,
+    kind: &str,
+    p: &Params,
+) -> ApiResult<Response> {
+    let (_ctx, nid) = target(app, auth, id, iid, kind).await?;
     let page = p.page()?;
     // gitrs extension: `unresolved_only` keeps discussions with an unresolved resolvable note.
     let only = if p.flag("unresolved_only")? {
@@ -568,26 +722,28 @@ async fn mr_discussions(
         ""
     };
     let ids: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT d.id FROM discussions d WHERE d.noteable_type = 'MergeRequest' AND d.noteable_id = ?{only} ORDER BY d.created_at, d.rowid LIMIT ? OFFSET ?",
+        "SELECT d.id FROM discussions d WHERE d.noteable_type = ? AND d.noteable_id = ?{only} ORDER BY d.created_at, d.rowid LIMIT ? OFFSET ?",
     )))
+    .bind(kind)
     .bind(nid)
     .bind(page.limit())
     .bind(page.offset())
     .fetch_all(&app.db)
     .await?;
     let (total,): (i64,) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT COUNT(*) FROM discussions d WHERE d.noteable_type = 'MergeRequest' AND d.noteable_id = ?{only}",
+        "SELECT COUNT(*) FROM discussions d WHERE d.noteable_type = ? AND d.noteable_id = ?{only}",
     )))
+    .bind(kind)
     .bind(nid)
     .fetch_one(&app.db)
     .await?;
     let mut items = vec![];
     for d in &ids {
-        items.push(discussion_json(&app, d, iid).await?);
+        items.push(discussion_json(app, d, iid).await?);
     }
     Ok(paginated(
         &app.cfg.external_url,
-        &p,
+        p,
         page,
         items,
         Some(total),
@@ -646,54 +802,89 @@ async fn mr_new_discussion(
     Path((id, iid)): Path<(String, i64)>,
     p: Params,
 ) -> ApiResult<Response> {
-    let (ctx, nid) = target(&app, &auth, &id, iid, "MergeRequest").await?;
+    new_discussion(&app, &auth, &id, iid, "MergeRequest", &p).await
+}
+
+async fn issue_new_discussion(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, iid)): Path<(String, i64)>,
+    p: Params,
+) -> ApiResult<Response> {
+    new_discussion(&app, &auth, &id, iid, "Issue", &p).await
+}
+
+/// A threaded discussion. Issue threads are not resolvable; MR threads are.
+async fn new_discussion(
+    app: &AppState,
+    auth: &Auth,
+    id: &str,
+    iid: i64,
+    kind: &str,
+    p: &Params,
+) -> ApiResult<Response> {
+    let (ctx, nid) = target(app, auth, id, iid, kind).await?;
     ctx.require_participate()?;
     let user = ctx.user()?.clone();
-    if locked(&app, "MergeRequest", nid).await? && !ctx.is_reporter() {
+    if locked(app, kind, nid).await? && !ctx.is_reporter() {
         return Err(ApiError::forbidden_msg("This discussion is locked"));
     }
-    let body = p.req("body")?;
+    let (body, cmds) = quick_split(app, &ctx, kind, nid, &p.req("body")?).await?;
+    if !cmds.is_empty() && body.trim().is_empty() {
+        let (changes, summary) = super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        return Ok(commands_only(changes, summary));
+    }
     if p.has("commit_id") {
         return Err(ApiError::bad_request(
             "commit discussions on merge requests are not supported by gitrs",
         ));
     }
     let position = match p.value("position") {
-        Some(pos) => Some(validate_position(&app, &ctx, nid, pos).await?),
+        Some(_) if kind == "Issue" => {
+            return Err(ApiError::bad_request("issue discussions have no position"));
+        }
+        Some(pos) => Some(validate_position(app, &ctx, nid, pos).await?),
         None => None,
     };
     let did = new_discussion_id();
     let now = db::now();
-    sqlx::query("INSERT INTO discussions (id, project_id, noteable_type, noteable_id, individual_note, created_at) VALUES (?,?,'MergeRequest',?,0,?)")
+    sqlx::query("INSERT INTO discussions (id, project_id, noteable_type, noteable_id, individual_note, created_at) VALUES (?,?,?,?,0,?)")
         .bind(&did)
         .bind(ctx.id())
+        .bind(kind)
         .bind(nid)
         .bind(&now)
         .execute(&app.db)
         .await?;
     let note_id = insert_note(
-        &app,
+        app,
         ctx.id(),
-        "MergeRequest",
+        kind,
         Some(nid),
         None,
         user.id,
         &body,
         position,
-        Some((&did, true)),
+        Some((&did, kind == "MergeRequest")),
         false,
     )
     .await?;
-    after_comment(&app, &ctx, "MergeRequest", nid, note_id, &user, &body).await?;
-    Ok(created(discussion_json(&app, &did, iid).await?))
+    after_comment(app, &ctx, kind, nid, note_id, &user, &body).await?;
+    if !cmds.is_empty() {
+        super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+    }
+    Ok(created(discussion_json(app, &did, iid).await?))
 }
 
-async fn discussion_of(app: &App, nid: i64, did: &str) -> ApiResult<()> {
-    let ok: Option<(String,)> = sqlx::query_as("SELECT id FROM discussions WHERE id = ? AND noteable_type = 'MergeRequest' AND noteable_id = ?")
-        .bind(did)
-        .bind(nid)
-        .fetch_optional(&app.db)
-        .await?;
+async fn discussion_of(app: &App, kind: &str, nid: i64, did: &str) -> ApiResult<()> {
+    let ok: Option<(String,)> = sqlx::query_as(
+        "SELECT id FROM discussions WHERE id = ? AND noteable_type = ? AND noteable_id = ?",
+    )
+    .bind(did)
+    .bind(kind)
+    .bind(nid)
+    .fetch_optional(&app.db)
+    .await?;
     ok.map(|_| ())
         .ok_or_else(|| ApiError::not_found("Discussion"))
 }
@@ -734,7 +925,7 @@ async fn mr_resolve(
 ) -> ApiResult<Json<Value>> {
     let (ctx, nid) = target(&app, &auth, &id, iid, "MergeRequest").await?;
     let user = ctx.user()?.clone();
-    discussion_of(&app, nid, &did).await?;
+    discussion_of(&app, "MergeRequest", nid, &did).await?;
     let resolved = p
         .bool("resolved")?
         .ok_or_else(|| ApiError::param("resolved is missing"))?;
@@ -748,14 +939,40 @@ async fn mr_reply(
     Path((id, iid, did)): Path<(String, i64, String)>,
     p: Params,
 ) -> ApiResult<Response> {
-    let (ctx, nid) = target(&app, &auth, &id, iid, "MergeRequest").await?;
+    reply(&app, &auth, &id, iid, "MergeRequest", &did, &p).await
+}
+
+async fn issue_reply(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path((id, iid, did)): Path<(String, i64, String)>,
+    p: Params,
+) -> ApiResult<Response> {
+    reply(&app, &auth, &id, iid, "Issue", &did, &p).await
+}
+
+async fn reply(
+    app: &AppState,
+    auth: &Auth,
+    id: &str,
+    iid: i64,
+    kind: &str,
+    did: &str,
+    p: &Params,
+) -> ApiResult<Response> {
+    let (ctx, nid) = target(app, auth, id, iid, kind).await?;
     ctx.require_participate()?;
     let user = ctx.user()?.clone();
-    discussion_of(&app, nid, &did).await?;
-    if locked(&app, "MergeRequest", nid).await? && !ctx.is_reporter() {
+    discussion_of(app, kind, nid, did).await?;
+    let did = did.to_string();
+    if locked(app, kind, nid).await? && !ctx.is_reporter() {
         return Err(ApiError::forbidden_msg("This discussion is locked"));
     }
-    let body = p.req("body")?;
+    let (body, cmds) = quick_split(app, &ctx, kind, nid, &p.req("body")?).await?;
+    if !cmds.is_empty() && body.trim().is_empty() {
+        let (changes, summary) = super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        return Ok(commands_only(changes, summary));
+    }
     let first: NoteRow =
         sqlx::query_as("SELECT * FROM notes WHERE discussion_id = ? ORDER BY id LIMIT 1")
             .bind(&did)
@@ -769,8 +986,9 @@ async fn mr_reply(
         .bind(&did)
         .execute(&app.db)
         .await?;
-    sqlx::query("UPDATE notes SET resolvable = 1 WHERE discussion_id = ?")
+    sqlx::query("UPDATE notes SET resolvable = ?2 WHERE discussion_id = ?1")
         .bind(&did)
+        .bind(kind == "MergeRequest")
         .execute(&app.db)
         .await?;
     let position = first
@@ -778,22 +996,28 @@ async fn mr_reply(
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok());
     let note_id = insert_note(
-        &app,
+        app,
         ctx.id(),
-        "MergeRequest",
+        kind,
         Some(nid),
         None,
         user.id,
         &body,
         position,
-        Some((&did, true)),
+        Some((&did, kind == "MergeRequest")),
         false,
     )
     .await?;
-    if let Some(r) = p.bool("resolved")? {
-        set_resolved(&app, &ctx, &did, r, &user).await?;
+    if let Some(r) = p.bool("resolved")?.filter(|_| kind == "MergeRequest") {
+        set_resolved(app, &ctx, &did, r, &user).await?;
     }
-    after_comment(&app, &ctx, "MergeRequest", nid, note_id, &user, &body).await?;
-    let n = load_note(&app, nid, "MergeRequest", note_id).await?;
-    Ok(created(note_json(&app, &n, iid).await?))
+    after_comment(app, &ctx, kind, nid, note_id, &user, &body).await?;
+    let n = load_note(app, nid, kind, note_id).await?;
+    let mut v = note_json(app, &n, iid).await?;
+    if !cmds.is_empty() {
+        v["commands_changes"] = super::quick::apply(app, auth, &ctx, kind, iid, &cmds)
+            .await?
+            .0;
+    }
+    Ok(created(v))
 }

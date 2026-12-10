@@ -27,6 +27,7 @@
         <div v-if="item.duration" class="gl-flex gl-items-center gl-gap-1"><gl-icon name="timer" :size="12" /> {{ formatDuration(item.duration) }}</div>
         <div v-if="item.finished_at" class="gl-flex gl-items-center gl-gap-1 gl-text-subtle"><gl-icon name="calendar" :size="12" /> <time-ago :date="item.finished_at" /></div>
       </template>
+      <template #cell(coverage)="{ item }">{{ item.coverage !== null && item.coverage !== undefined ? `${item.coverage}%` : '' }}</template>
       <template #cell(actions)="{ item }">
         <job-actions :project="project" :job="item" @done="load" @error="error = $event" />
       </template>
@@ -64,6 +65,7 @@ export default {
       { key: 'pipeline', label: 'Pipeline' },
       { key: 'stage', label: 'Stage' },
       { key: 'time', label: 'Duration' },
+      { key: 'coverage', label: 'Coverage' },
       { key: 'actions', label: '', tdClass: 'gl-text-right' },
     ],
   }),

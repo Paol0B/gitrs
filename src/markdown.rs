@@ -1,5 +1,6 @@
-//! GitLab Flavored Markdown subset: comrak GFM with raw HTML disabled, plus `#iid`, `!iid` and
-//! `@user` references turned into links (as AST nodes, so no HTML injection is possible).
+//! GitLab Flavored Markdown subset: comrak GFM with raw HTML disabled, plus `#iid`, `!iid`,
+//! `~label`, `%milestone` and `@user` references turned into links (as AST nodes, so no HTML
+//! injection is possible).
 
 use comrak::nodes::{AstNode, NodeLink, NodeValue};
 use comrak::{Arena, Options, format_html, parse_document};
@@ -13,6 +14,7 @@ fn options() -> Options<'static> {
     o.extension.autolink = true;
     o.extension.tasklist = true;
     o.extension.footnotes = true;
+    o.extension.shortcodes = true;
     o.render.r#unsafe = false;
     o.render.escape = false;
     o.render.tasklist_classes = true;
@@ -92,14 +94,57 @@ fn split_refs(s: &str, base: Option<&str>) -> Vec<Piece> {
                 continue;
             }
         }
+        // `~label`, `~"label name"`, `%milestone`, `%"milestone name"`: links to the filtered issue
+        // list (shortcut: linked whether or not the label exists, unlike GitLab; needs a DB lookup).
+        if let Some(base) = base.filter(|_| prev_ok && (c == '~' || c == '%')) {
+            let (name, end) = if chars.get(i + 1) == Some(&'"') {
+                match chars[i + 2..].iter().position(|&x| x == '"') {
+                    Some(n) if n > 0 => (
+                        chars[i + 2..i + 2 + n].iter().collect::<String>(),
+                        i + 3 + n,
+                    ),
+                    _ => (String::new(), i),
+                }
+            } else if chars.get(i + 1).is_some_and(|x| x.is_alphabetic()) {
+                let mut j = i + 1;
+                while j < chars.len()
+                    && (chars[j].is_alphanumeric()
+                        || matches!(chars[j], '_' | '-' | '.' | '?' | '&')
+                        || (c == '~' && chars[j] == ':' && chars.get(j + 1) == Some(&':')))
+                {
+                    j += if chars[j] == ':' { 2 } else { 1 };
+                }
+                while j > i + 1 && matches!(chars[j - 1], '.' | '?' | '&') {
+                    j -= 1;
+                }
+                (chars[i + 1..j].iter().collect(), j)
+            } else {
+                (String::new(), i)
+            };
+            if !name.is_empty() {
+                let key = if c == '~' { "labels" } else { "milestone" };
+                let enc = percent_encoding::utf8_percent_encode(
+                    &name,
+                    percent_encoding::NON_ALPHANUMERIC,
+                );
+                out.push(Piece::Text(std::mem::take(&mut buf)));
+                out.push(Piece::Link(
+                    format!("{base}/-/issues?{key}={enc}"),
+                    chars[i..end].iter().collect(),
+                ));
+                i = end;
+                continue;
+            }
+        }
         if prev_ok && c == '@' {
             let mut j = i + 1;
+            // `@group/subgroup` too: the SPA resolves the path to a user or a group (E6.1).
             while j < chars.len()
-                && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-' | '.'))
+                && (chars[j].is_ascii_alphanumeric() || matches!(chars[j], '_' | '-' | '.' | '/'))
             {
                 j += 1;
             }
-            while j > i + 1 && matches!(chars[j - 1], '.' | '-') {
+            while j > i + 1 && matches!(chars[j - 1], '.' | '-' | '/') {
                 j -= 1;
             }
             if j > i + 1 {
@@ -141,6 +186,47 @@ fn linkify<'a>(arena: &'a Arena<'a>, node: &'a AstNode<'a>, base: Option<&str>) 
         node.insert_before(new);
     }
     node.detach();
+}
+
+/// Task list items in document order: (checked, byte offset of the box's symbol, item text).
+pub fn tasks(text: &str) -> Vec<(bool, usize, String)> {
+    let arena = Arena::new();
+    let root = parse_document(&arena, text, &options());
+    let starts: Vec<usize> = std::iter::once(0)
+        .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+        .collect();
+    let mut out = vec![];
+    for node in root.descendants() {
+        if let NodeValue::TaskItem(t) = &node.data.borrow().value {
+            let pos = t.symbol_sourcepos.start;
+            let Some(off) = starts
+                .get(pos.line.saturating_sub(1))
+                .map(|s| s + pos.column.saturating_sub(1))
+            else {
+                continue;
+            };
+            let line_end = text[off..].find('\n').map_or(text.len(), |e| off + e);
+            let label = text[off..line_end]
+                .split_once(']')
+                .map_or("", |(_, r)| r)
+                .trim()
+                .to_string();
+            out.push((t.symbol.is_some(), off, label));
+        }
+    }
+    out
+}
+
+/// Sets the `index`-th task box of `text` to `checked`. None if there is no such box; the text
+/// unchanged if the box already has that state (so concurrent clicks do not undo each other).
+pub fn set_task(text: &str, index: usize, checked: bool) -> Option<(String, String)> {
+    let (_, off, label) = tasks(text).into_iter().nth(index)?;
+    let cur = text[off..].chars().next()?;
+    let mut s = text.to_string();
+    if (cur != ' ') != checked {
+        s.replace_range(off..off + cur.len_utf8(), if checked { "x" } else { " " });
+    }
+    Some((s, label))
 }
 
 /// `@username` mentions in a text (for todos), excluding code spans/blocks.
@@ -190,7 +276,7 @@ mod tests {
     fn project() -> Project {
         Project {
             id: 1,
-            owner_id: 1,
+            namespace_id: 1,
             path: "proj".into(),
             name: "Proj".into(),
             description: String::new(),
@@ -208,8 +294,19 @@ mod tests {
             updated_at: String::new(),
             last_activity_at: String::new(),
             avatar: None,
+            merge_requests_author_approval: false,
+            reset_approvals_on_push: true,
+            forked_from_id: None,
+            import_status: "none".into(),
+            import_error: None,
+            lfs_enabled: true,
+            shared_runners_enabled: true,
             owner_username: "alice".into(),
             owner_name: "Alice".into(),
+            owner_id: Some(1),
+            namespace_kind: "user".into(),
+            namespace_traversal: "/1/".into(),
+            namespace_full_name: "Alice".into(),
         }
     }
 
@@ -226,6 +323,23 @@ mod tests {
         );
         assert!(h.contains(r#"<a href="/alice/proj/-/merge_requests/3">!3</a>"#));
         assert!(h.contains(r#"<a href="/bob">@bob</a>."#));
+        let h2 = render(
+            r#"added ~"needs review" ~bug ~prio::high. to %"v1.0" and %v2 50% ~/x"#,
+            Some(&p),
+        );
+        assert!(h2.contains(r#"<a href="/alice/proj/-/issues?labels=needs%20review">~&quot;needs review&quot;</a>"#), "{h2}");
+        assert!(h2.contains(r#"<a href="/alice/proj/-/issues?labels=bug">~bug</a>"#));
+        assert!(
+            h2.contains(r#"<a href="/alice/proj/-/issues?labels=prio%3A%3Ahigh">~prio::high</a>."#)
+        );
+        assert!(
+            h2.contains(r#"<a href="/alice/proj/-/issues?milestone=v1%2E0">%&quot;v1.0&quot;</a>"#),
+            "{h2}"
+        );
+        assert!(
+            h2.contains(r#"<a href="/alice/proj/-/issues?milestone=v2">%v2</a> 50% ~/x"#),
+            "{h2}"
+        );
         assert!(!h.contains("<script>"));
         assert!(h.contains("<code>#9</code>"));
         let h = render("![x](/uploads/abc/f.png)", Some(&p));
@@ -234,6 +348,25 @@ mod tests {
             mentions("hi @bob and @carol. `@nobody`"),
             vec!["bob", "carol"]
         );
+        let t = "- [ ] one\n- [x] two\n\n```\n- [ ] not a task\n```\n1. [ ] three";
+        assert_eq!(
+            tasks(t)
+                .iter()
+                .map(|x| (x.0, x.2.as_str()))
+                .collect::<Vec<_>>(),
+            [(false, "one"), (true, "two"), (false, "three")]
+        );
+        assert_eq!(
+            set_task(t, 2, true).unwrap().0,
+            t.replace("1. [ ]", "1. [x]")
+        );
+        assert_eq!(set_task(t, 1, true).unwrap().0, t);
+        assert_eq!(
+            set_task(t, 1, false).unwrap(),
+            (t.replace("[x]", "[ ]"), "two".to_string())
+        );
+        assert!(set_task(t, 3, true).is_none());
+        assert!(render(":thumbsup: ok", None).contains("👍"));
         assert_eq!(
             closing_issue_refs("Closes #1, #2 and fixes #3"),
             vec![1, 2, 3]

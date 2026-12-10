@@ -19,6 +19,7 @@ mod models;
 mod params;
 mod perm;
 mod queue;
+mod registry;
 mod server;
 mod state;
 mod web;

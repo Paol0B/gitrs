@@ -610,6 +610,41 @@ pub fn diff(
     Ok((files, overflow))
 }
 
+/// Paths that differ between two commits (no rename detection), for `rules:changes`.
+pub fn changed_paths(
+    repo: &gix::Repository,
+    old: ObjectId,
+    new: ObjectId,
+) -> ApiResult<Vec<String>> {
+    let new_tree = repo.find_commit(new).map_err(err)?.tree().map_err(err)?;
+    let old_tree = repo.find_commit(old).map_err(err)?.tree().map_err(err)?;
+    let changes = repo
+        .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), None)
+        .map_err(err)?;
+    use gix::object::tree::diff::ChangeDetached as C;
+    Ok(changes
+        .into_iter()
+        .filter_map(|ch| match ch {
+            C::Addition {
+                location,
+                entry_mode,
+                ..
+            }
+            | C::Deletion {
+                location,
+                entry_mode,
+                ..
+            }
+            | C::Modification {
+                location,
+                entry_mode,
+                ..
+            } => (!entry_mode.is_tree()).then(|| location.to_str_lossy().to_string()),
+            C::Rewrite { location, .. } => Some(location.to_str_lossy().to_string()),
+        })
+        .collect())
+}
+
 /// Unified diff hunks (3 lines of context), GitLab style (no file header lines).
 pub fn unified(a: &str, b: &str) -> (String, usize, usize) {
     use gix::diff::blob::{Algorithm, Diff, InternedInput};

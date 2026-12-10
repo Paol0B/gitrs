@@ -17,7 +17,7 @@
         <gl-form-input id="release-name" v-model="name" :placeholder="tagName" />
       </gl-form-group>
       <gl-form-group label="Release notes">
-        <markdown-editor v-model="description" :project="project" :rows="10" placeholder="Write release notes…" />
+        <markdown-editor v-model="description" :project="project" :rows="10" label="Release notes" placeholder="Write release notes…" />
       </gl-form-group>
       <gl-form-group label="Release assets" description="Links to files: upload a file or point to an external URL.">
         <div v-for="(l, i) in links" :key="i" class="gl-mb-2 gl-flex gl-flex-wrap gl-items-center gl-gap-2">

@@ -45,7 +45,7 @@ export default {
       return this.$route.matched.some((r) => r.meta.bare);
     },
     ctx() {
-      return navContext(this.$route, page.project);
+      return navContext(this.$route, page.project, page.group);
     },
   },
   mounted() {

@@ -6,11 +6,17 @@
       <div class="gl-mb-4 gl-flex gl-flex-wrap gl-items-center gl-gap-3 gl-border-b-1 gl-border-b-solid gl-border-default gl-pb-4">
         <span>Commit <code>{{ commit.short_id }}</code></span>
         <gl-clipboard-button :text="commit.id" title="Copy commit SHA" size="small" category="tertiary" />
-        <span class="gl-text-subtle">authored <time-ago :date="commit.authored_date" /> by {{ commit.author_name }}</span>
+        <signature-badge v-if="signature" :signature="signature" />
+        <span class="gl-text-subtle">authored <time-ago :date="commit.authored_date" /> by <commit-author :commit="commit" /></span>
         <div class="gl-grow"></div>
         <status-badge v-if="commit.last_pipeline" :status="commit.last_pipeline.status" :to="url(`/-/pipelines/${commit.last_pipeline.id}`)" />
+        <template v-if="canPush">
+          <gl-button icon="cherry-pick-commit" @click="pick = 'cherry_pick'">Cherry-pick</gl-button>
+          <gl-button @click="pick = 'revert'">Revert</gl-button>
+        </template>
         <gl-button :to="url(`/-/tree/${commit.id}`)" icon="folder-open">Browse files</gl-button>
       </div>
+      <cherry-pick-modal v-if="pick" :key="pick" :value="true" :project="project" :sha="commit.id" :mode="pick" @input="pick = $event ? pick : null" />
       <h1 class="gl-mb-2 gl-mt-0 gl-text-size-h1">{{ commit.title }}</h1>
       <pre v-if="body" class="gl-mb-4 gl-whitespace-pre-wrap">{{ body }}</pre>
       <p class="gl-text-subtle">
@@ -50,18 +56,22 @@
 <script>
 import { GlAlert, GlButton, GlClipboardButton, GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../../api';
+import CherryPickModal from '../../components/CherryPickModal.vue';
+import CommitAuthor from '../../components/CommitAuthor.vue';
 import DiffFile from '../../components/DiffFile.vue';
 import MarkdownEditor from '../../components/MarkdownEditor.vue';
 import NoteItem from '../../components/NoteItem.vue';
+import SignatureBadge from '../../components/SignatureBadge.vue';
 import StatusBadge from '../../components/StatusBadge.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
+import { signatureQueries } from '../../identity';
 import { accessLevel, ACCESS, canParticipate, projectApi, projectUrl, refUrl } from '../../utils';
 
 export default {
   name: 'ProjectCommit',
-  components: { DiffFile, GlAlert, GlButton, GlClipboardButton, GlLoadingIcon, MarkdownEditor, NoteItem, StatusBadge, TimeAgo },
+  components: { CherryPickModal, CommitAuthor, DiffFile, GlAlert, GlButton, GlClipboardButton, GlLoadingIcon, MarkdownEditor, NoteItem, SignatureBadge, StatusBadge, TimeAgo },
   props: { project: { type: Object, required: true } },
-  data: () => ({ commit: null, diffs: [], comments: [], draft: '', posting: false, error: '', commentError: '' }),
+  data: () => ({ commit: null, signature: null, diffs: [], comments: [], draft: '', posting: false, error: '', commentError: '', pick: null }),
   computed: {
     sha() {
       return this.$route.params.sha;
@@ -71,6 +81,9 @@ export default {
     },
     body() {
       return (this.commit.message || '').split('\n').slice(1).join('\n').trim();
+    },
+    canPush() {
+      return accessLevel(this.project) >= ACCESS.DEVELOPER;
     },
     canComment() {
       return canParticipate(this.project) && (this.project.visibility !== 'private' || accessLevel(this.project) >= ACCESS.REPORTER);
@@ -88,14 +101,25 @@ export default {
     },
     async load() {
       this.commit = null;
+      this.signature = null;
       this.error = '';
       try {
         const [commit, diffs] = await Promise.all([api.get(this.base), api.all(`${this.base}/diff`)]);
         this.diffs = Object.freeze(diffs);
         this.commit = commit;
+        this.loadSignature(commit.id);
         await this.loadComments();
       } catch (e) {
         this.error = e.status === 404 ? 'Commit not found.' : e.message;
+      }
+    },
+    // The batch endpoint (not …/signature) also returns the signer; unsigned commits get no badge.
+    async loadSignature(sha) {
+      try {
+        const found = await api.get(`/-/projects/${this.project.id}/commit_signatures?${signatureQueries([sha])[0]}`);
+        if (this.commit && this.commit.id === sha) this.signature = found[sha] || null;
+      } catch {
+        this.signature = null;
       }
     },
     async loadComments() {
@@ -112,6 +136,7 @@ export default {
           line_type: isOld ? 'old' : 'new',
         });
       }
+      if (!file && (this.posting || !body.trim())) return;
       this.posting = true;
       this.commentError = '';
       try {

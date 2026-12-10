@@ -31,15 +31,9 @@
 
 <script>
 import { GlAvatar, GlBadge, GlDisclosureDropdown, GlIcon } from '@gitlab/ui';
-import { ACCESS_NAMES, avatarSrc, cloneUrl } from '../utils';
+import { ACCESS_NAMES, avatarSrc, cloneUrl, visibilityOf } from '../utils';
 import EmptyState from './EmptyState.vue';
 import TimeAgo from './TimeAgo.vue';
-
-const VISIBILITY = {
-  public: { icon: 'earth', text: 'Public' },
-  internal: { icon: 'shield', text: 'Internal' },
-  private: { icon: 'lock', text: 'Private' },
-};
 
 // GitLab-style project rows: square avatar, bold name + visibility icon, stats and time on the right.
 export default {
@@ -51,7 +45,7 @@ export default {
   },
   methods: {
     avatarSrc,
-    visibility: (p) => VISIBILITY[p.visibility] || VISIBILITY.private,
+    visibility: visibilityOf,
     level: (p) => (p.permissions && p.permissions.project_access && p.permissions.project_access.access_level) || 0,
     role(p) {
       const l = this.level(p);

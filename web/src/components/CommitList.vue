@@ -11,8 +11,9 @@
         >
           <div class="gl-min-w-0 gl-grow">
             <router-link :to="url(`/-/commit/${c.id}`)" class="gl-font-bold gl-text-default">{{ c.title }}</router-link>
+            <signature-badge v-if="signatures[c.id]" :signature="signatures[c.id]" class="gl-ml-2" />
             <div class="gl-text-sm gl-text-subtle">
-              {{ c.author_name }} authored <time-ago :date="c.authored_date" />
+              <commit-author :commit="c" /> authored <time-ago :date="c.authored_date" />
             </div>
           </div>
           <code class="gl-text-sm">{{ c.short_id }}</code>
@@ -26,17 +27,26 @@
 
 <script>
 import { GlButton, GlClipboardButton } from '@gitlab/ui';
+import { api } from '../api';
+import { signatureQueries } from '../identity';
 import { formatDay, projectUrl } from '../utils';
+import CommitAuthor from './CommitAuthor.vue';
+import SignatureBadge from './SignatureBadge.vue';
 import TimeAgo from './TimeAgo.vue';
 
 export default {
   name: 'CommitList',
-  components: { GlButton, GlClipboardButton, TimeAgo },
+  components: { CommitAuthor, GlButton, GlClipboardButton, SignatureBadge, TimeAgo },
   props: {
     commits: { type: Array, required: true },
     project: { type: Object, required: true },
   },
+  data: () => ({ signatures: {}, seq: 0 }),
   computed: {
+    // Some parents pass a new array on every render: refetch only when the commits change.
+    shas() {
+      return this.commits.map((c) => c.id).join(',');
+    },
     days() {
       const out = [];
       this.commits.forEach((c) => {
@@ -47,9 +57,23 @@ export default {
       return out;
     },
   },
+  watch: {
+    shas: { handler: 'loadSignatures', immediate: true },
+  },
   methods: {
     url(s) {
       return projectUrl(this.project, s);
+    },
+    // Unsigned commits are absent from the answer: no badge.
+    async loadSignatures() {
+      const seq = ++this.seq;
+      const found = {};
+      try {
+        for (const q of signatureQueries(this.commits.map((c) => c.id))) Object.assign(found, await api.get(`/-/projects/${this.project.id}/commit_signatures?${q}`));
+      } catch {
+        // Badges are decoration: the list works without them.
+      }
+      if (seq === this.seq) this.signatures = Object.freeze(found);
     },
   },
 };

@@ -30,6 +30,7 @@ pub struct Claims {
     pub preferred_username: Option<String>,
     pub name: Option<String>,
     pub email: Option<String>,
+    pub email_verified: bool,
 }
 
 #[derive(Default)]
@@ -194,6 +195,7 @@ pub async fn finish(
             .and_then(|n| n.get(None))
             .map(|n| n.to_string()),
         email: claims.email().map(|e| e.to_string()),
+        email_verified: claims.email_verified().unwrap_or(false),
     };
     Ok((pending, out))
 }
