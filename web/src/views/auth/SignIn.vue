@@ -71,7 +71,7 @@ import { api } from '../../api';
 import AuthLayout from '../../components/AuthLayout.vue';
 import { LoginError, opaqueLogin, preloadOpaque } from '../../opaque';
 import { loadSession, session } from '../../session';
-import { safeRedirect } from '../../utils';
+import { safeRedirect, signInError } from '../../utils';
 import { credentialToJSON, requestOptions, webauthnSupported } from '../../webauthn';
 
 export default {
@@ -80,13 +80,15 @@ export default {
   data() {
     return {
       session, step: 'password', username: '', password: '', code: '', methods: [], busy: false,
-      error: this.$route.query.error || '', passkeys: webauthnSupported(), abort: null, showPassword: false, forgot: false,
+      error: signInError(this.$route.query.error), passkeys: webauthnSupported(), abort: null, showPassword: false, forgot: false,
     };
   },
   created() {
     document.title = 'Sign in · gitrs';
     preloadOpaque();
     if (session.mfaPending) this.showMfa(session.mfaMethods);
+    // Signed in already: the error is about connecting an account from the settings.
+    else if (session.user && this.error) this.$router.replace({ path: '/-/user_settings/security', query: { error: this.$route.query.error } }).catch(() => {});
     else if (session.user) this.finish();
   },
   mounted() {

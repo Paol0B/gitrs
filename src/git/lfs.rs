@@ -29,7 +29,6 @@ pub fn router() -> Router<AppState> {
         .route("/{ns}/{repo}/info/lfs/objects/verify", post(verify))
         .route("/{ns}/{repo}/gitlab-lfs/objects/{oid}", get(download))
         .route("/{ns}/{repo}/gitlab-lfs/objects/{oid}/{size}", put(upload))
-        .layer(axum::extract::DefaultBodyLimit::disable())
 }
 
 pub fn object_path(app: &App, oid: &str) -> PathBuf {
@@ -72,6 +71,13 @@ async fn auth_lfs(
         ));
     }
     let a = authorize(app, ns, repo, svc, headers, ip).await?;
+    // Objects belong to the project, also when asked for through its wiki.
+    if !a.code {
+        return Err(lfs_error(
+            StatusCode::FORBIDDEN,
+            "You are not allowed to download code from this project",
+        ));
+    }
     let enabled: bool = sqlx::query_scalar("SELECT lfs_enabled FROM projects WHERE id = ?")
         .bind(a.project_id)
         .fetch_one(&app.db)
@@ -156,8 +162,8 @@ async fn batch(
             }
         } else if size as u64 > app.cfg.max_lfs_object_size {
             json!({"oid": oid, "size": size, "error": {"code": 413, "message": "Object is larger than the allowed size"}})
-        } else if have.is_some() || link_existing(&app, a.project_id, &oid, size).await {
-            // Already here (or stored for another project: shared, not uploaded again).
+        } else if have.is_some() || link_existing(&app, &a, &oid, size).await {
+            // Already here (or in another project the caller reads: shared, not uploaded again).
             json!({"oid": oid, "size": size, "authenticated": true})
         } else {
             json!({"oid": oid, "size": size, "authenticated": true, "actions": {
@@ -174,21 +180,37 @@ async fn batch(
         .into_response()
 }
 
-/// Links an object another project already stored (same content, same size).
-async fn link_existing(app: &App, project_id: i64, oid: &str, size: i64) -> bool {
-    let exists: Option<i64> = sqlx::query_scalar("SELECT size FROM lfs_objects WHERE oid = ?")
-        .bind(oid)
-        .fetch_optional(&app.db)
-        .await
-        .ok()
-        .flatten();
+/// Held while an object's file and rows change together, so that the cleanup never takes a file that
+/// is being linked.
+static STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Links an object already stored (same size) for a project whose code the caller reads. For any
+/// other object the caller must upload the content: knowing its hash is not having it.
+async fn link_existing(app: &App, a: &Authorized, oid: &str, size: i64) -> bool {
+    let Some(Ok(Some(user))) = (match a.user_id {
+        Some(id) => Some(crate::auth::user_by_id(app, id).await),
+        None => None,
+    }) else {
+        return false;
+    };
+    let _lock = STORE.lock().await;
+    let exists: Option<i64> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT o.size FROM lfs_objects o WHERE o.oid = ? AND EXISTS (SELECT 1 FROM lfs_objects_projects l \
+         JOIN projects p ON p.id = l.project_id WHERE l.oid = o.oid AND {})",
+        crate::perm::code_filter(Some(&user))
+    )))
+    .bind(oid)
+    .fetch_optional(&app.db)
+    .await
+    .ok()
+    .flatten();
     if exists != Some(size) || !object_path(app, oid).exists() {
         return false;
     }
     sqlx::query(
         "INSERT OR IGNORE INTO lfs_objects_projects (project_id, oid, created_at) VALUES (?,?,?)",
     )
-    .bind(project_id)
+    .bind(a.project_id)
     .bind(oid)
     .bind(db::now())
     .execute(&app.db)
@@ -282,6 +304,7 @@ async fn upload(
         }
         let dest = object_path(&app, &oid);
         tokio::fs::create_dir_all(dest.parent().expect("parent")).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+        let _lock = STORE.lock().await;
         tokio::fs::rename(&tmp, &dest).await.map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
         let now = db::now();
         let db_err = |e: sqlx::Error| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
@@ -352,8 +375,12 @@ pub async fn collect_garbage(app: &App) -> crate::error::ApiResult<()> {
     .fetch_all(&app.db)
     .await?;
     for oid in orphans {
-        let _ = tokio::fs::remove_file(object_path(app, &oid)).await;
-        sqlx::query("DELETE FROM lfs_objects WHERE oid = ? AND oid NOT IN (SELECT oid FROM lfs_objects_projects)").bind(&oid).execute(&app.db).await?;
+        let _lock = STORE.lock().await;
+        // Only if it is still an orphan.
+        let gone = sqlx::query("DELETE FROM lfs_objects WHERE oid = ? AND oid NOT IN (SELECT oid FROM lfs_objects_projects)").bind(&oid).execute(&app.db).await?;
+        if gone.rows_affected() > 0 {
+            let _ = tokio::fs::remove_file(object_path(app, &oid)).await;
+        }
     }
     Ok(())
 }

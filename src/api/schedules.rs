@@ -353,7 +353,8 @@ async fn pipelines(
     Ok(paginated(&app.cfg.external_url, &p, page, items, None))
 }
 
-/// `POST …/:id/play`: runs the schedule now (queued), without changing its next run.
+/// `POST …/:id/play`: runs the schedule now (queued) as the caller, who must be allowed to run
+/// pipelines on its ref, without changing its next run.
 async fn play(
     State(app): State<AppState>,
     auth: Auth,
@@ -361,11 +362,17 @@ async fn play(
 ) -> ApiResult<Response> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(DEVELOPER)?;
-    find(&app, ctx.id(), sid).await?;
+    let s = find(&app, ctx.id(), sid).await?;
+    let tag = is_tag(&app, &s).await;
+    if !crate::ci::pipeline::can_run(&app, ctx.id(), &s.r#ref, tag, ctx.access).await? {
+        return Err(ApiError::forbidden_msg(
+            "You do not have permission to run a pipeline on this protected branch",
+        ));
+    }
     crate::queue::enqueue(
         &app,
         "pipeline_schedule",
-        json!({"schedule_id": sid, "play": true}),
+        json!({"schedule_id": sid, "play": true, "user_id": ctx.user()?.id}),
         0,
     )
     .await?;
@@ -509,8 +516,9 @@ async fn delete_var(
         .into_response())
 }
 
-/// The `pipeline_schedule` job: creates the pipeline as the owner, then queues the next run. If
-/// the owner may no longer run pipelines on the ref, the schedule is deactivated.
+/// The `pipeline_schedule` job: creates the pipeline as the owner (`play`: as the user who asked),
+/// then queues the next run. If the owner may no longer run pipelines on the ref, the schedule is
+/// deactivated.
 pub async fn run_job(app: &App, payload: &Value) -> Result<(), String> {
     let e = |e: ApiError| format!("{:?}", e.body);
     let sid = payload["schedule_id"].as_i64().unwrap_or(0);
@@ -526,7 +534,12 @@ pub async fn run_job(app: &App, payload: &Value) -> Result<(), String> {
     if !play && (!s.active || s.next_run_at.as_deref() != payload["at"].as_str()) {
         return Ok(()); // superseded by an update
     }
-    let owner: Option<User> = match s.owner_id {
+    let runner = if play {
+        payload["user_id"].as_i64()
+    } else {
+        s.owner_id
+    };
+    let owner: Option<User> = match runner {
         Some(o) => crate::auth::user_by_id(app, o).await.map_err(e)?,
         None => None,
     };
@@ -534,6 +547,7 @@ pub async fn run_job(app: &App, payload: &Value) -> Result<(), String> {
         .await
         .map_err(e)?
         .ok_or("project gone")?;
+    let tag = is_tag(app, &s).await;
     let allowed = match &owner {
         Some(u) if u.active() => {
             let auth = Auth {
@@ -541,17 +555,25 @@ pub async fn run_job(app: &App, payload: &Value) -> Result<(), String> {
                 via: crate::auth::Via::Session,
             };
             match perm::ctx_for(app, &auth, project.clone()).await {
+                Ok(ctx) if play => {
+                    crate::ci::pipeline::can_run(app, s.project_id, &s.r#ref, tag, ctx.access)
+                        .await
+                        .unwrap_or(false)
+                }
                 Ok(ctx) => {
                     super::mr_ops::can_push(app, &ctx, &s.r#ref)
                         .await
                         .unwrap_or(false)
-                        || (ctx.access >= DEVELOPER && is_tag(app, &s).await)
+                        || (ctx.access >= DEVELOPER && tag)
                 }
                 Err(_) => false,
             }
         }
         _ => false,
     };
+    if !allowed && play {
+        return Ok(());
+    }
     if !allowed {
         sqlx::query("UPDATE pipeline_schedules SET active = 0, next_run_at = NULL WHERE id = ?")
             .bind(sid)
@@ -569,7 +591,6 @@ pub async fn run_job(app: &App, payload: &Value) -> Result<(), String> {
         .into_iter()
         .map(|(k, v, t)| (k, app.key.decrypt_str(&v).unwrap_or_default(), t))
         .collect();
-    let tag = is_tag(app, &s).await;
     let r = s.r#ref.clone();
     let sha = app
         .repos

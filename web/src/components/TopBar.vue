@@ -57,7 +57,7 @@
 import { GlAvatar, GlBadge, GlButton, GlDisclosureDropdown, GlIcon } from '@gitlab/ui';
 import { api } from '../api';
 import { page } from '../page';
-import { counts, loadSession, refreshTodoCount, session } from '../session';
+import { counts, dropPrivate, loadSession, refreshTodoCount, session } from '../session';
 import { statusOf } from '../userStatus';
 import { groupUrl } from '../paths';
 import { accessLevel, ACCESS, avatarSrc, canParticipate, encSegments, groupLevel, projectUrl } from '../utils';
@@ -146,6 +146,7 @@ export default {
     async signOut() {
       try {
         await api.post('/-/auth/logout');
+        dropPrivate();
       } finally {
         await loadSession().catch(() => {});
         this.$router.push('/explore/projects').catch(() => {});

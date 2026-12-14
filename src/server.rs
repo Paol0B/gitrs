@@ -26,6 +26,7 @@ pub(crate) async fn open_app(cfg: Config) -> Result<AppState, String> {
         .build()
         .map_err(|e| e.to_string())?;
     let git_sem = Arc::new(Semaphore::new(cfg.max_git_processes));
+    let scan_sem = Arc::new(Semaphore::new((cfg.max_git_processes / 2).max(1)));
     Ok(Arc::new(App {
         cfg,
         db,
@@ -36,10 +37,13 @@ pub(crate) async fn open_app(cfg: Config) -> Result<AppState, String> {
         ephemeral: Default::default(),
         limiter: Default::default(),
         git_sem,
+        git_clients: Default::default(),
+        scan_sem,
         repos: Default::default(),
         http,
         queue_wake: Default::default(),
         trace_lock: Default::default(),
+        signature_epoch: Default::default(),
         mcp_calls: Default::default(),
     }))
 }
@@ -123,7 +127,8 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
         .map_err(|e| format!("binding {listen}: {e}"))?;
     tracing::info!(listen = %listen, external_url = %app.cfg.external_url, version = crate::VERSION, "gitrs started");
     let db = app.db.clone();
-    let socket = app.cfg.socket_path();
+    let socket = app.cfg.socket.clone();
+    let fallback = app.cfg.socket_dir().map(std::path::Path::to_path_buf);
     axum::serve(
         listener,
         router(app).into_make_service_with_connect_info::<SocketAddr>(),
@@ -132,7 +137,10 @@ pub async fn serve(cfg: Config) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?;
     db.close().await;
-    let _ = std::fs::remove_file(socket);
+    let _ = std::fs::remove_file(&socket);
+    if let Some(dir) = fallback {
+        let _ = std::fs::remove_dir(dir);
+    }
     Ok(())
 }
 

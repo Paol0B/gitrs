@@ -1,5 +1,7 @@
 //! The API used by `gitlab-runner` 19.6 (contract from runner v19.6.1 `network/gitlab.go`),
-//! plus the admin runner endpoints of API v4.
+//! plus the runner management endpoints of API v4.
+
+use std::collections::HashMap;
 
 use axum::body::Body;
 use axum::extract::{Multipart, Path, Query, State};
@@ -19,6 +21,7 @@ use crate::db;
 use crate::entities;
 use crate::error::{ApiError, ApiResult};
 use crate::params::Params;
+use crate::perm;
 use crate::state::{App, AppState};
 
 pub fn router() -> Router<AppState> {
@@ -31,15 +34,21 @@ pub fn router() -> Router<AppState> {
         .route("/api/v4/jobs/{id}/trace", patch(patch_trace))
         .route(
             "/api/v4/jobs/{id}/artifacts",
-            post(upload_artifacts).get(download_artifacts),
+            // Streamed to disk with its own limit; every other body is small JSON.
+            post(upload_artifacts)
+                .layer(axum::extract::DefaultBodyLimit::disable())
+                .get(download_artifacts),
         )
         .route("/api/v4/runners/all", get(admin_list))
         .route(
             "/api/v4/runners/{id}",
             get(admin_get).put(admin_update).delete(admin_delete),
         )
+        .route(
+            "/api/v4/runners/{id}/reset_authentication_token",
+            post(reset_token),
+        )
         .route("/api/v4/user/runners", post(admin_create))
-        .layer(axum::extract::DefaultBodyLimit::disable())
 }
 
 const ONLINE_SECS: i64 = 7200;
@@ -214,8 +223,8 @@ async fn request_job(
     let runner_tags = r.tags();
     // Project runners take jobs of their projects only, group runners those of the projects below
     // their group, instance runners those of projects that allow shared runners (E5.5, E6.1).
-    let candidates: Vec<(i64, String, bool)> = sqlx::query_as(
-        "SELECT j.id, j.tags, p.protected FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id JOIN projects pr ON pr.id = j.project_id \
+    let candidates: Vec<(i64, String, bool, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT j.id, j.tags, p.protected, j.project_id, j.user_id FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id JOIN projects pr ON pr.id = j.project_id \
          WHERE j.status = 'pending' AND json_extract(j.definition, '$.trigger') IS NULL AND CASE WHEN ?1 = 'project_type' \
          THEN j.project_id IN (SELECT project_id FROM runner_projects WHERE runner_id = ?2) \
          WHEN ?1 = 'group_type' THEN EXISTS (SELECT 1 FROM runner_namespaces rn JOIN namespaces x ON x.id = pr.namespace_id \
@@ -227,7 +236,8 @@ async fn request_job(
     .bind(r.id)
     .fetch_all(&app.db)
     .await?;
-    for (job_id, tags, protected) in candidates {
+    let mut vouched: HashMap<i64, bool> = HashMap::new();
+    for (job_id, tags, protected, project_id, user_id) in candidates {
         let tags: Vec<String> = serde_json::from_str(&tags).unwrap_or_default();
         let fits = if tags.is_empty() {
             r.run_untagged
@@ -235,6 +245,23 @@ async fn request_job(
             tags.iter().all(|t| runner_tags.contains(t))
         };
         if !fits || (r.access_level == "ref_protected" && !protected) {
+            continue;
+        }
+        let trusted = match vouched.get(&project_id) {
+            Some(v) => *v,
+            None => {
+                let v = vouched_for(&app, &r, project_id).await?;
+                vouched.insert(project_id, v);
+                v
+            }
+        };
+        if !trusted {
+            continue;
+        }
+        if !pipeline::may_run(&app, project_id, user_id).await? {
+            if let Some(j) = pipeline::job(&app, job_id).await? {
+                pipeline::cancel_job(&app, &j).await?;
+            }
             continue;
         }
         let job_token = crypto::new_token("glcbt-");
@@ -271,6 +298,122 @@ async fn request_job(
         return Ok(resp);
     }
     Ok(none)
+}
+
+/// Is the user active, and a Maintainer of the project?
+async fn maintains(app: &App, user_id: Option<i64>, project_id: i64) -> ApiResult<bool> {
+    let Some(id) = user_id else {
+        return Ok(false);
+    };
+    let Some(u) = crate::auth::user_by_id(app, id)
+        .await?
+        .filter(|u| u.active())
+    else {
+        return Ok(false);
+    };
+    let Some(p) = crate::events::load_project(app, project_id).await? else {
+        return Ok(false);
+    };
+    let level = perm::member_level(app, &p, u.id).await?;
+    Ok(u.is_admin || level.unwrap_or(0) >= crate::models::MAINTAINER)
+}
+
+/// Does someone with the needed role still answer for a project or group runner where it would take
+/// this project's jobs? Whoever registered it (or enabled it for the project) holds its token, so
+/// the runner stops with their role: Maintainer of the project, Owner of the group. Another member
+/// takes it over with `reset_authentication_token`.
+async fn vouched_for(app: &App, r: &Runner, project_id: i64) -> ApiResult<bool> {
+    if r.runner_type == "instance_type" {
+        return Ok(true);
+    }
+    let Some(p) = crate::events::load_project(app, project_id).await? else {
+        return Ok(false);
+    };
+    // Who registered a project runner holds its token: it stops with them too, once they are a
+    // Maintainer of none of its projects.
+    if r.runner_type == "project_type" {
+        let served: Vec<i64> =
+            sqlx::query_scalar("SELECT project_id FROM runner_projects WHERE runner_id = ?")
+                .bind(r.id)
+                .fetch_all(&app.db)
+                .await?;
+        let mut holds = false;
+        for id in served {
+            holds = holds || maintains(app, r.created_by_id, id).await?;
+        }
+        if !holds {
+            return Ok(false);
+        }
+    }
+    // (user, group) of each link that covers the project.
+    let links: Vec<(Option<i64>, Option<i64>)> = if r.runner_type == "project_type" {
+        sqlx::query_as("SELECT created_by_id, NULL FROM runner_projects WHERE runner_id = ? AND project_id = ?")
+            .bind(r.id)
+            .bind(project_id)
+            .fetch_all(&app.db)
+            .await?
+    } else {
+        sqlx::query_as("SELECT created_by_id, namespace_id FROM runner_namespaces WHERE runner_id = ? AND instr(?, '/' || namespace_id || '/') > 0")
+            .bind(r.id)
+            .bind(&p.namespace_traversal)
+            .fetch_all(&app.db)
+            .await?
+    };
+    for (user, group) in links {
+        let Some(u) = (match user {
+            Some(id) => crate::auth::user_by_id(app, id).await?,
+            None => None,
+        }) else {
+            continue;
+        };
+        if !u.active() {
+            continue;
+        }
+        let (level, needed) = match group {
+            None => (
+                perm::member_level(app, &p, u.id).await?,
+                crate::models::MAINTAINER,
+            ),
+            Some(g) => {
+                // The group and those above it.
+                let ids = p.group_ids();
+                let n = ids.iter().position(|x| *x == g).map_or(0, |i| i + 1);
+                (
+                    perm::group_level(app, &ids[..n], u.id).await?,
+                    crate::models::OWNER,
+                )
+            }
+        };
+        if u.is_admin || level.unwrap_or(0) >= needed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The job's caches, with keys of their own for protected refs (GitLab's suffixes): a job of any
+/// branch must not write what a job with protected variables restores.
+fn caches(def: &Value, protected: bool) -> Value {
+    let mut out = def["cache"].clone();
+    let suffix = if protected {
+        "-protected"
+    } else {
+        "-non_protected"
+    };
+    let add = |k: &mut Value| {
+        if let Some(s) = k.as_str() {
+            *k = json!(format!("{s}{suffix}"));
+        }
+    };
+    for c in out.as_array_mut().into_iter().flatten() {
+        if let Some(k) = c.get_mut("key") {
+            add(k);
+        }
+        if let Some(Value::Array(keys)) = c.get_mut("fallback_keys") {
+            keys.iter_mut().for_each(add);
+        }
+    }
+    out
 }
 
 fn var(key: &str, value: impl Into<String>, public: bool, masked: bool) -> Value {
@@ -439,7 +582,7 @@ async fn job_payload(app: &App, j: &JobRow, token: &str, r: &Runner) -> ApiResul
         "variables": vars, "steps": steps,
         "image": image_payload(&def["image"]),
         "services": def["services"].as_array().map(|s| s.iter().map(image_payload).collect::<Vec<_>>()).unwrap_or_default(),
-        "artifacts": artifacts, "cache": def["cache"].clone(),
+        "artifacts": artifacts, "cache": caches(&def, pl.protected),
         "credentials": [], "dependencies": dependencies(app, j, token).await?,
         "features": {"trace_sections": true, "token_mask_prefixes": ["glpat-", "glcbt-", "glrt-", "gmcp-"],
             "failure_reasons": ["unknown_failure", "script_failure", "api_failure", "stuck_or_timeout_failure", "runner_system_failure",
@@ -593,7 +736,7 @@ async fn patch_trace(
     State(app): State<AppState>,
     Path(id): Path<i64>,
     headers: HeaderMap,
-    body: axum::body::Bytes,
+    body: Body,
 ) -> ApiResult<Response> {
     let Some(j) = job_for_token(&app, &headers, None, id).await? else {
         return Ok(if pipeline::job(&app, id).await?.is_none() {
@@ -602,6 +745,11 @@ async fn patch_trace(
             forbidden()
         });
     };
+    // Runners send about 1 MiB at a time; past the log limit nothing is kept anyway.
+    let max = app.cfg.max_job_log_size.max(1 << 20) as usize + (1 << 20);
+    let body = axum::body::to_bytes(body, max)
+        .await
+        .map_err(|_| ApiError::too_large("413 Request Entity Too Large"))?;
     let _lock = app.trace_lock.lock().await;
     let j = pipeline::job(&app, j.id)
         .await?
@@ -791,13 +939,7 @@ async fn download_artifacts(
         )
             .into_response());
     };
-    let current: Option<JobRow> = sqlx::query_as(
-        "SELECT * FROM jobs WHERE token_hash = ? AND status IN ('running','canceling')",
-    )
-    .bind(crypto::hash_token(token))
-    .fetch_optional(&app.db)
-    .await?;
-    let Some(current) = current else {
+    let Some((_, project_id, _)) = crate::auth::job_token(&app, token).await? else {
         return Ok((
             StatusCode::UNAUTHORIZED,
             Json(json!({"message": "401 Unauthorized"})),
@@ -807,7 +949,7 @@ async fn download_artifacts(
     let Some(dep) = pipeline::job(&app, id).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    if dep.project_id != current.project_id {
+    if dep.project_id != project_id {
         return Ok(forbidden());
     }
     serve_artifact(&app, &dep).await
@@ -843,7 +985,7 @@ pub async fn serve_artifact(app: &App, j: &JobRow) -> ApiResult<Response> {
     Ok(r)
 }
 
-// ---- Admin endpoints (API v4) ----
+// ---- Runner management (API v4) ----
 
 async fn runner_json(app: &App, r: &Runner, details: bool) -> ApiResult<Value> {
     let ip: Option<String> =
@@ -953,9 +1095,88 @@ async fn admin_get(
     auth: Auth,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
-    auth.admin()?;
-    let r = load_runner(&app, id).await?;
+    let r = managed_runner(&app, &auth, id).await?;
     Ok(Json(runner_json(&app, &r, true).await?))
+}
+
+/// Who manages a runner: administrators; the Owners of its group; the Maintainers of every project
+/// it serves (a Maintainer of only some can stop it serving theirs).
+async fn managed_runner(app: &App, auth: &Auth, id: i64) -> ApiResult<Runner> {
+    let user = auth.user()?;
+    if user.is_admin {
+        auth.admin()?;
+        return load_runner(app, id).await;
+    }
+    let r = load_runner(app, id)
+        .await
+        .map_err(|_| ApiError::forbidden())?;
+    let mut scopes = 0;
+    if r.runner_type == "project_type" {
+        let served: Vec<i64> =
+            sqlx::query_scalar("SELECT project_id FROM runner_projects WHERE runner_id = ?")
+                .bind(id)
+                .fetch_all(&app.db)
+                .await?;
+        for pid in served {
+            let ctx = perm::project_ctx(app, auth, &pid.to_string())
+                .await
+                .map_err(|_| ApiError::forbidden())?;
+            ctx.require(crate::models::MAINTAINER)?;
+            scopes += 1;
+        }
+    } else if r.runner_type == "group_type" {
+        let groups: Vec<i64> =
+            sqlx::query_scalar("SELECT namespace_id FROM runner_namespaces WHERE runner_id = ?")
+                .bind(id)
+                .fetch_all(&app.db)
+                .await?;
+        for g in groups {
+            let ctx = perm::group_ctx(app, auth, &g.to_string())
+                .await
+                .map_err(|_| ApiError::forbidden())?;
+            ctx.require(crate::models::OWNER)?;
+            scopes += 1;
+        }
+    }
+    if scopes == 0 {
+        return Err(ApiError::forbidden());
+    }
+    Ok(r)
+}
+
+/// `POST /runners/:id/reset_authentication_token`: a new token, which only the caller knows; the
+/// caller now answers for the runner.
+async fn reset_token(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<i64>,
+) -> ApiResult<Response> {
+    managed_runner(&app, &auth, id).await?;
+    let user = auth.user()?;
+    let token = crypto::new_token("glrt-");
+    let mut tx = app.db.begin().await?;
+    sqlx::query("UPDATE runners SET token_hash = ?, created_by_id = ? WHERE id = ?")
+        .bind(crypto::hash_token(&token))
+        .bind(user.id)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    for sql in [
+        "UPDATE runner_projects SET created_by_id = ? WHERE runner_id = ?",
+        "UPDATE runner_namespaces SET created_by_id = ? WHERE runner_id = ?",
+    ] {
+        sqlx::query(sql)
+            .bind(user.id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({"token": token, "token_expires_at": null})),
+    )
+        .into_response())
 }
 
 fn tag_list(p: &Params) -> Option<Vec<String>> {
@@ -968,8 +1189,7 @@ async fn admin_update(
     Path(id): Path<i64>,
     p: Params,
 ) -> ApiResult<Json<Value>> {
-    auth.admin()?;
-    let r = load_runner(&app, id).await?;
+    let r = managed_runner(&app, &auth, id).await?;
     let paused = match (p.bool("paused")?, p.bool("active")?) {
         (Some(x), _) => x,
         (None, Some(a)) => !a,
@@ -1000,8 +1220,7 @@ async fn admin_delete(
     auth: Auth,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
-    auth.admin()?;
-    load_runner(&app, id).await?;
+    managed_runner(&app, &auth, id).await?;
     sqlx::query("DELETE FROM runners WHERE id = ?")
         .bind(id)
         .execute(&app.db)
@@ -1059,21 +1278,23 @@ async fn admin_create(State(app): State<AppState>, auth: Auth, p: Params) -> Api
     .await?;
     if let Some(pid) = project {
         sqlx::query(
-            "INSERT INTO runner_projects (runner_id, project_id, created_at) VALUES (?,?,?)",
+            "INSERT INTO runner_projects (runner_id, project_id, created_at, created_by_id) VALUES (?,?,?,?)",
         )
         .bind(id)
         .bind(pid)
         .bind(db::now())
+        .bind(admin.id)
         .execute(&app.db)
         .await?;
     }
     if let Some(gid) = group {
         sqlx::query(
-            "INSERT INTO runner_namespaces (runner_id, namespace_id, created_at) VALUES (?,?,?)",
+            "INSERT INTO runner_namespaces (runner_id, namespace_id, created_at, created_by_id) VALUES (?,?,?,?)",
         )
         .bind(id)
         .bind(gid)
         .bind(db::now())
+        .bind(admin.id)
         .execute(&app.db)
         .await?;
     }

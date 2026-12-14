@@ -26,6 +26,9 @@ pub fn router() -> Router<AppState> {
         .route("/-/projects/{id}/blocked_issues", get(blocked_issues))
 }
 
+/// The error for issues that are linked already.
+pub const EXISTS: &str = "Issue(s) already assigned";
+
 #[derive(sqlx::FromRow)]
 struct LinkRow {
     id: i64,
@@ -74,8 +77,8 @@ fn seen_from(l: &LinkRow, issue_id: i64) -> &'static str {
     }
 }
 
-/// Links `source` to `target` as Reporter of the source project, with system notes on both
-/// (also used by quick actions). `kind` is `relates_to`, `blocks` or `is_blocked_by`.
+/// Links `source` to `target` as Reporter of the source project and member of the target's (the link
+/// and its note show there), with system notes on both (also used by quick actions). `kind` is `relates_to`, `blocks` or `is_blocked_by`.
 pub async fn link(
     app: &App,
     ctx: &ProjectCtx,
@@ -86,6 +89,7 @@ pub async fn link(
     kind: &str,
 ) -> ApiResult<i64> {
     ctx.require(crate::models::REPORTER)?;
+    target_ctx.require(crate::models::GUEST)?;
     if source.id == target.id {
         return Err(ApiError::bad_request("Cannot link an issue to itself"));
     }
@@ -103,7 +107,7 @@ pub async fn link(
     .fetch_optional(&app.db)
     .await?;
     if exists.is_some() {
-        return Err(ApiError::conflict("Issue(s) already assigned"));
+        return Err(ApiError::conflict(EXISTS));
     }
     let now = db::now();
     let id: i64 = sqlx::query_scalar(
@@ -230,9 +234,14 @@ async fn list(
     Ok(Json(Value::Array(out)))
 }
 
-async fn link_json(app: &App, l: &LinkRow, from: i64) -> ApiResult<Value> {
+/// 404 when the caller cannot see the issue on the other side, which `list` leaves out.
+async fn link_json(app: &App, auth: &Auth, l: &LinkRow, from: i64) -> ApiResult<Value> {
     let (sp, si) = issue_by_id(app, l.source_id).await?;
     let (tp, ti) = issue_by_id(app, l.target_id).await?;
+    let other = if l.source_id == from { &tp } else { &sp };
+    perm::ctx_for(app, auth, other.clone())
+        .await
+        .map_err(|_| ApiError::not_found("Issue Link"))?;
     let (a, b) = if l.source_id == from {
         (
             issue_entity(app, &sp, &si).await?,
@@ -268,7 +277,7 @@ async fn create(
         .bind(lid)
         .fetch_one(&app.db)
         .await?;
-    Ok(super::created(link_json(&app, &l, source.id).await?))
+    Ok(super::created(link_json(&app, &auth, &l, source.id).await?))
 }
 
 async fn find(
@@ -296,7 +305,7 @@ async fn show(
 ) -> ApiResult<Json<Value>> {
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     let (me, l) = find(&app, &ctx, iid, link_id).await?;
-    Ok(Json(link_json(&app, &l, me.id).await?))
+    Ok(Json(link_json(&app, &auth, &l, me.id).await?))
 }
 
 async fn remove(
@@ -307,7 +316,7 @@ async fn remove(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     let user = ctx.user()?.clone();
     let (me, l) = find(&app, &ctx, iid, link_id).await?;
-    let v = link_json(&app, &l, me.id).await?;
+    let v = link_json(&app, &auth, &l, me.id).await?;
     unlink(&app, &ctx, &user, l.id).await?;
     Ok(Json(v))
 }

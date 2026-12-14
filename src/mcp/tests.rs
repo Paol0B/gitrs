@@ -1523,3 +1523,58 @@ async fn log_rows_isolation_and_rate_limit() {
     let r = ok(app, &bob_tok, "whoami", json!({})).await;
     assert_eq!(r["user"], "bob");
 }
+
+#[tokio::test]
+async fn write_tokens_do_not_merge_through_text_and_secrets_stay_out_of_the_log() {
+    let e = env("enabled = true").await;
+    let app = &e.app;
+    let p = project(&e).await.0.to_string();
+    let write = token(app, &e.alice, 1, ALL, None).await;
+    let mr = ok(app, &write, "list_mrs", json!({"project": p})).await["items"][0]["iid"].clone();
+    for (tool, args) in [
+        (
+            "add_mr_comment",
+            json!({"project": p, "iid": mr, "body": "nice\n/merge"}),
+        ),
+        (
+            "update_mr",
+            json!({"project": p, "iid": mr, "description": "/rebase"}),
+        ),
+        (
+            "create_mr",
+            json!({"project": p, "source_branch": "llm/x", "target_branch": "main", "title": "t", "description": "/target_branch x"}),
+        ),
+    ] {
+        let r = call(app, &write, tool, args).await;
+        assert!(
+            r.error && r.code() == "invalid_arguments",
+            "{tool}: {}",
+            r.json
+        );
+    }
+    // Other quick actions, quoted ones and text about them still work.
+    ok(
+        app,
+        &write,
+        "add_mr_comment",
+        json!({"project": p, "iid": mr, "body": "use `/merge`:\n```\n/merge\n```"}),
+    )
+    .await;
+    call(
+        app,
+        &write,
+        "create_pipeline",
+        json!({"project": p, "ref": "main", "variables": [{"key": "TOKEN", "value": "hunter2"}]}),
+    )
+    .await;
+    let args: String = sqlx::query_scalar(
+        "SELECT args FROM mcp_calls WHERE tool = 'create_pipeline' ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_one(&app.db)
+    .await
+    .unwrap();
+    assert!(
+        args.contains("TOKEN") && !args.contains("hunter2"),
+        "{args}"
+    );
+}

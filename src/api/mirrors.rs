@@ -103,10 +103,43 @@ struct MirrorRow {
     last_update_at: Option<String>,
     last_successful_update_at: Option<String>,
     last_error: Option<String>,
+    created_by_id: Option<i64>,
 }
 
 const M_COLS: &str = "id, project_id, url, credentials, enabled, only_protected_branches, keep_divergent_refs, update_status, \
-    last_update_started_at, last_update_at, last_successful_update_at, last_error";
+    last_update_started_at, last_update_at, last_successful_update_at, last_error, created_by_id";
+
+/// Why a mirror may not run: whoever set it up chose where the code goes or comes from, and that
+/// holds only while they are an active Maintainer. Saving the mirror again takes it over.
+async fn orphaned(
+    app: &App,
+    project_id: i64,
+    user_id: Option<i64>,
+) -> Result<Option<String>, String> {
+    let e = |e: ApiError| format!("{:?}", e.body);
+    let user = match user_id {
+        Some(id) => crate::auth::user_by_id(app, id).await.map_err(e)?,
+        None => None,
+    };
+    if let Some(u) = user.filter(|u| u.active()) {
+        if u.is_admin {
+            return Ok(None);
+        }
+        if let Some(p) = crate::events::load_project(app, project_id)
+            .await
+            .map_err(e)?
+        {
+            let level = perm::member_level(app, &p, u.id).await.map_err(e)?;
+            if level.unwrap_or(0) >= MAINTAINER {
+                return Ok(None);
+            }
+        }
+    }
+    Ok(Some(
+        "The user who set up this mirror is no longer a Maintainer: save the mirror again to take it over"
+            .into(),
+    ))
+}
 
 fn mirror_json(m: &MirrorRow) -> Value {
     json!({
@@ -166,8 +199,8 @@ async fn create(
     let (url, creds) = split_url(&p.req("url")?)?;
     check_url(&app, &url).await?;
     let mid: i64 = sqlx::query_scalar(
-        "INSERT INTO remote_mirrors (project_id, url, credentials, enabled, only_protected_branches, keep_divergent_refs, created_at) \
-         VALUES (?,?,?,?,?,?,?) RETURNING id",
+        "INSERT INTO remote_mirrors (project_id, url, credentials, enabled, only_protected_branches, keep_divergent_refs, created_at, created_by_id) \
+         VALUES (?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(ctx.id())
     .bind(&url)
@@ -176,6 +209,7 @@ async fn create(
     .bind(p.flag("only_protected_branches")?)
     .bind(p.flag("keep_divergent_refs")?)
     .bind(db::now())
+    .bind(ctx.user()?.id)
     .fetch_one(&app.db)
     .await?;
     Ok(super::created(mirror_json(
@@ -209,12 +243,13 @@ async fn update(
         }
         None => (m.url.clone(), m.credentials.clone()),
     };
-    sqlx::query("UPDATE remote_mirrors SET url = ?, credentials = ?, enabled = ?, only_protected_branches = ?, keep_divergent_refs = ? WHERE id = ?")
+    sqlx::query("UPDATE remote_mirrors SET url = ?, credentials = ?, enabled = ?, only_protected_branches = ?, keep_divergent_refs = ?, created_by_id = ? WHERE id = ?")
         .bind(&url)
         .bind(creds)
         .bind(p.bool("enabled")?.unwrap_or(m.enabled))
         .bind(p.bool("only_protected_branches")?.unwrap_or(m.only_protected_branches))
         .bind(p.bool("keep_divergent_refs")?.unwrap_or(m.keep_divergent_refs))
+        .bind(ctx.user()?.id)
         .bind(mid)
         .execute(&app.db)
         .await?;
@@ -244,7 +279,13 @@ async fn sync_now(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(MAINTAINER)?;
     find(&app, ctx.id(), mid).await?;
-    crate::queue::enqueue_unique(&app, "push_mirror", json!({"mirror_id": mid}), 0).await?;
+    crate::queue::enqueue_unique(
+        &app,
+        "push_mirror",
+        json!({"mirror_id": mid, "manual": true}),
+        0,
+    )
+    .await?;
     Ok(axum::response::IntoResponse::into_response(
         axum::http::StatusCode::NO_CONTENT,
     ))
@@ -268,7 +309,8 @@ pub async fn after_push(app: &App, project_id: i64) -> ApiResult<()> {
     Ok(())
 }
 
-/// The `push_mirror` job.
+/// The `push_mirror` job. Queued by a push, it does nothing if the mirror was turned off since
+/// (`manual`: a Maintainer asked for it, also while it is off).
 pub async fn push_job(app: &App, payload: &Value) -> Result<(), String> {
     let mid = payload["mirror_id"].as_i64().unwrap_or(0);
     let m: Option<MirrorRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -279,6 +321,18 @@ pub async fn push_job(app: &App, payload: &Value) -> Result<(), String> {
     .await
     .map_err(|e| e.to_string())?;
     let Some(m) = m else { return Ok(()) };
+    if !m.enabled && payload["manual"] != true {
+        return Ok(());
+    }
+    if let Some(why) = orphaned(app, m.project_id, m.created_by_id).await? {
+        sqlx::query("UPDATE remote_mirrors SET enabled = 0, update_status = 'failed', last_error = ? WHERE id = ?")
+            .bind(why)
+            .bind(mid)
+            .execute(&app.db)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let now = db::now();
     let _ = sqlx::query("UPDATE remote_mirrors SET update_status = 'started', last_update_started_at = ? WHERE id = ?").bind(&now).bind(mid).execute(&app.db).await;
     let force = if m.keep_divergent_refs { "" } else { "+" };
@@ -419,12 +473,13 @@ struct PullRow {
     pull_mirror_last_update_at: Option<String>,
     pull_mirror_last_successful_at: Option<String>,
     pull_mirror_last_error: Option<String>,
+    pull_mirror_user_id: Option<i64>,
 }
 
 async fn pull_row(app: &App, project_id: i64) -> ApiResult<PullRow> {
     Ok(sqlx::query_as(
         "SELECT pull_mirror_url, pull_mirror_credentials, pull_mirror_enabled, pull_mirror_trigger_builds, pull_mirror_only_protected, \
-         pull_mirror_status, pull_mirror_last_update_at, pull_mirror_last_successful_at, pull_mirror_last_error FROM projects WHERE id = ?",
+         pull_mirror_status, pull_mirror_last_update_at, pull_mirror_last_successful_at, pull_mirror_last_error, pull_mirror_user_id FROM projects WHERE id = ?",
     )
     .bind(project_id)
     .fetch_one(&app.db)
@@ -480,13 +535,14 @@ async fn pull_update(
     }
     sqlx::query(
         "UPDATE projects SET pull_mirror_url = ?, pull_mirror_credentials = ?, pull_mirror_enabled = ?, pull_mirror_trigger_builds = ?, \
-         pull_mirror_only_protected = ? WHERE id = ?",
+         pull_mirror_only_protected = ?, pull_mirror_user_id = ? WHERE id = ?",
     )
     .bind(&url)
     .bind(creds)
     .bind(enabled)
     .bind(p.bool("mirror_trigger_builds")?.unwrap_or(r.pull_mirror_trigger_builds))
     .bind(p.bool("only_mirror_protected_branches")?.unwrap_or(r.pull_mirror_only_protected))
+    .bind(ctx.user()?.id)
     .bind(ctx.id())
     .execute(&app.db)
     .await?;
@@ -504,7 +560,13 @@ async fn pull_now(
     if pull_row(&app, ctx.id()).await?.pull_mirror_url.is_none() {
         return Err(ApiError::bad_request("The project has no pull mirror"));
     }
-    crate::queue::enqueue_unique(&app, "pull_mirror", json!({"project_id": ctx.id()}), 0).await?;
+    crate::queue::enqueue_unique(
+        &app,
+        "pull_mirror",
+        json!({"project_id": ctx.id(), "manual": true}),
+        0,
+    )
+    .await?;
     Ok(axum::response::IntoResponse::into_response(
         axum::http::StatusCode::NO_CONTENT,
     ))
@@ -551,7 +613,8 @@ async fn refs(app: &App, project_id: i64) -> std::collections::BTreeMap<String, 
     .unwrap_or_default()
 }
 
-/// The `pull_mirror` job: fetch, then the usual post-push work (pipelines only if asked).
+/// The `pull_mirror` job: fetch, then the usual post-push work (pipelines only if asked). Like a push
+/// mirror, it does nothing once turned off, unless asked for by hand.
 pub async fn pull_job(app: &App, payload: &Value) -> Result<(), String> {
     let pid = payload["project_id"].as_i64().unwrap_or(0);
     let Ok(r) = pull_row(app, pid).await else {
@@ -560,6 +623,18 @@ pub async fn pull_job(app: &App, payload: &Value) -> Result<(), String> {
     let Some(url) = r.pull_mirror_url.clone() else {
         return Ok(());
     };
+    if !r.pull_mirror_enabled && payload["manual"] != true {
+        return Ok(());
+    }
+    if let Some(why) = orphaned(app, pid, r.pull_mirror_user_id).await? {
+        sqlx::query("UPDATE projects SET pull_mirror_enabled = 0, pull_mirror_status = 'failed', pull_mirror_last_error = ? WHERE id = ?")
+            .bind(why)
+            .bind(pid)
+            .execute(&app.db)
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     let now = db::now();
     let _ = sqlx::query("UPDATE projects SET pull_mirror_status = 'started', pull_mirror_last_update_at = ? WHERE id = ?").bind(&now).bind(pid).execute(&app.db).await;
     let before = refs(app, pid).await;
@@ -622,9 +697,20 @@ pub async fn pull_job(app: &App, payload: &Value) -> Result<(), String> {
             }
         }
         if !updates.is_empty() {
-            crate::events::on_push_opts(app, pid, None, updates, r.pull_mirror_trigger_builds)
-                .await
-                .map_err(|e| format!("{:?}", e.body))?;
+            // In the name of the Maintainer who set the mirror up: CI jobs need a user.
+            crate::events::on_push_opts(
+                app,
+                pid,
+                r.pull_mirror_user_id,
+                updates,
+                if r.pull_mirror_trigger_builds {
+                    crate::events::Ci::Pusher
+                } else {
+                    crate::events::Ci::Off
+                },
+            )
+            .await
+            .map_err(|e| format!("{:?}", e.body))?;
         }
     }
     let done = db::now();

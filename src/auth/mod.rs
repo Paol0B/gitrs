@@ -54,7 +54,7 @@ impl Auth {
     }
     pub fn admin(&self) -> ApiResult<&User> {
         let u = self.user()?;
-        if u.is_admin {
+        if u.is_admin && !matches!(self.via, Via::Job { .. }) {
             Ok(u)
         } else {
             Err(ApiError::forbidden())
@@ -187,7 +187,7 @@ pub async fn user_by_username(app: &App, username: &str) -> ApiResult<Option<Use
     )
 }
 
-/// Creates a session and returns the cookie token.
+/// Creates a session and returns the cookie token. A full session starts re-authenticated.
 pub async fn create_session(
     app: &App,
     user_id: i64,
@@ -203,7 +203,7 @@ pub async fn create_session(
     };
     let now = db::now();
     sqlx::query(
-        "INSERT INTO sessions (token_hash, user_id, stage, created_at, expires_at, last_seen_at, ip, user_agent) VALUES (?,?,?,?,?,?,?,?)",
+        "INSERT INTO sessions (token_hash, user_id, stage, created_at, expires_at, last_seen_at, ip, user_agent, reauth_at) VALUES (?,?,?,?,?,?,?,?,?)",
     )
     .bind(crypto::hash_token(&token))
     .bind(user_id)
@@ -213,6 +213,7 @@ pub async fn create_session(
     .bind(&now)
     .bind(ip.to_string())
     .bind(ua.map(|s| s.chars().take(255).collect::<String>()))
+    .bind((stage == "full").then_some(&now))
     .execute(&app.db)
     .await?;
     Ok(token)
@@ -268,7 +269,38 @@ pub async fn personal_token(app: &App, token: &str) -> ApiResult<Option<(i64, Ve
     Ok(Some((row.id, scopes, user)))
 }
 
-/// Validates a CI job token: only valid while the job is running.
+/// Is `user` still active and a Developer or above on the project? What they set going earlier (CI
+/// jobs, approvals) holds only while they are.
+pub async fn active_developer(app: &App, project_id: i64, user: &User) -> ApiResult<bool> {
+    if !user.active() || user.is_admin {
+        return Ok(user.active());
+    }
+    let Some(p) = crate::events::load_project(app, project_id).await? else {
+        return Ok(false);
+    };
+    let level = crate::perm::member_level(app, &p, user.id).await?;
+    Ok(level.unwrap_or(0) >= crate::models::DEVELOPER)
+}
+
+/// Where a job token is accepted: reads of its project (`perm::ctx_for` confines them) and the
+/// package registry. It carries the user who started the job, whose script is someone else's, so
+/// nothing personal (tokens, keys, todos, comments, other projects) is within its reach.
+fn job_token_path(method: &Method, path: &str) -> bool {
+    if path.starts_with("/api/v4/packages/") {
+        return true;
+    }
+    if let Some(rest) = path.strip_prefix("/api/v4/projects/") {
+        return matches!(*method, Method::GET | Method::HEAD)
+            || rest.split('/').nth(1) == Some("packages");
+    }
+    // Uploads and release downloads of a project.
+    matches!(*method, Method::GET | Method::HEAD)
+        && !path.starts_with("/api/")
+        && !path.starts_with("/-/")
+}
+
+/// Validates a CI job token: only valid while the job is running and its user may run it (a job
+/// without a user is one of a deleted user).
 pub async fn job_token(app: &App, token: &str) -> ApiResult<Option<(i64, i64, Option<User>)>> {
     let row: Option<(i64, i64, Option<i64>)> =
         sqlx::query_as("SELECT id, project_id, user_id FROM jobs WHERE token_hash = ? AND status IN ('running','canceling')")
@@ -282,6 +314,10 @@ pub async fn job_token(app: &App, token: &str) -> ApiResult<Option<(i64, i64, Op
         Some(id) => user_by_id(app, id).await?,
         None => None,
     };
+    match &user {
+        Some(u) if active_developer(app, project_id, u).await? => {}
+        _ => return Ok(None),
+    }
     Ok(Some((job_id, project_id, user)))
 }
 
@@ -309,11 +345,11 @@ impl FromRequestParts<AppState> for Auth {
             header_str(h, "authorization").and_then(|a| a.strip_prefix("Bearer ").map(str::trim));
         let pat = header_str(h, "private-token").or(bearer);
         if let Some(tok) = pat {
-            if app.limiter.blocked(ip, None) {
+            if app.limiter.blocked(ip) {
                 return Err(ApiError::too_many());
             }
             let Some((id, scopes, user)) = personal_token(app, tok).await? else {
-                app.limiter.fail(ip, None);
+                app.limiter.fail(ip);
                 return Err(ApiError::unauthorized());
             };
             let read_only = matches!(parts.method, Method::GET | Method::HEAD);
@@ -332,9 +368,14 @@ impl FromRequestParts<AppState> for Auth {
         }
         if let Some(tok) = header_str(h, "job-token") {
             let Some((job_id, project_id, user)) = job_token(app, tok).await? else {
-                app.limiter.fail(ip, None);
+                app.limiter.fail(ip);
                 return Err(ApiError::unauthorized());
             };
+            if !job_token_path(&parts.method, parts.uri.path()) {
+                return Err(ApiError::forbidden_msg(
+                    "403 Forbidden - the CI job token cannot be used here",
+                ));
+            }
             return Ok(Auth {
                 user,
                 via: Via::Job { job_id, project_id },
@@ -368,8 +409,15 @@ impl FromRequestParts<AppState> for Auth {
 /// HTTP Basic credentials for git: the password must be a token (PAT or job token).
 pub enum GitIdentity {
     Anonymous,
-    User { user: User, scopes: Vec<String> },
-    Job { project_id: i64, user: Option<User> },
+    User {
+        user: User,
+        scopes: Vec<String>,
+        token_id: i64,
+    },
+    Job {
+        project_id: i64,
+        user: Option<User>,
+    },
 }
 
 pub async fn git_basic_auth(
@@ -388,10 +436,11 @@ pub async fn git_basic_auth(
         return Ok(None);
     };
     let raw = String::from_utf8_lossy(&raw).to_string();
-    let Some((user, pass)) = raw.split_once(':') else {
+    // Only the token counts: the user name is whatever the client sends.
+    let Some((_, pass)) = raw.split_once(':') else {
         return Ok(None);
     };
-    if app.limiter.blocked(ip, Some(user)) {
+    if app.limiter.blocked(ip) {
         return Err(ApiError::too_many());
     }
     if let Some((_, project_id, juser)) = job_token(app, pass).await? {
@@ -400,9 +449,13 @@ pub async fn git_basic_auth(
             user: juser,
         }));
     }
-    if let Some((_, scopes, u)) = personal_token(app, pass).await? {
-        return Ok(Some(GitIdentity::User { user: u, scopes }));
+    if let Some((token_id, scopes, user)) = personal_token(app, pass).await? {
+        return Ok(Some(GitIdentity::User {
+            user,
+            scopes,
+            token_id,
+        }));
     }
-    app.limiter.fail(ip, Some(user));
+    app.limiter.fail(ip);
     Ok(None)
 }

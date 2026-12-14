@@ -19,7 +19,7 @@ use crate::crypto;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::models::{User, valid_username};
-use crate::state::{App, AppState};
+use crate::state::{App, AppState, Guess};
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -37,6 +37,7 @@ pub fn router() -> Router<AppState> {
         .route("/-/auth/webauthn/login/start", post(passkey_login_start))
         .route("/-/auth/webauthn/login/finish", post(passkey_login_finish))
         .route("/-/auth/oidc/{provider}/start", get(oidc_start))
+        .route("/-/auth/oidc/{provider}/link", post(oidc_link))
         .route("/-/auth/oidc/{provider}/callback", get(oidc_callback))
 }
 
@@ -169,6 +170,39 @@ pub async fn current_session(
     Ok((token, id, user, stage))
 }
 
+/// A full session user with a valid CSRF token (for mutations): (session id, user).
+pub async fn session_user(app: &App, headers: &HeaderMap) -> ApiResult<(i64, User)> {
+    let (_, sid, user, stage) = current_session(app, headers).await?;
+    if stage != "full" {
+        return Err(ApiError::unauthorized());
+    }
+    Ok((sid, user))
+}
+
+/// How long a sign-in (or re-authentication) allows changing credentials.
+const SUDO_SECS: i64 = 900;
+
+/// `session_user` who proved who they are recently: needed to change or mint credentials, so that a
+/// stolen session does not become a stolen account. The web UI answers `reauth_required` with a
+/// prompt (`POST /-/profile/reauth`) and repeats the request.
+pub async fn sudo_user(app: &App, headers: &HeaderMap) -> ApiResult<(i64, User)> {
+    let (sid, user) = session_user(app, headers).await?;
+    let at: Option<String> = sqlx::query_scalar("SELECT reauth_at FROM sessions WHERE id = ?")
+        .bind(sid)
+        .fetch_one(&app.db)
+        .await?;
+    let fresh = at
+        .as_deref()
+        .and_then(db::parse_time)
+        .is_some_and(|t| (chrono::Utc::now() - t).num_seconds() < SUDO_SECS);
+    if !fresh {
+        let mut e = ApiError::forbidden_msg("Confirm your identity to continue");
+        e.body["error"] = json!("reauth_required");
+        return Err(e);
+    }
+    Ok((sid, user))
+}
+
 async fn logout(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
     if let Some(t) = cookie(&headers, SESSION_COOKIE) {
         sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
@@ -220,7 +254,11 @@ async fn login_start(
     Json(b): Json<LoginStart>,
 ) -> ApiResult<Json<Value>> {
     let username = b.username.trim().to_string();
-    if app.limiter.blocked(ip, Some(&username)) {
+    // Kept until the sign-in finishes.
+    if username.len() > 255 {
+        return Err(login_failed());
+    }
+    if app.limiter.exhausted(ip, Guess::Password(&username)) || !app.limiter.start(ip) {
         return Err(ApiError::too_many());
     }
     let user = user_by_username(&app, &username)
@@ -246,16 +284,11 @@ async fn login_start(
         .login_start(&ident, record.as_deref(), &b.start_login_request)
         .map_err(ApiError::bad_request)?;
     let login_id = crypto::b64url(&crypto::random_bytes::<16>());
-    let user_id = if record.is_some() {
-        user.map(|u| u.id)
-    } else {
-        None
-    };
     app.ephemeral.opaque_login.insert(
         login_id.clone(),
         PendingLogin {
             state,
-            user_id,
+            user: user.map(|u| u.id).zip(record),
             username,
         },
         std::time::Duration::from_secs(60),
@@ -270,28 +303,66 @@ struct LoginFinish {
     finish_login_request: String,
 }
 
+/// Step 2 of a password check (sign-in or re-authentication): the user whose password it was, the
+/// record it was checked against and the session key.
+pub async fn check_password(
+    app: &App,
+    ip: IpAddr,
+    login_id: &str,
+    finish: &str,
+) -> ApiResult<(User, Vec<u8>, Vec<u8>)> {
+    let pending = app
+        .ephemeral
+        .opaque_login
+        .take(&login_id.to_string())
+        .ok_or_else(login_failed)?;
+    let guess = Guess::Password(&pending.username);
+    if !app.limiter.attempt(ip, guess) {
+        return Err(ApiError::too_many());
+    }
+    let key = OpaqueServer::login_finish(pending.state, finish);
+    let (Ok(key), Some((uid, record))) = (key, pending.user) else {
+        return Err(login_failed());
+    };
+    app.limiter.success(ip, guess);
+    let user = user_by_id(app, uid)
+        .await?
+        .filter(|u| u.active())
+        .ok_or_else(login_failed)?;
+    if !record_is_current(app, uid, &record).await? {
+        return Err(login_failed());
+    }
+    Ok((user, record, key))
+}
+
+/// Is `record` still the user's password record? A login started before a reset or a change must
+/// not finish after it.
+async fn record_is_current(app: &App, user_id: i64, record: &[u8]) -> ApiResult<bool> {
+    let now: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT record FROM opaque_records WHERE user_id = ?")
+            .bind(user_id)
+            .fetch_optional(&app.db)
+            .await?;
+    Ok(now.as_deref() == Some(record))
+}
+
 async fn login_finish(
     State(app): State<AppState>,
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(b): Json<LoginFinish>,
 ) -> ApiResult<Response> {
-    let pending = app
-        .ephemeral
-        .opaque_login
-        .take(&b.login_id)
-        .ok_or_else(login_failed)?;
-    let key = OpaqueServer::login_finish(pending.state, &b.finish_login_request);
-    let (Ok(key), Some(uid)) = (key, pending.user_id) else {
-        app.limiter.fail(ip, Some(&pending.username));
-        return Err(login_failed());
-    };
-    let user = user_by_id(&app, uid)
-        .await?
-        .filter(|u| u.active())
-        .ok_or_else(login_failed)?;
-    app.limiter.success(&user.username);
+    let (user, record, key) =
+        check_password(&app, ip, &b.login_id, &b.finish_login_request).await?;
     let (token, methods) = complete_first_factor(&app, &user, ip, ua(&headers), false).await?;
+    // Checked again now that the session exists: a reset in between deleted the sessions it saw.
+    if !record_is_current(&app, user.id, &record).await? {
+        sqlx::query("DELETE FROM sessions WHERE token_hash = ?")
+            .bind(crypto::hash_token(&token))
+            .execute(&app.db)
+            .await?;
+        return Err(login_failed());
+    }
     let status = if methods.is_empty() {
         "ok"
     } else {
@@ -356,12 +427,12 @@ async fn register_start(
     ClientIp(ip): ClientIp,
     Json(b): Json<RegisterStart>,
 ) -> ApiResult<Json<Value>> {
-    if app.limiter.blocked(ip, None) {
+    if app.limiter.blocked(ip) {
         return Err(ApiError::too_many());
     }
     let (_, user) = valid_link(&app, &b.token)
         .await
-        .inspect_err(|_| app.limiter.fail(ip, None))?;
+        .inspect_err(|_| app.limiter.fail(ip))?;
     let resp = app
         .opaque
         .register_start(&user.id.to_string(), &b.registration_request)
@@ -410,15 +481,27 @@ async fn register_finish(
     .execute(&mut *tx)
     .await?;
     if link.purpose == "reset" {
-        // A reset invalidates every existing session.
+        // A reset takes back every access obtained before it: sessions and tokens.
         sqlx::query("DELETE FROM sessions WHERE user_id = ?")
             .bind(user.id)
             .execute(&mut *tx)
             .await?;
+        revoke_tokens(&mut tx, user.id).await?;
     }
     tx.commit().await?;
     tracing::info!(user = %user.username, purpose = %link.purpose, "credentials enrolled");
     Ok(Json(json!({"username": user.username})))
+}
+
+/// Revokes the user's personal access tokens and MCP tokens.
+pub async fn revoke_tokens(tx: &mut sqlx::SqliteConnection, user_id: i64) -> ApiResult<()> {
+    for sql in [
+        "UPDATE personal_access_tokens SET revoked = 1 WHERE user_id = ?",
+        "UPDATE mcp_tokens SET revoked = 1 WHERE user_id = ?",
+    ] {
+        sqlx::query(sql).bind(user_id).execute(&mut *tx).await?;
+    }
+    Ok(())
 }
 
 /// Creates an enrollment link for a user; returns the clear token.
@@ -535,10 +618,10 @@ async fn signup(
     if !registration_open(&app).await {
         return Err(ApiError::forbidden_msg("Sign-up is disabled"));
     }
-    if app.limiter.blocked(ip, None) {
+    if app.limiter.blocked(ip) {
         return Err(ApiError::too_many());
     }
-    app.limiter.fail(ip, None); // counts sign-ups per IP
+    app.limiter.fail(ip); // counts sign-ups per IP
     let user = insert_user(&app, b.username.trim(), &b.name, false, "pending").await?;
     let token = new_enrollment_link(&app, user.id, "signup").await?;
     Ok(Json(json!({"enroll_token": token})))
@@ -554,8 +637,9 @@ async fn mfa_session(app: &App, headers: &HeaderMap) -> ApiResult<(String, i64, 
 }
 
 async fn promote(app: &App, session_id: i64, user: &User) -> ApiResult<Response> {
-    sqlx::query("UPDATE sessions SET stage = 'full', expires_at = ? WHERE id = ?")
+    sqlx::query("UPDATE sessions SET stage = 'full', expires_at = ?, reauth_at = ? WHERE id = ?")
         .bind(db::in_secs(super::SESSION_TTL_SECS))
+        .bind(db::now())
         .bind(session_id)
         .execute(&app.db)
         .await?;
@@ -568,6 +652,24 @@ struct Code {
     code: String,
 }
 
+/// A TOTP or recovery code of the user, as a counted guess.
+pub async fn check_code(app: &App, ip: IpAddr, user: &User, code: &str) -> ApiResult<()> {
+    let guess = Guess::SecondFactor(user.id);
+    if !app.limiter.attempt(ip, guess) {
+        return Err(ApiError::too_many());
+    }
+    if !totp::verify(app, user.id, code, true).await?
+        && !totp::use_recovery_code(app, user.id, code).await?
+    {
+        return Err(ApiError::new(
+            StatusCode::UNAUTHORIZED,
+            "Invalid two-factor code",
+        ));
+    }
+    app.limiter.success(ip, guess);
+    Ok(())
+}
+
 async fn mfa_totp(
     State(app): State<AppState>,
     ClientIp(ip): ClientIp,
@@ -575,18 +677,7 @@ async fn mfa_totp(
     Json(b): Json<Code>,
 ) -> ApiResult<Response> {
     let (token, id, user) = mfa_session(&app, &headers).await?;
-    if app.limiter.blocked(ip, Some(&user.username)) {
-        return Err(ApiError::too_many());
-    }
-    let ok = totp::verify(&app, user.id, &b.code, true).await?
-        || totp::use_recovery_code(&app, user.id, &b.code).await?;
-    if !ok {
-        app.limiter.fail(ip, Some(&user.username));
-        return Err(ApiError::new(
-            StatusCode::UNAUTHORIZED,
-            "Invalid two-factor code",
-        ));
-    }
+    check_code(&app, ip, &user, &b.code).await?;
     let r = promote(&app, id, &user).await?;
     Ok(with_cookie(
         r,
@@ -617,7 +708,7 @@ async fn mfa_webauthn_finish(
 ) -> ApiResult<Response> {
     let (token, id, user) = mfa_session(&app, &headers).await?;
     if !webauthn::mfa_finish(&app, user.id, b.credential).await? {
-        app.limiter.fail(ip, Some(&user.username));
+        app.limiter.fail(ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "Passkey verification failed",
@@ -630,7 +721,13 @@ async fn mfa_webauthn_finish(
     ))
 }
 
-async fn passkey_login_start(State(app): State<AppState>) -> ApiResult<Json<Value>> {
+async fn passkey_login_start(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+) -> ApiResult<Json<Value>> {
+    if !app.limiter.start(ip) {
+        return Err(ApiError::too_many());
+    }
     let (id, mut options) = webauthn::login_start(&app)?;
     if let Value::Object(o) = &mut options {
         o.insert("login_id".into(), Value::String(id));
@@ -644,11 +741,11 @@ async fn passkey_login_finish(
     headers: HeaderMap,
     Json(b): Json<Cred>,
 ) -> ApiResult<Response> {
-    if app.limiter.blocked(ip, None) {
+    if app.limiter.blocked(ip) {
         return Err(ApiError::too_many());
     }
     let Some(user) = webauthn::login_finish(&app, &b.login_id, b.credential).await? else {
-        app.limiter.fail(ip, None);
+        app.limiter.fail(ip);
         return Err(ApiError::new(
             StatusCode::UNAUTHORIZED,
             "Passkey verification failed",
@@ -665,44 +762,90 @@ async fn passkey_login_finish(
 #[derive(Deserialize)]
 struct OidcStartQ {
     redirect: Option<String>,
-    link: Option<String>,
 }
 
-/// Only same-site relative paths are accepted as post-login redirects.
+/// Only same-site relative paths are accepted as post-login redirects. Browsers drop tabs and
+/// newlines from URLs, so `/<tab>/host` would be another site.
 fn safe_redirect(r: Option<String>) -> String {
     match r {
-        Some(r) if r.starts_with('/') && !r.starts_with("//") && !r.contains('\\') => r,
+        Some(r)
+            if r.starts_with('/')
+                && !r.starts_with("//")
+                && !r.contains('\\')
+                && !r.chars().any(|c| c.is_control() || c.is_whitespace()) =>
+        {
+            r
+        }
         _ => "/".into(),
     }
 }
 
-fn sign_in_error(msg: &str) -> Response {
-    let q = serde_urlencoded::to_string([("error", msg)]).unwrap_or_default();
-    Redirect::to(&format!("/users/sign_in?{q}")).into_response()
+/// Back to the sign-in page with an error code; the page has the texts (`SignIn.vue`).
+fn sign_in_error(code: &str) -> Response {
+    Redirect::to(&format!("/users/sign_in?error={code}")).into_response()
+}
+
+/// The code of an error of the OIDC client, whose details are for the administrator.
+fn oidc_error(provider: &str, e: &str) -> Response {
+    tracing::warn!(provider, error = %e, "OIDC sign-in failed");
+    sign_in_error(if e == super::oidc::EXPIRED {
+        "expired"
+    } else {
+        "provider"
+    })
+}
+
+/// Starts an OIDC flow for this browser: the provider's URL and the cookie that ties the flow to
+/// the browser (kept across flows, so that two tabs can sign in at once).
+async fn oidc_begin(
+    app: &App,
+    provider: &str,
+    headers: &HeaderMap,
+    redirect: String,
+    link_user: Option<i64>,
+) -> Result<(String, String), String> {
+    let browser = cookie(headers, super::oidc::BROWSER_COOKIE)
+        .filter(|c| c.len() == 43)
+        .unwrap_or_else(|| crypto::b64url(&crypto::random_bytes::<32>()));
+    let set = format!(
+        "{}={browser}; Path=/-/auth/oidc; HttpOnly; Secure; SameSite=Lax; Max-Age={}",
+        super::oidc::BROWSER_COOKIE,
+        super::oidc::PENDING_SECS
+    );
+    let url = super::oidc::start(app, provider, redirect, link_user, browser).await?;
+    Ok((url, set))
 }
 
 async fn oidc_start(
     State(app): State<AppState>,
     Path(provider): Path<String>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Query(q): Query<OidcStartQ>,
 ) -> Response {
-    let redirect = safe_redirect(q.redirect);
-    let mut link_user = None;
-    if q.link.as_deref() == Some("1") {
-        // Linking needs a full session; GET navigation can't carry CSRF, but the OIDC state binds the flow.
-        match cookie(&headers, SESSION_COOKIE) {
-            Some(t) => match load_session(&app, &t).await {
-                Ok(Some((_, u, stage))) if stage == "full" => link_user = Some(u.id),
-                _ => return sign_in_error("Sign in first"),
-            },
-            None => return sign_in_error("Sign in first"),
-        }
+    if !app.limiter.start(ip) {
+        return ApiError::too_many().into_response();
     }
-    match super::oidc::start(&app, &provider, redirect, link_user).await {
-        Ok(url) => Redirect::to(&url).into_response(),
-        Err(e) => sign_in_error(&e),
+    match oidc_begin(&app, &provider, &headers, safe_redirect(q.redirect), None).await {
+        Ok((url, set)) => with_cookie(Redirect::to(&url).into_response(), set),
+        Err(e) => oidc_error(&provider, &e),
     }
+}
+
+/// `POST /-/auth/oidc/:provider/link`: links an identity to the signed-in account, so it needs the
+/// CSRF token and a recent sign-in. Returns the provider's URL.
+async fn oidc_link(
+    State(app): State<AppState>,
+    Path(provider): Path<String>,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let (_, user) = sudo_user(&app, &headers).await?;
+    let redirect = safe_redirect(b["redirect"].as_str().map(str::to_string));
+    let (url, set) = oidc_begin(&app, &provider, &headers, redirect, Some(user.id))
+        .await
+        .map_err(ApiError::bad_request)?;
+    Ok(with_cookie(Json(json!({"url": url})).into_response(), set))
 }
 
 #[derive(Deserialize)]
@@ -710,7 +853,6 @@ struct OidcCallbackQ {
     state: Option<String>,
     code: Option<String>,
     error: Option<String>,
-    error_description: Option<String>,
 }
 
 async fn oidc_callback(
@@ -721,23 +863,44 @@ async fn oidc_callback(
     Query(q): Query<OidcCallbackQ>,
 ) -> Response {
     if let Some(e) = q.error {
-        return sign_in_error(&q.error_description.unwrap_or(e));
+        return oidc_error(&provider, &e);
     }
     let (Some(state), Some(code)) = (q.state, q.code) else {
-        return sign_in_error("missing code");
+        return oidc_error(&provider, "missing code");
     };
-    let (pending, claims) = match super::oidc::finish(&app, &provider, &state, &code).await {
-        Ok(v) => v,
-        Err(e) => return sign_in_error(&e),
-    };
+    let browser = cookie(&headers, super::oidc::BROWSER_COOKIE).unwrap_or_default();
+    let (pending, claims) =
+        match super::oidc::finish(&app, &provider, &state, &code, &browser).await {
+            Ok(v) => v,
+            Err(e) => return oidc_error(&provider, &e),
+        };
+    if let Some(uid) = pending.link_user_id {
+        // The account that started the link must still be the one signed in here.
+        let same = match cookie(&headers, SESSION_COOKIE) {
+            Some(t) => matches!(load_session(&app, &t).await,
+                Ok(Some((_, u, stage))) if u.id == uid && stage == "full"),
+            None => false,
+        };
+        if !same {
+            return sign_in_error("expired");
+        }
+    }
     match oidc_complete(&app, &provider, pending, claims, ip, ua(&headers)).await {
         Ok(r) => r,
-        Err(e) => sign_in_error(
-            &e.body["message"]
-                .as_str()
-                .map(str::to_string)
-                .unwrap_or_else(|| "login failed".into()),
-        ),
+        Err(OidcError::Code(c)) => sign_in_error(c),
+        Err(OidcError::Api(e)) => oidc_error(&provider, &e.body.to_string()),
+    }
+}
+
+/// Why a verified identity does not sign in: a code of the sign-in page, or an internal error.
+enum OidcError {
+    Code(&'static str),
+    Api(ApiError),
+}
+
+impl<E: Into<ApiError>> From<E> for OidcError {
+    fn from(e: E) -> Self {
+        OidcError::Api(e.into())
     }
 }
 
@@ -759,7 +922,7 @@ async fn oidc_complete(
     c: super::oidc::Claims,
     ip: IpAddr,
     ua: Option<&str>,
-) -> ApiResult<Response> {
+) -> Result<Response, OidcError> {
     let existing: Option<(i64,)> =
         sqlx::query_as("SELECT user_id FROM oidc_identities WHERE issuer = ? AND subject = ?")
             .bind(&c.issuer)
@@ -769,9 +932,7 @@ async fn oidc_complete(
     if let Some(uid) = pending.link_user_id {
         if let Some((other,)) = existing {
             if other != uid {
-                return Err(ApiError::conflict(
-                    "This identity is linked to another account",
-                ));
+                return Err(OidcError::Code("linked"));
             }
         } else {
             sqlx::query("INSERT INTO oidc_identities (user_id, provider, issuer, subject, created_at) VALUES (?,?,?,?,?)")
@@ -789,12 +950,10 @@ async fn oidc_complete(
     let user = match existing {
         Some((uid,)) => user_by_id(app, uid)
             .await?
-            .ok_or_else(|| ApiError::forbidden_msg("Account not found"))?,
+            .ok_or(OidcError::Code("no_account"))?,
         None => {
             if !super::oidc::auto_create(app, provider) {
-                return Err(ApiError::forbidden_msg(
-                    "No account is linked to this identity",
-                ));
+                return Err(OidcError::Code("no_account"));
             }
             let base: String = c
                 .preferred_username
@@ -836,7 +995,7 @@ async fn oidc_complete(
                         break;
                     }
                     Err(e) if e.status == StatusCode::BAD_REQUEST => continue,
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(e.into()),
                 }
             }
             let user = user.ok_or_else(|| ApiError::conflict("could not allocate a username"))?;
@@ -852,7 +1011,7 @@ async fn oidc_complete(
         }
     };
     if !user.active() {
-        return Err(ApiError::forbidden_msg("Your account is blocked"));
+        return Err(OidcError::Code("blocked"));
     }
     record_verified_email(app, &c, user.id).await?;
     let (token, methods) = complete_first_factor(app, &user, ip, ua, false).await?;
@@ -876,4 +1035,24 @@ async fn oidc_complete(
         Redirect::to(&target).into_response(),
         super::session_cookie_header(&token, max_age),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn redirects_stay_on_the_site() {
+        let go = |r: &str| super::safe_redirect(Some(r.into()));
+        assert_eq!(go("/a/b?c=d#e"), "/a/b?c=d#e");
+        for bad in [
+            "//evil.example",
+            "/\t/evil.example",
+            "/\n/evil.example",
+            "/\\evil.example",
+            "https://evil.example",
+            "/ /x",
+            "",
+        ] {
+            assert_eq!(go(bad), "/", "{bad:?}");
+        }
+    }
 }

@@ -16,7 +16,8 @@ use crate::state::{App, AppState, TtlMap};
 pub struct PushCtx {
     pub project_id: i64,
     pub user_id: i64,
-    pub access: i64,
+    /// The personal access token of the push.
+    pub token_id: Option<i64>,
     /// A push to the project's wiki repository: no protected branches, no project events.
     pub wiki: bool,
 }
@@ -28,24 +29,22 @@ fn pushes<R>(f: impl FnOnce(&TtlMap<String, PushCtx>) -> R) -> R {
     f(g.get_or_insert_with(TtlMap::default))
 }
 
-pub fn register_push(_app: &App, project_id: i64, user_id: i64, access: i64, wiki: bool) -> String {
-    let token = crate::crypto::b64url(&crate::crypto::random_bytes::<24>());
-    pushes(|m| {
-        m.insert(
-            token.clone(),
-            PushCtx {
-                project_id,
-                user_id,
-                access,
-                wiki,
-            },
-            Duration::from_secs(3600),
-        )
-    });
-    token
+/// The token of a push in progress, forgotten when its git process has ended.
+pub struct PushToken(pub String);
+
+impl Drop for PushToken {
+    fn drop(&mut self) {
+        forget(&self.0);
+    }
 }
 
-fn lookup(token: &str) -> Option<PushCtx> {
+pub fn register_push(ctx: PushCtx) -> PushToken {
+    let token = crate::crypto::b64url(&crate::crypto::random_bytes::<24>());
+    pushes(|m| m.insert(token.clone(), ctx, Duration::from_secs(3600)));
+    PushToken(token)
+}
+
+pub fn lookup(token: &str) -> Option<PushCtx> {
     pushes(|m| {
         let v = m.take(&token.to_string());
         if let Some(v) = &v {
@@ -176,7 +175,15 @@ pub fn run_hook(name: &str) -> i32 {
 
 /// Server side: accept hook connections on the Unix socket.
 pub async fn serve(app: AppState) -> Result<(), String> {
-    let path = app.cfg.socket_path();
+    let path = app.cfg.socket.clone();
+    if let Some(dir) = app.cfg.socket_dir() {
+        use std::os::unix::fs::DirBuilderExt;
+        // Fails if it exists: it must be ours alone.
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(dir)
+            .map_err(|e| format!("creating {}: {e}", dir.display()))?;
+    }
     let _ = std::fs::remove_file(&path);
     let listener = tokio::net::UnixListener::bind(&path)
         .map_err(|e| format!("binding {}: {e}", path.display()))?;
@@ -222,10 +229,8 @@ async fn handle(app: &AppState, req: HookRequest) -> HookResponse {
         };
     };
     match req.hook.as_str() {
-        "pre-receive" | "post-receive" if ctx.wiki => {
-            if req.hook == "post-receive" {
-                forget(&req.token);
-            }
+        "post-receive" if ctx.wiki => {
+            forget(&req.token);
             HookResponse {
                 ok: true,
                 message: String::new(),
@@ -314,7 +319,50 @@ pub fn matching_rule<'a>(
     })
 }
 
-async fn pre_receive(app: &App, ctx: &PushCtx, updates: &[RefUpdate]) -> Result<(), String> {
+/// The pusher's access now: the request may have started long before, and the user may have been
+/// blocked or removed, or the token revoked, while it was being sent.
+async fn current_access(app: &App, ctx: &PushCtx) -> Result<i64, String> {
+    let e = |e: crate::error::ApiError| format!("{:?}", e.body);
+    let user = crate::auth::user_by_id(app, ctx.user_id).await.map_err(e)?;
+    let Some(user) = user.filter(|u| u.active()) else {
+        return Ok(0);
+    };
+    if let Some(id) = ctx.token_id {
+        let valid: Option<i64> = sqlx::query_scalar(
+            "SELECT id FROM personal_access_tokens WHERE id = ? AND revoked = 0 AND (expires_at IS NULL OR expires_at > date('now'))",
+        )
+        .bind(id)
+        .fetch_optional(&app.db)
+        .await
+        .map_err(|e| e.to_string())?;
+        if valid.is_none() {
+            return Ok(0);
+        }
+    }
+    if user.is_admin {
+        return Ok(crate::models::OWNER);
+    }
+    let Some(p) = crate::events::load_project(app, ctx.project_id)
+        .await
+        .map_err(e)?
+    else {
+        return Ok(0);
+    };
+    let level = crate::perm::member_level(app, &p, user.id)
+        .await
+        .map_err(e)?;
+    Ok(level.unwrap_or(0))
+}
+
+pub async fn pre_receive(app: &App, ctx: &PushCtx, updates: &[RefUpdate]) -> Result<(), String> {
+    let access = current_access(app, ctx).await?;
+    if access < DEVELOPER {
+        return Err("You are not allowed to push code to this project.".into());
+    }
+    // The wiki has no protected branches.
+    if ctx.wiki {
+        return Ok(());
+    }
     let rules = protected_branches(app, ctx.project_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -342,19 +390,13 @@ async fn pre_receive(app: &App, ctx: &PushCtx, updates: &[RefUpdate]) -> Result<
                         "You are not allowed to force push code to a protected branch on this project. (branch {branch})"
                     ));
                 }
-                if rule.push_access_level == 0 || ctx.access < rule.push_access_level {
+                if rule.push_access_level == 0 || access < rule.push_access_level {
                     return Err(format!(
                         "You are not allowed to push code to protected branches on this project. (branch {branch})"
                     ));
                 }
-            } else if ctx.access < DEVELOPER {
-                return Err("You are not allowed to push code to this project.".into());
             }
-        } else if u.refname.starts_with("refs/tags/") {
-            if ctx.access < DEVELOPER {
-                return Err("You are not allowed to create tags on this project.".into());
-            }
-        } else {
+        } else if !u.refname.starts_with("refs/tags/") {
             return Err(format!("You are not allowed to push to {}.", u.refname));
         }
     }

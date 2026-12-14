@@ -1,8 +1,12 @@
 // Job log parsing: ANSI SGR colors -> CSS classes, GitLab section markers -> collapsible sections.
 // Output is plain data ({t: text, c: class}) rendered as text nodes, so no HTML is ever built.
-const SECTION = /section_(start|end):(\d+):([A-Za-z0-9_.-]+)(?:\[([^\]]*)\])?\r?\x1b\[0K/g;
+// Every repetition is bounded: a job decides what is in its log, and a pattern that runs to the end of
+// a long line from each of its starts would freeze the page.
+const SECTION = /section_(start|end):(\d{1,20}):([A-Za-z0-9_.-]{1,255})(?:\[([^\]]{0,255})\])?\r?\x1b\[0K/g;
 // eslint-disable-next-line no-control-regex
-const ESC = /\x1b\[([0-9;?]*)([A-Za-z])|\x1b\][^\x07]*\x07|\x1b[()][A-Z0-9]|\r/g;
+const ESC = /\x1b\[([0-9;?]{0,255})([A-Za-z])|\x1b\][^\x07\x1b]{0,1024}\x07|\x1b[()][A-Z0-9]|\r/g;
+const MAX_NESTED = 50; // open sections followed
+const MAX_SEGS = 100_000; // colored pieces drawn, each an element of the page
 const COLORS = ['black', 'red', 'green', 'yellow', 'blue', 'magenta', 'cyan', 'white'];
 
 function sgr(style, params) {
@@ -65,6 +69,17 @@ export function stripTimestamps(text) {
   return out.join('\n');
 }
 
+// Keeps the colors of the last lines that fit in `max` pieces; the others become one piece each.
+export function capSegments(lines, max = MAX_SEGS) {
+  let left = max;
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    const l = lines[i];
+    if (l.segs.length > 1 && l.segs.length > left) l.segs = [{ t: l.segs.map((s) => s.t).join(''), c: '' }];
+    left -= l.segs.length;
+  }
+  return lines;
+}
+
 // Returns {lines: [{n, segs, owner, header}], sections: [{id, name, start, end, collapsed, parent}]}.
 // `owner` is the innermost open section of a line; a header line is owned by its section's parent.
 export function parseLog(text) {
@@ -75,7 +90,9 @@ export function parseLog(text) {
   const raw = stripTimestamps(text).split('\n');
   if (raw[raw.length - 1] === '') raw.pop();
   raw.forEach((input, idx) => {
-    const line = input.replace(/\r+$/, '');
+    let end = input.length;
+    while (input[end - 1] === '\r') end -= 1;
+    const line = input.slice(0, end);
     let header = null;
     let hadMarker = false;
     let rest = '';
@@ -89,7 +106,7 @@ export function parseLog(text) {
       if (kind === 'start') {
         const s = { id: sections.length, name, start: Number(ts), end: null, collapsed: /collapsed=true/.test(opts || ''), parent: stack.length ? stack[stack.length - 1].id : null };
         sections.push(s);
-        stack.push(s);
+        if (stack.length < MAX_NESTED) stack.push(s);
         header = s.id;
       } else {
         const at = stack.map((s) => s.name).lastIndexOf(name);

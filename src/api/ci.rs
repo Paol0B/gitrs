@@ -12,7 +12,7 @@ use super::{created, no_content};
 use crate::auth::Auth;
 use crate::ci::pipeline::{self, CreateError, JobRow, PipelineRow};
 use crate::error::{ApiError, ApiResult};
-use crate::models::{DEVELOPER, MAINTAINER};
+use crate::models::DEVELOPER;
 use crate::params::{Params, paginated};
 use crate::perm::{self, ProjectCtx};
 use crate::state::{App, AppState};
@@ -193,10 +193,12 @@ async fn latest(
         .text("ref")
         .or_else(|| c.project.default_branch.clone())
         .ok_or_else(|| ApiError::not_found("Pipeline"))?;
+    let tag = crate::ci::reports::names_tag(&app, c.id(), &r).await?;
     let pl: PipelineRow = sqlx::query_as(
-        "SELECT * FROM pipelines WHERE project_id = ? AND ref = ? AND parent_pipeline_id IS NULL ORDER BY id DESC LIMIT 1",
+        "SELECT * FROM pipelines WHERE project_id = ? AND tag = ? AND ref = ? AND parent_pipeline_id IS NULL ORDER BY id DESC LIMIT 1",
     )
     .bind(c.id())
+    .bind(tag)
     .bind(&r)
     .fetch_optional(&app.db)
     .await?
@@ -266,20 +268,10 @@ async fn create(
             .ok_or_else(|| ApiError::bad_request("Reference not found"))?
     };
     // Running a pipeline on a protected ref needs the right to push or merge there.
-    if !tag {
-        let rules = crate::git::hooks::protected_branches(&app, c.id()).await?;
-        if let Some(rule) = crate::git::hooks::matching_rule(&rules, &r)
-            && c.access
-                < rule
-                    .push_access_level
-                    .max(1)
-                    .min(rule.merge_access_level.max(1))
-            && c.access < MAINTAINER
-        {
-            return Err(ApiError::forbidden_msg(
-                "You do not have permission to run a pipeline on this protected branch",
-            ));
-        }
+    if !pipeline::can_run(&app, c.id(), &r, tag, c.access).await? {
+        return Err(ApiError::forbidden_msg(
+            "You do not have permission to run a pipeline on this protected branch",
+        ));
     }
     let source = if matches!(auth.via, crate::auth::Via::Session) {
         "web"
@@ -344,6 +336,17 @@ async fn remove(
     Ok(no_content())
 }
 
+/// Starting jobs again, or manual ones, needs the rights that creating their pipeline needs.
+async fn require_run(app: &App, c: &ProjectCtx, pipeline_id: i64) -> ApiResult<()> {
+    let pl = load_pipeline(app, c, pipeline_id).await?;
+    if pipeline::can_run_jobs(app, &pl, c.access).await? {
+        return Ok(());
+    }
+    Err(ApiError::forbidden_msg(
+        "You do not have permission to run jobs on this protected branch",
+    ))
+}
+
 async fn retry(
     State(app): State<AppState>,
     auth: Auth,
@@ -352,6 +355,7 @@ async fn retry(
     let c = perm::project_ctx(&app, &auth, &id).await?;
     c.require(DEVELOPER)?;
     let pl = load_pipeline(&app, &c, pid).await?;
+    require_run(&app, &c, pl.id).await?;
     pipeline::retry_pipeline(&app, pl.id, c.user.as_ref()).await?;
     let pl = load_pipeline(&app, &c, pid).await?;
     Ok(created(
@@ -411,7 +415,7 @@ async fn job_list(app: &App, c: &ProjectCtx, p: &Params, where_: String) -> ApiR
     .await?;
     let mut items = vec![];
     for j in &rows {
-        items.push(pipeline::job_json(app, &c.project, j, None, true).await?);
+        items.push(pipeline::job_json(app, c, j, None, true).await?);
     }
     Ok(paginated(
         &app.cfg.external_url,
@@ -491,9 +495,7 @@ async fn job(
 ) -> ApiResult<Json<Value>> {
     let c = ctx(&app, &auth, &id).await?;
     let j = load_job(&app, &c, jid).await?;
-    Ok(Json(
-        pipeline::job_json(&app, &c.project, &j, None, true).await?,
-    ))
+    Ok(Json(pipeline::job_json(&app, &c, &j, None, true).await?))
 }
 
 async fn trace(
@@ -542,10 +544,11 @@ async fn retry_job(
     if !matches!(j.status.as_str(), "success" | "failed" | "canceled") || j.retried {
         return Err(ApiError::forbidden_msg("Job is not retryable"));
     }
+    require_run(&app, &c, j.pipeline_id).await?;
     let new_id = pipeline::retry_job(&app, j.id, c.user.as_ref(), false).await?;
     let nj = load_job(&app, &c, new_id).await?;
     Ok(created(
-        pipeline::job_json(&app, &c.project, &nj, None, true).await?,
+        pipeline::job_json(&app, &c, &nj, None, true).await?,
     ))
 }
 
@@ -559,9 +562,7 @@ async fn cancel_job(
     let j = load_job(&app, &c, jid).await?;
     pipeline::cancel_job(&app, &j).await?;
     let j = load_job(&app, &c, jid).await?;
-    Ok(created(
-        pipeline::job_json(&app, &c.project, &j, None, true).await?,
-    ))
+    Ok(created(pipeline::job_json(&app, &c, &j, None, true).await?))
 }
 
 async fn play_job(
@@ -581,6 +582,7 @@ async fn play_job(
         ));
     }
     let j = load_job(&app, &c, jid).await?;
+    require_run(&app, &c, j.pipeline_id).await?;
     let j = if j.status == "manual" {
         pipeline::play_job(&app, &j, &user).await?
     } else if matches!(j.status.as_str(), "success" | "failed" | "canceled")
@@ -592,7 +594,5 @@ async fn play_job(
     } else {
         return Err(ApiError::bad_request("Unplayable Job"));
     };
-    Ok(Json(
-        pipeline::job_json(&app, &c.project, &j, None, false).await?,
-    ))
+    Ok(Json(pipeline::job_json(&app, &c, &j, None, false).await?))
 }

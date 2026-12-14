@@ -3,8 +3,12 @@
 //! artifacts are browsed through their index (`zip`, in `spawn_blocking`) and always served as
 //! attachments with `nosniff`, so an HTML artifact never runs in gitrs' origin.
 
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap};
-use std::io::{BufRead, BufReader, Read};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::body::Body;
 use axum::extract::{Path, State};
@@ -26,6 +30,14 @@ use crate::state::{App, AppState};
 /// Test cases read for one pipeline at most.
 pub const MAX_CASES: usize = 100_000;
 const MAX_OUTPUT: usize = 10 * 1024;
+/// Text (names and output) of the cases returned for one pipeline at most; past it outputs are cut.
+const MAX_TEXT: usize = 32 << 20;
+/// A report may expand to this much, and one tag or text in it to this much: the parser holds one
+/// at a time.
+const MAX_XML: u64 = 512 << 20;
+const MAX_XML_EVENT: u64 = 32 << 20;
+/// Open elements, which the XML reader keeps the names of.
+const MAX_XML_DEPTH: usize = 1000;
 
 pub fn router() -> Router<AppState> {
     let p = "/api/v4/projects/{id}";
@@ -80,19 +92,65 @@ pub struct Case {
     pub output: String,
 }
 
-/// Reads a JUnit XML document: totals, and the cases themselves when `collect`. Fails beyond
-/// `max_cases` cases.
+impl Case {
+    fn text(&self) -> usize {
+        self.name.len()
+            + self.classname.len()
+            + self.file.as_ref().map_or(0, String::len)
+            + self.output.len()
+    }
+}
+
+/// A reader that fails after `total` bytes, or `left` bytes before `left` is set again.
+struct Metered<R> {
+    inner: R,
+    total: u64,
+    left: Rc<Cell<u64>>,
+}
+
+impl<R: BufRead> Read for Metered<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let mut data = self.fill_buf()?;
+        let n = data.read(buf)?;
+        self.consume(n);
+        Ok(n)
+    }
+}
+
+impl<R: BufRead> BufRead for Metered<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        if self.left.get() == 0 || self.total == 0 {
+            return Err(std::io::Error::other("the report is too large"));
+        }
+        self.inner.fill_buf()
+    }
+    fn consume(&mut self, n: usize) {
+        self.total = self.total.saturating_sub(n as u64);
+        self.left.set(self.left.get().saturating_sub(n as u64));
+        self.inner.consume(n);
+    }
+}
+
+/// Reads a JUnit XML document: totals, and the cases themselves with at most `text` bytes of names
+/// and output when given. Fails beyond `max_cases` cases.
 pub fn parse_junit<R: BufRead>(
     reader: R,
     max_cases: usize,
-    collect: bool,
+    text: Option<usize>,
 ) -> Result<(Summary, Vec<Case>), String> {
-    let mut r = quick_xml::Reader::from_reader(reader);
+    let left = Rc::new(Cell::new(0));
+    let mut r = quick_xml::Reader::from_reader(Metered {
+        inner: reader,
+        total: MAX_XML,
+        left: left.clone(),
+    });
+    let mut text_left = text.unwrap_or(0);
     let mut buf = vec![];
     let mut sum = Summary::default();
     let mut cases = vec![];
     let mut cur: Option<Case> = None;
     let mut in_text = false;
+    let mut depth: usize = 0;
     let attr = |e: &quick_xml::events::BytesStart, k: &str| -> Option<String> {
         e.attributes()
             .flatten()
@@ -111,28 +169,44 @@ pub fn parse_junit<R: BufRead>(
         time: attr(e, "time").and_then(|t| t.parse().ok()).unwrap_or(0.0),
         output: String::new(),
     };
-    let finish = |c: Case, sum: &mut Summary, cases: &mut Vec<Case>| -> Result<(), String> {
-        sum.total += 1;
-        sum.time += c.time;
-        match c.status {
-            "failed" => sum.failed += 1,
-            "error" => sum.error += 1,
-            "skipped" => sum.skipped += 1,
-            _ => sum.success += 1,
-        }
-        if sum.total as usize > max_cases {
-            return Err(format!("more than {max_cases} test cases"));
-        }
-        if collect {
-            cases.push(c);
-        }
-        Ok(())
-    };
+    let mut finish =
+        |mut c: Case, sum: &mut Summary, cases: &mut Vec<Case>| -> Result<(), String> {
+            sum.total += 1;
+            sum.time += c.time;
+            match c.status {
+                "failed" => sum.failed += 1,
+                "error" => sum.error += 1,
+                "skipped" => sum.skipped += 1,
+                _ => sum.success += 1,
+            }
+            if sum.total as usize > max_cases {
+                return Err(format!("more than {max_cases} test cases"));
+            }
+            if text.is_some() {
+                if c.text() > text_left {
+                    c.output = String::new();
+                }
+                text_left = text_left
+                    .checked_sub(c.text())
+                    .ok_or("the names of the test cases are too long")?;
+                cases.push(c);
+            }
+            Ok(())
+        };
     loop {
-        match r
+        left.set(MAX_XML_EVENT);
+        let event = r
             .read_event_into(&mut buf)
-            .map_err(|e| format!("invalid XML: {e}"))?
-        {
+            .map_err(|e| format!("invalid XML: {e}"))?;
+        match &event {
+            Event::Start(_) if depth == MAX_XML_DEPTH => {
+                return Err("the report is nested too deeply".into());
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        match event {
             Event::Start(e) if e.local_name().as_ref() == "testcase" => cur = Some(new_case(&e)),
             Event::Empty(e) if e.local_name().as_ref() == "testcase" => {
                 finish(new_case(&e), &mut sum, &mut cases)?
@@ -188,6 +262,11 @@ fn push_output(out: &mut String, s: &str) {
     }
 }
 
+fn open_report(path: &std::path::Path) -> Result<impl BufRead + use<>, String> {
+    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    Ok(BufReader::new(flate2::read::GzDecoder::new(f)))
+}
+
 /// Counts a stored (gzip) report: called after its upload.
 pub async fn summarize(app: &App, j: &JobRow) -> ApiResult<()> {
     let path = pipeline::junit_path(app, j.project_id, j.id);
@@ -198,8 +277,7 @@ pub async fn summarize(app: &App, j: &JobRow) -> ApiResult<()> {
         .await?;
     let left = MAX_CASES.saturating_sub(others as usize);
     let res = tokio::task::spawn_blocking(move || -> Result<Summary, String> {
-        let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-        parse_junit(BufReader::new(flate2::read::GzDecoder::new(f)), left, false).map(|(s, _)| s)
+        parse_junit(open_report(&path)?, left, None).map(|(s, _)| s)
     })
     .await
     .map_err(ApiError::internal)?;
@@ -250,22 +328,27 @@ async fn report_jobs(app: &App, pipeline_id: i64) -> ApiResult<Vec<(i64, String,
     .await?)
 }
 
+/// The cases of a job's report, within what is left of the pipeline's `MAX_CASES` and `MAX_TEXT`.
 async fn read_cases(
     app: &App,
     project_id: i64,
     job_id: i64,
+    left: &mut (usize, usize),
 ) -> ApiResult<Result<(Summary, Vec<Case>), String>> {
     let path = pipeline::junit_path(app, project_id, job_id);
-    tokio::task::spawn_blocking(move || -> Result<(Summary, Vec<Case>), String> {
-        let f = std::fs::File::open(&path).map_err(|e| e.to_string())?;
-        parse_junit(
-            BufReader::new(flate2::read::GzDecoder::new(f)),
-            MAX_CASES,
-            true,
-        )
+    let (max_cases, text) = *left;
+    let res = tokio::task::spawn_blocking(move || {
+        parse_junit(open_report(&path)?, max_cases, Some(text))
     })
     .await
-    .map_err(ApiError::internal)
+    .map_err(ApiError::internal)?;
+    if let Ok((s, cases)) = &res {
+        left.0 = left.0.saturating_sub(s.total as usize);
+        left.1 = left
+            .1
+            .saturating_sub(cases.iter().map(Case::text).sum::<usize>());
+    }
+    Ok(res)
 }
 
 fn counts(s: &Summary) -> Value {
@@ -282,8 +365,9 @@ async fn test_report(
     let (_ctx, pl) = pipeline_ctx(&app, &auth, &id, pid).await?;
     let mut total = Summary::default();
     let mut suites = vec![];
+    let mut left = (MAX_CASES, MAX_TEXT);
     for (jid, name, project, perr) in report_jobs(&app, pl.id).await? {
-        let (s, cases, err) = match read_cases(&app, project, jid).await? {
+        let (s, cases, err) = match read_cases(&app, project, jid, &mut left).await? {
             Ok((s, c)) => (s, c, if perr.is_empty() { None } else { Some(perr) }),
             Err(e) => (Summary::default(), vec![], Some(e)),
         };
@@ -349,8 +433,9 @@ async fn test_report_summary(
 /// Failing cases of a pipeline as (suite, classname, name).
 async fn failures(app: &App, pipeline_id: i64) -> ApiResult<BTreeSet<(String, String, String)>> {
     let mut out = BTreeSet::new();
+    let mut left = (MAX_CASES, MAX_TEXT);
     for (jid, name, project, _) in report_jobs(app, pipeline_id).await? {
-        if let Ok((_, cases)) = read_cases(app, project, jid).await? {
+        if let Ok((_, cases)) = read_cases(app, project, jid, &mut left).await? {
             for c in cases
                 .into_iter()
                 .filter(|c| matches!(c.status, "failed" | "error"))
@@ -429,9 +514,63 @@ async fn job_ctx(app: &App, auth: &Auth, id: &str, jid: i64) -> ApiResult<(Proje
     Ok((ctx, j))
 }
 
+/// What a zip archive may make the server read before its first file: the index, of which every
+/// entry stays in memory while the archive is open.
+const MAX_ZIP_INDEX: u64 = 16 << 20;
+const MAX_ENTRIES: usize = 100_000;
+/// Limits of a recursive listing, whose size grows with the square of the depth.
+const MAX_PATH: usize = 4096;
+const MAX_LEVELS: usize = 128;
+const MAX_LISTING: usize = 32 << 20;
+
+/// A file that fails once more than `left` bytes were read from it.
+pub struct ZipFile {
+    inner: BufReader<std::fs::File>,
+    left: Arc<AtomicU64>,
+}
+
+impl Read for ZipFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        let left = self.left.load(Ordering::Relaxed);
+        if n as u64 > left {
+            return Err(std::io::Error::other("the archive's index is too large"));
+        }
+        if left != u64::MAX {
+            self.left.store(left - n as u64, Ordering::Relaxed);
+        }
+        Ok(n)
+    }
+}
+
+impl Seek for ZipFile {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.inner.seek(pos)
+    }
+}
+
+/// Opens a zip archive someone uploaded; one with an index over `MAX_ZIP_INDEX` is refused before
+/// it is in memory.
+pub fn open_zip(path: &std::path::Path) -> Result<zip::ZipArchive<ZipFile>, String> {
+    let left = Arc::new(AtomicU64::new(MAX_ZIP_INDEX));
+    let file = ZipFile {
+        inner: BufReader::new(std::fs::File::open(path).map_err(|e| e.to_string())?),
+        left: left.clone(),
+    };
+    let z = zip::ZipArchive::new(file).map_err(|e| e.to_string())?;
+    if z.len() > MAX_ENTRIES {
+        return Err("too many files in the archive".into());
+    }
+    left.store(u64::MAX, Ordering::Relaxed);
+    Ok(z)
+}
+
 fn safe_path(p: &str) -> String {
     p.trim_matches('/').to_string()
 }
+
+const TOO_DEEP: &str =
+    "the archive is too large to be listed recursively: list one directory at a time";
 
 /// `GET P/jobs/:id/artifacts/tree?path=&recursive=`: the archive's entries directly under `path`,
 /// or every entry below it.
@@ -450,9 +589,9 @@ async fn artifacts_tree(
     let recursive = p.flag("recursive")?;
     let entries =
         tokio::task::spawn_blocking(move || -> Result<Vec<(String, bool, u64)>, String> {
-            let f = std::fs::File::open(&file).map_err(|_| "no artifacts".to_string())?;
-            let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+            let mut z = open_zip(&file)?;
             let mut out: HashMap<String, (bool, u64)> = HashMap::new();
+            let mut listed = 0;
             for i in 0..z.len() {
                 let e = z.by_index(i).map_err(|e| e.to_string())?;
                 let name = e.name().map_err(|e| e.to_string())?.to_string();
@@ -460,11 +599,29 @@ async fn artifacts_tree(
                     continue;
                 };
                 // Keys are paths relative to `dir`: one level, or every directory on the way.
-                let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
-                let depths = if recursive { 1..=parts.len() } else { 1..=1 };
-                for k in depths {
-                    let is_dir = k < parts.len() || e.is_dir();
-                    let entry = out.entry(parts[..k].join("/")).or_insert((is_dir, 0));
+                let rest = rest.trim_end_matches('/');
+                let ends = rest
+                    .match_indices('/')
+                    .map(|(i, _)| i)
+                    .chain(std::iter::once(rest.len()));
+                let levels = if recursive { MAX_LEVELS + 1 } else { 1 };
+                if recursive && rest.len() > MAX_PATH {
+                    return Err(TOO_DEEP.into());
+                }
+                for (k, end) in ends.take(levels).enumerate() {
+                    if k == MAX_LEVELS {
+                        return Err(TOO_DEEP.into());
+                    }
+                    let is_dir = end < rest.len() || e.is_dir();
+                    let path = &rest[..end];
+                    if !out.contains_key(path) {
+                        listed += path.len();
+                        if listed > MAX_LISTING {
+                            return Err(TOO_DEEP.into());
+                        }
+                        out.insert(path.to_string(), (is_dir, 0));
+                    }
+                    let entry = out.get_mut(path).expect("inserted");
                     entry.0 |= is_dir;
                     if !is_dir {
                         entry.1 = e.size();
@@ -478,7 +635,13 @@ async fn artifacts_tree(
         })
         .await
         .map_err(ApiError::internal)?
-        .map_err(|_| ApiError::not_found("Artifact"))?;
+        .map_err(|e| {
+            if e == TOO_DEEP {
+                ApiError::bad_request(e)
+            } else {
+                ApiError::not_found("Artifact")
+            }
+        })?;
     let base = p.text("path").map(|d| safe_path(&d)).unwrap_or_default();
     Ok(Json(Value::Array(
         entries
@@ -491,6 +654,30 @@ async fn artifacts_tree(
     )))
 }
 
+/// One file of an archive, with its size. The index is dropped once the file is found: a slow
+/// download must not keep it in memory.
+fn open_entry(path: &std::path::Path, name: &str) -> Result<(u64, Box<dyn Read + Send>), String> {
+    let mut z = open_zip(path)?;
+    let (start, compressed, size, method) = {
+        let e = z.by_name(name).map_err(|e| e.to_string())?;
+        if e.is_dir() {
+            return Err("not a file".into());
+        }
+        let start = e.data_start().ok_or("the entry has no data")?;
+        (start, e.compressed_size(), e.size(), e.compression())
+    };
+    drop(z);
+    let mut f = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    f.seek(SeekFrom::Start(start)).map_err(|e| e.to_string())?;
+    let data = f.take(compressed);
+    let data: Box<dyn Read + Send> = match method {
+        zip::CompressionMethod::Stored => Box::new(data),
+        zip::CompressionMethod::Deflated => Box::new(flate2::read::DeflateDecoder::new(data)),
+        other => return Err(format!("unsupported compression {other}")),
+    };
+    Ok((size, Box::new(data.take(size))))
+}
+
 /// Streams one file of a job's archive, always as an attachment.
 async fn serve_entry(app: &App, j: &JobRow, path: &str) -> ApiResult<Response> {
     let file = pipeline::artifact_path(app, j.project_id, j.id);
@@ -499,39 +686,32 @@ async fn serve_entry(app: &App, j: &JobRow, path: &str) -> ApiResult<Response> {
     let (meta_tx, meta_rx) = tokio::sync::oneshot::channel::<Result<u64, String>>();
     let n2 = name.clone();
     tokio::task::spawn_blocking(move || {
-        let open = || -> Result<zip::ZipArchive<std::fs::File>, String> {
-            let f = std::fs::File::open(&file).map_err(|e| e.to_string())?;
-            zip::ZipArchive::new(f).map_err(|e| e.to_string())
-        };
-        let mut z = match open() {
-            Ok(z) => z,
+        let mut entry = match open_entry(&file, &n2) {
+            Ok((size, e)) => {
+                let _ = meta_tx.send(Ok(size));
+                e
+            }
             Err(e) => {
                 let _ = meta_tx.send(Err(e));
                 return;
             }
         };
-        let mut entry = match z.by_name(&n2) {
-            Ok(e) if !e.is_dir() => e,
-            _ => {
-                let _ = meta_tx.send(Err("not found".into()));
-                return;
-            }
-        };
-        let _ = meta_tx.send(Ok(entry.size()));
+        // Blocking threads are few: a client that stalls loses its own.
+        let rt = tokio::runtime::Handle::current();
+        let mut pace = crate::git::cmd::Pace::default();
         let mut buf = vec![0u8; 64 * 1024];
         loop {
             match entry.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    if tx
-                        .blocking_send(Ok(Bytes::copy_from_slice(&buf[..n])))
-                        .is_err()
-                    {
+                    let sent = tx.send(Ok(Bytes::copy_from_slice(&buf[..n])));
+                    if !matches!(rt.block_on(pace.wait(sent)), Some(Ok(()))) {
                         break;
                     }
+                    pace.moved(n);
                 }
                 Err(e) => {
-                    let _ = tx.blocking_send(Err(e));
+                    rt.block_on(pace.wait(tx.send(Err(e))));
                     break;
                 }
             }
@@ -576,13 +756,30 @@ async fn artifact_file(
     serve_entry(&app, &j, &path).await
 }
 
-/// The latest successful job named `job` on `ref_name` that kept artifacts.
+/// Whether a ref name means a tag: a branch of the same name comes first.
+pub async fn names_tag(app: &App, project_id: i64, ref_name: &str) -> ApiResult<bool> {
+    let name = ref_name.to_string();
+    app.repos
+        .with(app.cfg.repo_path(project_id), move |r| {
+            let is = |kind: &str| {
+                crate::git::repo::resolve_commit(r, &format!("refs/{kind}/{name}")).is_some()
+            };
+            Ok(!is("heads") && is("tags"))
+        })
+        .await
+}
+
+/// The latest successful job named `job` on `ref_name` that kept artifacts. As when a pipeline is
+/// created, the name is a branch's if there is one: a tag named like a (protected) branch must not
+/// stand in for it.
 async fn latest_job(app: &App, ctx: &ProjectCtx, ref_name: &str, job: &str) -> ApiResult<JobRow> {
+    let tag = names_tag(app, ctx.id(), ref_name).await?;
     sqlx::query_as(
         "SELECT j.* FROM jobs j JOIN pipelines p ON p.id = j.pipeline_id JOIN job_artifacts a ON a.job_id = j.id AND a.file_type = 'archive' \
-         WHERE j.project_id = ? AND p.ref = ? AND j.name = ? AND j.status = 'success' ORDER BY j.id DESC LIMIT 1",
+         WHERE j.project_id = ? AND p.tag = ? AND p.ref = ? AND j.name = ? AND j.status = 'success' ORDER BY j.id DESC LIMIT 1",
     )
     .bind(ctx.id())
+    .bind(tag)
     .bind(ref_name)
     .bind(job)
     .fetch_optional(&app.db)
@@ -623,12 +820,64 @@ mod tests {
         let x = br#"<testsuites><testsuite name="s"><testcase name="a" classname="c" time="0.5"/>
 <testcase name="b" classname="c"><failure message="boom">trace</failure></testcase>
 <testcase name="d" classname="c"><skipped/></testcase><testcase name="e" classname="c"><error/></testcase></testsuite></testsuites>"#;
-        let (s, cases) = super::parse_junit(&x[..], 100, true).unwrap();
+        let (s, cases) = super::parse_junit(&x[..], 100, Some(1000)).unwrap();
         assert_eq!(
             (s.total, s.success, s.failed, s.skipped, s.error),
             (4, 1, 1, 1, 1)
         );
         assert_eq!(cases[1].output, "boom\ntrace");
-        assert!(super::parse_junit(&x[..], 3, false).is_err());
+        assert!(super::parse_junit(&x[..], 3, None).is_err());
+        // Past the text limit outputs go first, then names are an error.
+        let (_, cases) = super::parse_junit(&x[..], 100, Some(10)).unwrap();
+        assert_eq!(
+            (cases[1].name.as_str(), cases[1].output.as_str()),
+            ("b", "")
+        );
+        assert!(super::parse_junit(&x[..], 100, Some(3)).is_err());
+    }
+
+    #[test]
+    fn a_huge_text_is_refused_while_it_is_read() {
+        let x = b"<testsuite><testcase name=\"a\"><failure>"
+            .chain(std::io::repeat(b'x'))
+            .take(super::MAX_XML);
+        use std::io::Read;
+        let e = super::parse_junit(std::io::BufReader::new(x), 10, None).unwrap_err();
+        assert!(e.contains("too large"), "{e}");
+        let deep = "<a>".repeat(2000);
+        let e = super::parse_junit(deep.as_bytes(), 10, None).unwrap_err();
+        assert!(e.contains("nested"), "{e}");
+        let flat = format!("<testsuite>{}</testsuite>", "<a></a>".repeat(2000));
+        assert!(super::parse_junit(flat.as_bytes(), 10, None).is_ok());
+    }
+
+    fn zip_of(names: impl Iterator<Item = String>) -> std::path::PathBuf {
+        use std::io::Write;
+        let path =
+            std::env::temp_dir().join(format!("gitrs-zip-{}.zip", crate::crypto::random_alnum(12)));
+        let mut w = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+        let o = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Stored);
+        for n in names {
+            w.start_file(n, o).unwrap();
+            w.write_all(b"x").unwrap();
+        }
+        w.finish().unwrap();
+        path
+    }
+
+    #[test]
+    fn archives_with_a_huge_index_are_not_opened() {
+        let ok = zip_of((0..1000).map(|i| format!("dir/{i}.txt")));
+        assert_eq!(super::open_zip(&ok).unwrap().len(), 1000);
+        let (size, mut r) = super::open_entry(&ok, "dir/7.txt").unwrap();
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut r, &mut s).unwrap();
+        assert_eq!((size, s.as_str()), (1, "x"));
+        // 300 names of 60 KB make an index of 18 MB.
+        let big = zip_of((0..300).map(|i| format!("{i}{}", "y".repeat(60_000))));
+        assert!(super::open_zip(&big).is_err());
+        let _ = std::fs::remove_file(ok);
+        let _ = std::fs::remove_file(big);
     }
 }

@@ -14,6 +14,7 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 
 use super::{created, no_content};
 use crate::auth::Auth;
+use crate::auth::routes::ClientIp;
 use crate::db;
 use crate::entities;
 use crate::error::{ApiError, ApiResult};
@@ -255,6 +256,7 @@ async fn file(
 /// Streams a blob with safe headers (never rendered as HTML by the browser).
 pub async fn stream_blob(
     app: &App,
+    client: &str,
     project_id: i64,
     blob: gix::ObjectId,
     size: u64,
@@ -276,19 +278,14 @@ pub async fn stream_blob(
         (Body::from(data), binary)
     } else {
         // Large blobs are streamed by `git cat-file`, outside the server's memory.
-        let permit = cmd::permit(app).await?;
+        let permit = cmd::client_permit(app, client).await?;
         let mut c = cmd::command(app, Some(&app.cfg.repo_path(project_id)));
         c.args(["cat-file", "blob", &blob.to_string()])
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let mut child = c.spawn().map_err(ApiError::internal)?;
-        let stdout = child.stdout.take().expect("piped");
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-            drop(permit);
-        });
+        let child = c.spawn().map_err(ApiError::internal)?;
         (
-            Body::from_stream(tokio_util::io::ReaderStream::new(stdout)),
+            Body::from_stream(cmd::stream_output(child, false, permit)),
             true,
         )
     };
@@ -333,6 +330,7 @@ pub async fn stream_blob(
 async fn file_raw(
     State(app): State<AppState>,
     auth: Auth,
+    ClientIp(ip): ClientIp,
     Path((id, file_path)): Path<(String, String)>,
     p: Params,
 ) -> ApiResult<Response> {
@@ -386,6 +384,7 @@ async fn file_raw(
     }
     stream_blob(
         &app,
+        &cmd::client_key(auth.user_id(), ip),
         ctx.id(),
         meta.id,
         meta.size,
@@ -398,6 +397,7 @@ async fn file_raw(
 async fn blob_raw(
     State(app): State<AppState>,
     auth: Auth,
+    ClientIp(ip): ClientIp,
     Path((id, sha)): Path<(String, String)>,
 ) -> ApiResult<Response> {
     let ctx = code_ctx(&app, &auth, &id).await?;
@@ -409,7 +409,8 @@ async fn blob_raw(
         })
         .await?
         .ok_or_else(|| ApiError::not_found("Blob"))?;
-    stream_blob(&app, ctx.id(), blob, size, &sha, false).await
+    let client = cmd::client_key(auth.user_id(), ip);
+    stream_blob(&app, &client, ctx.id(), blob, size, &sha, false).await
 }
 
 async fn blame(
@@ -585,6 +586,7 @@ async fn compare(
 async fn archive(
     State(app): State<AppState>,
     auth: Auth,
+    ClientIp(ip): ClientIp,
     Path((id, seg)): Path<(String, String)>,
     p: Params,
 ) -> ApiResult<Response> {
@@ -616,7 +618,7 @@ async fn archive(
         })
         .collect();
     let prefix = format!("{}-{}", ctx.project.path, rev_name);
-    let permit = cmd::permit(&app).await?;
+    let permit = cmd::client_permit(&app, &cmd::client_key(auth.user_id(), ip)).await?;
     let mut c = cmd::command(&app, Some(&app.cfg.repo_path(ctx.id())));
     c.arg("archive")
         .arg(format!("--format={format}"))
@@ -626,13 +628,8 @@ async fn archive(
         c.arg("--").arg(path);
     }
     c.stdout(Stdio::piped()).stderr(Stdio::null());
-    let mut child = c.spawn().map_err(ApiError::internal)?;
-    let stdout = child.stdout.take().expect("piped");
-    tokio::spawn(async move {
-        let _ = child.wait().await;
-        drop(permit);
-    });
-    let mut r = Response::new(Body::from_stream(tokio_util::io::ReaderStream::new(stdout)));
+    let child = c.spawn().map_err(ApiError::internal)?;
+    let mut r = Response::new(Body::from_stream(cmd::stream_output(child, false, permit)));
     let h = r.headers_mut();
     let ct = match format {
         "zip" => "application/zip",

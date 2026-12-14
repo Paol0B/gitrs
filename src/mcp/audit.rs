@@ -39,6 +39,21 @@ pub fn reduce(tool: &str, args: &Value) -> Value {
         if tool == "set_variable" && o.contains_key("value") {
             o.insert("value".into(), json!("[redacted]"));
         }
+        // Variables given to a pipeline: whatever their shape, only their names are kept.
+        if let Some(vars) = o.get_mut("variables") {
+            match vars {
+                Value::Object(m) => m.values_mut().for_each(|v| *v = json!("[redacted]")),
+                Value::Array(l) => {
+                    for v in l.iter_mut() {
+                        match v.get_mut("value") {
+                            Some(x) => *x = json!("[redacted]"),
+                            None => *v = json!("[redacted]"),
+                        }
+                    }
+                }
+                other => *other = json!("[redacted]"),
+            }
+        }
         if tool == "commit_files"
             && let Some(Value::Array(actions)) = o.get_mut("actions")
         {

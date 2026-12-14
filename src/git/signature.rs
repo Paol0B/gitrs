@@ -13,7 +13,6 @@ pub enum Signature {
 pub struct Parsed {
     pub payload: Vec<u8>,
     pub signature: Signature,
-    pub committer_email: String,
 }
 
 impl Parsed {
@@ -25,14 +24,13 @@ impl Parsed {
     }
 }
 
-/// Splits a raw commit object into payload, signature and committer email. None if unsigned or
-/// the signature cannot be read.
+/// Splits a raw commit object into payload and signature. None if unsigned or the signature cannot
+/// be read.
 pub fn parse_commit(raw: &[u8]) -> Option<Parsed> {
     let mut payload = Vec::with_capacity(raw.len());
     let mut sig = String::new();
     let mut in_sig = false;
     let mut in_headers = true;
-    let mut committer_email = String::new();
     for line in raw.split_inclusive(|b| *b == b'\n') {
         if in_headers {
             if in_sig && line.first() == Some(&b' ') {
@@ -44,12 +42,6 @@ pub fn parse_commit(raw: &[u8]) -> Option<Parsed> {
                 sig.push_str(&String::from_utf8_lossy(rest));
                 in_sig = true;
                 continue;
-            }
-            if let Some(rest) = line.strip_prefix(b"committer ") {
-                let s = String::from_utf8_lossy(rest);
-                if let (Some(a), Some(b)) = (s.find('<'), s.find('>')) {
-                    committer_email = s[a + 1..b].to_string();
-                }
             }
             if line == b"\n" {
                 in_headers = false;
@@ -65,11 +57,7 @@ pub fn parse_commit(raw: &[u8]) -> Option<Parsed> {
     } else {
         return None;
     };
-    Some(Parsed {
-        payload,
-        signature,
-        committer_email,
-    })
+    Some(Parsed { payload, signature })
 }
 
 pub fn ssh_fingerprint(sig: &ssh_key::SshSig) -> String {

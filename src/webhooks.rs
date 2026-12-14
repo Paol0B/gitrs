@@ -585,9 +585,21 @@ pub async fn check_target(
     Ok((host, first))
 }
 
+/// The IPv4 address a gateway would reach for an IPv6 one: IPv4-mapped and IPv4-compatible
+/// addresses, NAT64 (64:ff9b::/96) and 6to4 (2002::/16).
+fn embedded_v4(v6: std::net::Ipv6Addr) -> Option<std::net::Ipv4Addr> {
+    let s = v6.segments();
+    let (hi, lo) = match s {
+        [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => (hi, lo),
+        [0x2002, hi, lo, ..] => (hi, lo),
+        _ => return None,
+    };
+    Some(((u32::from(hi) << 16) | u32::from(lo)).into())
+}
+
 pub fn blocked_ip(ip: IpAddr, allow_local: bool) -> Result<(), String> {
     let ip = match ip {
-        IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(ip),
+        IpAddr::V6(v6) => embedded_v4(v6).map(IpAddr::V4).unwrap_or(ip),
         v4 => v4,
     };
     let (always, private) = match ip {
@@ -608,11 +620,13 @@ pub fn blocked_ip(ip: IpAddr, allow_local: bool) -> Result<(), String> {
         IpAddr::V6(v6) => {
             let s = v6.segments();
             (
-                v6.is_loopback()
-                    || v6.is_unspecified()
-                    || v6.is_multicast()
-                    || (s[0] & 0xffc0) == 0xfe80,
-                (s[0] & 0xfe00) == 0xfc00,
+                // Loopback and unspecified are IPv4-compatible: handled above. Teredo and local-use
+                // NAT64 (RFC 8215) carry an IPv4 address whose place depends on the network.
+                v6.is_multicast()
+                    || (s[0] & 0xffc0) == 0xfe80
+                    || (s[0] == 0x2001 && s[1] == 0)
+                    || (s[0] == 0x64 && s[1] == 0xff9b),
+                (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0,
             )
         }
     };
@@ -685,6 +699,9 @@ pub async fn deliver(app: &App, job: &Value, attempt: i64) -> Result<(), String>
     }
 }
 
+/// Characters of a receiver's response kept in the delivery history.
+const MAX_RESPONSE: usize = 16 * 1024;
+
 async fn send(
     app: &App,
     url: &str,
@@ -715,10 +732,17 @@ async fn send(
     if let Some(t) = token.and_then(|t| app.key.decrypt_str(t)) {
         req = req.header("X-Gitlab-Token", t);
     }
-    let resp = req.send().await.map_err(|e| e.to_string())?;
+    let mut resp = req.send().await.map_err(|e| e.to_string())?;
     let status = resp.status().as_u16();
-    let text = resp.text().await.unwrap_or_default();
-    Ok((status, text.chars().take(16 * 1024).collect()))
+    // Only the start is kept, so only the start is read (a character is at most 4 bytes).
+    let mut data = vec![];
+    while data.len() < 4 * MAX_RESPONSE
+        && let Ok(Some(chunk)) = resp.chunk().await
+    {
+        data.extend_from_slice(&chunk);
+    }
+    let text = String::from_utf8_lossy(&data);
+    Ok((status, text.chars().take(MAX_RESPONSE).collect()))
 }
 
 #[cfg(test)]
@@ -735,5 +759,28 @@ mod tests {
         assert!(blocked_ip("10.0.0.5".parse().unwrap(), true).is_ok());
         assert!(blocked_ip("fd00::1".parse().unwrap(), false).is_err());
         assert!(blocked_ip("93.184.216.34".parse().unwrap(), false).is_ok());
+        // IPv4 addresses inside IPv6 ones follow the IPv4 rules.
+        for a in [
+            "::",
+            "::127.0.0.1",
+            "64:ff9b::a9fe:a9fe",
+            "64:ff9b:1::a9fe:a9fe",
+            "2002:7f00:1::",
+            "2002:a9fe:a9fe::1",
+            "2001:0:1::1",
+        ] {
+            assert!(blocked_ip(a.parse().unwrap(), true).is_err(), "{a}");
+        }
+        for a in ["fec0::1", "64:ff9b::10.0.0.5", "2002:c0a8:101::1"] {
+            assert!(blocked_ip(a.parse().unwrap(), false).is_err(), "{a}");
+            assert!(blocked_ip(a.parse().unwrap(), true).is_ok(), "{a}");
+        }
+        for a in [
+            "2606:4700::1111",
+            "64:ff9b::93.184.216.34",
+            "2001:4860::8888",
+        ] {
+            assert!(blocked_ip(a.parse().unwrap(), false).is_ok(), "{a}");
+        }
     }
 }

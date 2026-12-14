@@ -8,14 +8,17 @@
       Runners run this project's jobs. Project runners serve only the projects they are enabled for; instance runners serve every project and are managed by an administrator.
     </p>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
-    <runner-token v-if="token" :token="token" @dismiss="token = ''" />
+    <runner-token v-if="token" :token="token" :title="tokenTitle" @dismiss="token = ''" />
     <div class="gl-mb-3 gl-flex gl-items-center gl-gap-3">
       <h3 class="gl-m-0 gl-grow gl-heading-4">{{ kindName }} runners</h3>
       <gl-button v-if="canCreate" @click="openForm">New {{ kindName.toLowerCase() }} runner</gl-button>
     </div>
+    <p class="gl-text-subtle">
+      A runner takes jobs as long as whoever registered it is {{ group ? 'an Owner of its group' : 'a Maintainer of the project' }}. To keep the runner of someone who left, reset its token and register it again.
+    </p>
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
     <template v-else>
-      <gl-table :items="ownRunners" :fields="group ? fields.slice(0, 2) : fields" show-empty :empty-text="`No ${kindName.toLowerCase()} runners yet.`" stacked="md">
+      <gl-table :items="ownRunners" :fields="canCreate ? fields : fields.slice(0, 2)" show-empty :empty-text="`No ${kindName.toLowerCase()} runners yet.`" stacked="md">
         <template #cell(runner)="{ item }">
           <span class="gl-inline-flex gl-items-center gl-gap-2">
             <gl-icon name="status-active" :size="12" :variant="dot(item)" />
@@ -24,7 +27,10 @@
         </template>
         <template #cell(status)="{ item }">{{ statusText(item) }}</template>
         <template #cell(actions)="{ item }">
-          <gl-button size="small" variant="danger" category="secondary" @click="disable(item)">Remove from project</gl-button>
+          <gl-button size="small" @click="pause(item)">{{ item.paused ? 'Resume' : 'Pause' }}</gl-button>
+          <gl-button size="small" @click="resetToken(item)">Reset token</gl-button>
+          <gl-button v-if="project" size="small" variant="danger" category="secondary" @click="disable(item)">Remove from project</gl-button>
+          <gl-button size="small" variant="danger" category="secondary" @click="remove(item)">Delete</gl-button>
         </template>
       </gl-table>
 
@@ -83,7 +89,7 @@ export default {
   components: { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, GlModal, GlTable, GlToggle, RunnerToken },
   props: { project: { type: Object, default: null }, group: { type: Object, default: null } },
   data: () => ({
-    runners: [], loading: true, error: '', token: '', toggling: false, showForm: false, form: {}, saving: false, formError: '',
+    runners: [], loading: true, error: '', token: '', tokenTitle: undefined, toggling: false, showForm: false, form: {}, saving: false, formError: '',
     fields: [
       { key: 'runner', label: 'Runner' },
       { key: 'status', label: 'Status' },
@@ -141,6 +147,7 @@ export default {
           ...target, description: this.form.description, tag_list: tags.join(','),
           run_untagged: this.form.run_untagged, locked: false, paused: false,
         });
+        this.tokenTitle = undefined;
         this.token = r.token;
         this.showForm = false;
         await this.load();
@@ -150,15 +157,36 @@ export default {
         this.saving = false;
       }
     },
-    async disable(r) {
-      const body = `Remove runner #${r.id} from this project? It stops taking this project's jobs. When no project uses it any more, only an administrator can delete it.`;
-      if (!(await confirmAction({ title: 'Remove runner', body, ok: 'Remove runner' }))) return;
+    async act(fn) {
+      this.error = '';
       try {
-        await api.del(projectApi(this.project, `/runners/${r.id}`));
+        await fn();
         await this.load();
       } catch (e) {
         this.error = e.message;
       }
+    },
+    pause(r) {
+      return this.act(() => api.put(`/runners/${r.id}`, { paused: !r.paused }));
+    },
+    async resetToken(r) {
+      const body = `Reset the token of runner #${r.id}? Machines registered with the current token stop taking jobs until you register them again with the new one.`;
+      if (!(await confirmAction({ title: 'Reset token', body, ok: 'Reset token' }))) return;
+      await this.act(async () => {
+        const { token } = await api.post(`/runners/${r.id}/reset_authentication_token`);
+        this.tokenTitle = `New token of runner #${r.id}`;
+        this.token = token;
+      });
+    },
+    async remove(r) {
+      const body = `Delete runner #${r.id}? It stops taking jobs at once.`;
+      if (!(await confirmAction({ title: 'Delete runner', body, ok: 'Delete runner' }))) return;
+      await this.act(() => api.del(`/runners/${r.id}`));
+    },
+    async disable(r) {
+      const body = `Remove runner #${r.id} from this project? It stops taking this project's jobs. When no project uses it any more, only an administrator can delete it.`;
+      if (!(await confirmAction({ title: 'Remove runner', body, ok: 'Remove runner' }))) return;
+      await this.act(() => api.del(projectApi(this.project, `/runners/${r.id}`)));
     },
     async toggleShared(on) {
       this.toggling = true;

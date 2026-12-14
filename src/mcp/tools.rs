@@ -2066,7 +2066,7 @@ async fn search_code(c: Arc<Call>) -> R {
     let regex = c.b("regex").unwrap_or(false);
     let case = c.b("case_sensitive").unwrap_or(false);
     let app = &c.app;
-    let _permit = crate::git::cmd::permit(app).await.map_err(api_err)?;
+    let _permits = crate::git::cmd::scan_permit(app).await.map_err(api_err)?;
     let mut cmd = crate::git::cmd::command(app, Some(&app.cfg.repo_path(c.pid())));
     cmd.args([
         "grep",
@@ -2905,7 +2905,25 @@ async fn list_mr_discussions(c: Arc<Call>) -> R {
     ))
 }
 
+/// Quick actions that merge or move branches have tools with their own level and pattern checks: a
+/// text that hides one is refused whole, so that nobody runs it later either (editing a description
+/// runs its commands as the editor).
+fn no_branch_commands(c: &Call, field: &str) -> Result<(), ToolError> {
+    use crate::api::quick::{NOT_FOR_MCP, split};
+    let (_, cmds) = split(c.s(field).unwrap_or_default(), |n| NOT_FOR_MCP.contains(&n));
+    match cmds.first() {
+        None => Ok(()),
+        Some((name, _)) => Err(inv(
+            field,
+            format!(
+                "The quick action /{name} is not available to MCP tokens: use merge_mr or update_mr"
+            ),
+        )),
+    }
+}
+
 async fn create_mr(c: Arc<Call>) -> R {
+    no_branch_commands(&c, "description")?;
     let body = issuable_body(&c, false).await?;
     let v = c.post(&c.pp("/merge_requests"), body).await?;
     ok(o([
@@ -2915,6 +2933,7 @@ async fn create_mr(c: Arc<Call>) -> R {
 }
 
 async fn update_mr(c: Arc<Call>) -> R {
+    no_branch_commands(&c, "description")?;
     let body = issuable_body(&c, true).await?;
     let iid = c.i("iid").unwrap_or(0);
     let v = c
@@ -2928,6 +2947,7 @@ async fn update_mr(c: Arc<Call>) -> R {
 }
 
 async fn add_mr_comment(c: Arc<Call>) -> R {
+    no_branch_commands(&c, "body")?;
     let iid = c.i("iid").unwrap_or(0);
     let base = c.pp(&format!("/merge_requests/{iid}/discussions"));
     let body = c.rs("body");
@@ -3028,6 +3048,8 @@ async fn merge_mr(c: Arc<Call>) -> R {
         c.check_branch(&mr.source_branch)?;
     }
     let mut body = json!({"sha": c.rs("expected_sha"), "should_remove_source_branch": del});
+    // The branch just checked is the one to merge into, whatever update_mr does meanwhile.
+    body[crate::api::mrs::AGREED_TARGET] = json!(mr.target_branch);
     if let Some(s) = c.b("squash") {
         body["squash"] = json!(s);
     }

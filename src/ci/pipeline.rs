@@ -10,7 +10,8 @@ use crate::db;
 use crate::entities;
 use crate::error::{ApiError, ApiResult};
 use crate::git::repo;
-use crate::models::{Project, User};
+use crate::models::{DEVELOPER, MAINTAINER, Project, REPORTER, User};
+use crate::perm::{self, ProjectCtx};
 use crate::state::App;
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -142,6 +143,37 @@ pub async fn ref_protected(
     }
     let rules = crate::git::hooks::protected_branches(app, project_id).await?;
     Ok(crate::git::hooks::matching_rule(&rules, refname).is_some())
+}
+
+/// May someone with `access` start pipelines and jobs on the ref? Developers may; on a protected
+/// branch, whoever may push or merge there (level 0 is "No one"), and Maintainers.
+pub async fn can_run(
+    app: &App,
+    project_id: i64,
+    refname: &str,
+    tag: bool,
+    access: i64,
+) -> ApiResult<bool> {
+    if tag || !(DEVELOPER..MAINTAINER).contains(&access) {
+        return Ok(access >= DEVELOPER);
+    }
+    let rules = crate::git::hooks::protected_branches(app, project_id).await?;
+    Ok(
+        crate::git::hooks::matching_rule(&rules, refname).is_none_or(|r| {
+            [r.push_access_level, r.merge_access_level]
+                .iter()
+                .any(|l| *l > 0 && access >= *l)
+        }),
+    )
+}
+
+/// `can_run` for the jobs of an existing pipeline: one that got protected variables keeps needing
+/// the rights of a protected branch, also when the branch is no longer protected.
+pub async fn can_run_jobs(app: &App, pl: &PipelineRow, access: i64) -> ApiResult<bool> {
+    if pl.protected && !ref_protected(app, pl.project_id, &pl.r#ref, pl.tag).await? {
+        return Ok(access >= MAINTAINER);
+    }
+    can_run(app, pl.project_id, &pl.r#ref, pl.tag, access).await
 }
 
 /// CI/CD variables visible to a pipeline (protected ones only on protected refs): those of the
@@ -316,6 +348,9 @@ pub async fn commit_vars(
     }
     v
 }
+
+/// The longest job timeout (GitLab's: one month), in seconds.
+const MAX_JOB_TIMEOUT: u64 = 30 * 86400;
 
 /// Parse passes needed at most: each pass may ask for more project/remote includes.
 const INCLUDE_PASSES: usize = 12;
@@ -600,7 +635,10 @@ pub async fn create_inner(
         for j in &d.jobs {
             let mut defn = def_json(j);
             defn["global_variables"] = globals.clone();
-            let timeout = j.timeout_secs.unwrap_or(app.cfg.default_job_timeout) as i64;
+            let timeout = j
+                .timeout_secs
+                .unwrap_or(app.cfg.default_job_timeout)
+                .min(MAX_JOB_TIMEOUT) as i64;
             let jid: i64 = sqlx::query_scalar(
                 "INSERT INTO jobs (project_id, pipeline_id, name, stage, stage_idx, status, when_, allow_failure, definition, tags, user_id, timeout, created_at, updated_at) \
                  VALUES (?,?,?,?,?,'created',?,?,?,?,?,?,?,?) RETURNING id",
@@ -955,6 +993,58 @@ pub async fn cancel_pipeline(app: &App, pipeline_id: i64) -> ApiResult<()> {
     update_status(app, pipeline_id).await
 }
 
+/// Cancels the queued and running jobs of a user who is going away.
+pub async fn cancel_user_jobs(app: &App, user_id: i64) -> ApiResult<()> {
+    let jobs: Vec<JobRow> = sqlx::query_as(
+        "SELECT * FROM jobs WHERE user_id = ? AND status IN ('created','pending','running')",
+    )
+    .bind(user_id)
+    .fetch_all(&app.db)
+    .await?;
+    for j in jobs {
+        cancel_job(app, &j).await?;
+    }
+    Ok(())
+}
+
+/// May jobs of this user run in the project? Those of a deleted user have none.
+pub async fn may_run(app: &App, project_id: i64, user_id: Option<i64>) -> ApiResult<bool> {
+    let Some(id) = user_id else {
+        return Ok(false);
+    };
+    match crate::auth::user_by_id(app, id).await? {
+        Some(u) => crate::auth::active_developer(app, project_id, &u).await,
+        None => Ok(false),
+    }
+}
+
+/// Cancels the queued and running jobs of users who may no longer run them: deleted, blocked,
+/// removed from the project or left below Developer. Their tokens are refused at once
+/// (`auth::job_token`).
+pub async fn cancel_revoked_jobs(app: &App) -> ApiResult<()> {
+    let pairs: Vec<(i64, Option<i64>)> = sqlx::query_as(
+        "SELECT DISTINCT project_id, user_id FROM jobs WHERE status IN ('created','pending','running')",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    for (project_id, user_id) in pairs {
+        if may_run(app, project_id, user_id).await? {
+            continue;
+        }
+        let jobs: Vec<JobRow> = sqlx::query_as(
+            "SELECT * FROM jobs WHERE project_id = ? AND user_id IS ? AND status IN ('created','pending','running')",
+        )
+        .bind(project_id)
+        .bind(user_id)
+        .fetch_all(&app.db)
+        .await?;
+        for j in jobs {
+            cancel_job(app, &j).await?;
+        }
+    }
+    Ok(())
+}
+
 pub async fn retry_pipeline(app: &App, pipeline_id: i64, user: Option<&User>) -> ApiResult<()> {
     for j in latest_jobs(app, pipeline_id).await? {
         if matches!(j.status.as_str(), "failed" | "canceled") {
@@ -1039,7 +1129,12 @@ pub async fn expire_artifacts(app: &App) -> ApiResult<()> {
     Ok(())
 }
 
-/// Running jobs the runner stopped reporting on for longer than their timeout are failed.
+/// After its timeout the runner ends a job by itself; one still running this long after (seconds)
+/// is not being ended. Only the start time counts: a job can keep `updated_at` fresh.
+const OVERTIME: i64 = 3600;
+
+/// Running jobs the runner stopped reporting on for longer than their timeout, or that run well
+/// past it, are failed.
 pub async fn fail_stuck_jobs(app: &App) -> ApiResult<()> {
     let jobs: Vec<JobRow> =
         sqlx::query_as("SELECT * FROM jobs WHERE status IN ('running','canceling') AND downstream_pipeline_id IS NULL")
@@ -1048,7 +1143,14 @@ pub async fn fail_stuck_jobs(app: &App) -> ApiResult<()> {
     let now = chrono::Utc::now();
     for j in jobs {
         let last = db::parse_time(&j.updated_at).unwrap_or(now);
-        if (now - last).num_seconds() > j.timeout.max(600) {
+        let start = j
+            .started_at
+            .as_deref()
+            .and_then(db::parse_time)
+            .unwrap_or(now);
+        if (now - last).num_seconds() > j.timeout.max(600)
+            || (now - start).num_seconds() > j.timeout.saturating_add(OVERTIME)
+        {
             let status = if j.status == "canceling" {
                 "canceled"
             } else {
@@ -1158,11 +1260,12 @@ pub async fn pipeline_full(app: &App, p: &Project, pl: &PipelineRow) -> ApiResul
 
 pub async fn job_json(
     app: &App,
-    p: &Project,
+    ctx: &ProjectCtx,
     j: &JobRow,
     pl: Option<&PipelineRow>,
     full: bool,
 ) -> ApiResult<Value> {
+    let p = &ctx.project;
     let pl_owned;
     let pl = match pl {
         Some(pl) => pl,
@@ -1199,7 +1302,7 @@ pub async fn job_json(
         "project": {"ci_job_token_scope_enabled": false},
     });
     if super::bridge::is_bridge(&j.def()) {
-        // Another project's pipeline is shown only when that project is not private.
+        // Another project's pipeline is shown only to those who read that project's code.
         let down = match j.downstream_pipeline_id {
             Some(d) => pipeline(app, d).await?,
             None => None,
@@ -1207,7 +1310,9 @@ pub async fn job_json(
         v["downstream_pipeline"] = match down {
             Some(dp) if dp.project_id == p.id => pipeline_basic(app, p, &dp),
             Some(dp) => match crate::events::load_project(app, dp.project_id).await? {
-                Some(dproj) if dproj.visibility != "private" => pipeline_basic(app, &dproj, &dp),
+                Some(dproj) if reads_code(app, ctx, &dproj).await? => {
+                    pipeline_basic(app, &dproj, &dp)
+                }
                 _ => Value::Null,
             },
             None => Value::Null,
@@ -1261,6 +1366,19 @@ pub async fn job_json(
         o.insert("tag_list".into(), json!(j.tag_list()));
     }
     Ok(v)
+}
+
+/// Does the caller of `ctx` read the code of another project? (A job token reads only its own.)
+async fn reads_code(app: &App, ctx: &ProjectCtx, p: &Project) -> ApiResult<bool> {
+    let user = ctx.user.as_ref().filter(|_| ctx.job_id.is_none());
+    let level = match user {
+        Some(u) => perm::member_level(app, p, u.id).await?,
+        None => None,
+    };
+    Ok(perm::visible(p, user, level)
+        && (p.visibility != "private"
+            || user.is_some_and(|u| u.is_admin)
+            || level.unwrap_or(0) >= REPORTER))
 }
 
 async fn pipeline_hook(app: &App, pipeline_id: i64) -> ApiResult<()> {

@@ -84,6 +84,8 @@ if (mode === "serve") {
     }
     console.log("ok -", msg);
   };
+  // The flow finishes only in the browser that started it: its cookie goes with the callback.
+  const cookieOf = (r) => (r.headers.get("set-cookie") || "").split(";")[0];
   async function flow(hint) {
     const s = await fetch(`${base}/-/auth/oidc/test/start?redirect=/dashboard/projects`, { redirect: "manual" });
     check(s.status === 303 || s.status === 302, "start redirects to the provider");
@@ -91,9 +93,9 @@ if (mode === "serve") {
     check(loc.searchParams.get("code_challenge_method") === "S256" && loc.searchParams.get("nonce"), "PKCE S256 and nonce are used");
     if (hint) loc.searchParams.set("login_hint", hint);
     const a = await fetch(loc, { redirect: "manual" });
-    const cb = await fetch(a.headers.get("location"), { redirect: "manual" });
+    const cb = await fetch(a.headers.get("location"), { redirect: "manual", headers: { cookie: cookieOf(s) } });
     check([302, 303].includes(cb.status) && cb.headers.get("location") === "/dashboard/projects", `callback lands on the requested page (${cb.headers.get("location")})`);
-    const cookie = (cb.headers.get("set-cookie") || "").split(";")[0];
+    const cookie = cookieOf(cb);
     const sess = await (await fetch(`${base}/-/session`, { headers: { cookie } })).json();
     return sess.user;
   }
@@ -103,11 +105,16 @@ if (mode === "serve") {
   check(u2 && u2.id === u1.id, "second login maps to the same account (iss + sub)");
   const u3 = await flow("other-sub");
   check(u3 && u3.id !== u1.id && u3.username.startsWith("oidc-alice"), `a different subject is a different account (${u3 && u3.username})`);
-  // A replayed callback (state already used) is refused.
+  // A callback opened in another browser, or replayed (state already used), is refused.
   const s = await fetch(`${base}/-/auth/oidc/test/start`, { redirect: "manual" });
   const a = await fetch(s.headers.get("location"), { redirect: "manual" });
   const cbUrl = a.headers.get("location");
-  await fetch(cbUrl, { redirect: "manual" });
-  const replay = await fetch(cbUrl, { redirect: "manual" });
-  check((replay.headers.get("location") || "").startsWith("/users/sign_in?error="), "a replayed callback is refused");
+  const headers = { cookie: cookieOf(s) };
+  const refused = (r) => (r.headers.get("location") || "").startsWith("/users/sign_in?error=");
+  check(refused(await fetch(cbUrl, { redirect: "manual" })), "a callback without the browser's cookie is refused");
+  const s2 = await fetch(`${base}/-/auth/oidc/test/start`, { redirect: "manual", headers });
+  const a2 = await fetch(s2.headers.get("location"), { redirect: "manual" });
+  const cb2 = a2.headers.get("location");
+  check(!refused(await fetch(cb2, { redirect: "manual", headers })), "the same browser finishes the flow");
+  check(refused(await fetch(cb2, { redirect: "manual", headers })), "a replayed callback is refused");
 }

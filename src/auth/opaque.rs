@@ -28,7 +28,8 @@ pub struct OpaqueServer {
 
 pub struct PendingLogin {
     pub state: ServerLogin<Suite>,
-    pub user_id: Option<i64>,
+    /// The user and the password record the login was started against.
+    pub user: Option<(i64, Vec<u8>)>,
     pub username: String,
 }
 

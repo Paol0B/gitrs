@@ -19,6 +19,10 @@
           <gl-form-group label="Confirm new password" label-for="pw2" :state="pwMismatch ? false : null" invalid-feedback="Passwords do not match.">
             <gl-form-input id="pw2" v-model="pw2" type="password" autocomplete="new-password" :state="pwMismatch ? false : null" />
           </gl-form-group>
+          <gl-form-checkbox v-model="revokeTokens" class="gl-mb-4">
+            Also revoke my access tokens
+            <template #help>Personal access tokens and MCP tokens. Choose this if someone else may have used your account.</template>
+          </gl-form-checkbox>
           <gl-button type="submit" variant="confirm" :loading="pwBusy" :disabled="pw.length < min || pw !== pw2">
             {{ sec.has_password ? 'Change password' : 'Set password' }}
           </gl-button>
@@ -119,21 +123,21 @@
 </template>
 
 <script>
-import { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../../api';
 import { confirmAction } from '../../confirm';
 import TimeAgo from '../../components/TimeAgo.vue';
 import { MIN_PASSWORD, opaqueRegister } from '../../opaque';
 import { session } from '../../session';
-import { download } from '../../utils';
+import { download, signInError } from '../../utils';
 import { creationOptions, credentialToJSON, webauthnSupported } from '../../webauthn';
 
 export default {
   name: 'SecuritySettings',
-  components: { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, TimeAgo },
+  components: { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, TimeAgo },
   data: () => ({
     session, sec: null, error: '', notice: '', min: MIN_PASSWORD,
-    pw: '', pw2: '', pwBusy: false,
+    pw: '', pw2: '', pwBusy: false, revokeTokens: false,
     totpSetup: null, qr: '', totpCode: '', totpBusy: false, recoveryCodes: null,
     webauthn: webauthnSupported(), passkeyName: '', pkBusy: false,
   }),
@@ -148,6 +152,7 @@ export default {
   },
   created() {
     document.title = 'Password and authentication · gitrs';
+    this.error = signInError(this.$route.query.error);
     this.load();
   },
   methods: {
@@ -169,11 +174,12 @@ export default {
         await opaqueRegister(
           this.pw,
           (registrationRequest) => api.post('/-/profile/password/start', { registrationRequest }),
-          (registrationRecord) => api.post('/-/profile/password/finish', { registrationRecord }),
+          (registrationRecord) => api.post('/-/profile/password/finish', { registrationRecord, revoke_tokens: this.revokeTokens }),
         );
         this.pw = '';
         this.pw2 = '';
-        this.notice = 'Password updated.';
+        this.notice = this.revokeTokens ? 'Password updated and access tokens revoked.' : 'Password updated.';
+        this.revokeTokens = false;
         await this.load();
       } catch (e) {
         this.error = e.message;
@@ -257,8 +263,13 @@ export default {
         this.error = e.message;
       }
     },
-    link(p) {
-      window.location.assign(`/-/auth/oidc/${encodeURIComponent(p.name)}/start?link=1&redirect=${encodeURIComponent('/-/user_settings/security')}`);
+    async link(p) {
+      try {
+        const { url } = await api.post(`/-/auth/oidc/${encodeURIComponent(p.name)}/link`, { redirect: '/-/user_settings/security' });
+        window.location.assign(url);
+      } catch (e) {
+        this.error = e.message;
+      }
     },
     async unlink(i) {
       if (!(await confirmAction({ title: 'Disconnect account', body: `Disconnect ${this.providerLabel(i.provider)}? You will no longer be able to sign in with it.`, ok: 'Disconnect' }))) return;

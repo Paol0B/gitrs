@@ -53,11 +53,13 @@ fn reader(app: &App, auth: &Auth) -> ApiResult<User> {
 /// Writes: a full session with a valid CSRF token.
 async fn writer(app: &App, headers: &HeaderMap) -> ApiResult<User> {
     enabled(app)?;
-    let (_, _, user, stage) = crate::auth::routes::current_session(app, headers).await?;
-    if stage != "full" {
-        return Err(ApiError::unauthorized());
-    }
-    Ok(user)
+    Ok(crate::auth::routes::session_user(app, headers).await?.1)
+}
+
+/// Writes that mint or extend a credential: also a recent sign-in.
+async fn minter(app: &App, headers: &HeaderMap) -> ApiResult<User> {
+    enabled(app)?;
+    Ok(crate::auth::routes::sudo_user(app, headers).await?.1)
 }
 
 async fn tools(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<Value>> {
@@ -237,7 +239,7 @@ async fn create(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
-    let u = writer(&app, &headers).await?;
+    let u = minter(&app, &headers).await?;
     let p = body_params(b);
     if !p.has("name") {
         return Err(ApiError::validation("name", "is required"));
@@ -304,7 +306,15 @@ async fn update(
     Path(id): Path<i64>,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let u = writer(&app, &headers).await?;
+    // Pausing and resuming change no permission.
+    let only_pause = b
+        .as_object()
+        .is_some_and(|o| o.keys().all(|k| k == "paused"));
+    let u = if only_pause {
+        writer(&app, &headers).await?
+    } else {
+        minter(&app, &headers).await?
+    };
     let row = load(&app, &u, id).await?;
     if row.revoked {
         return Err(ApiError::conflict("A revoked token cannot be changed"));

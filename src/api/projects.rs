@@ -284,16 +284,37 @@ pub async fn target_namespace(
             .await
             .map_err(|_| ApiError::not_found("Namespace"))?;
         ctx.require(MAINTAINER)?;
-        if visibility_rank(visibility) > visibility_rank(&ns.visibility) {
-            return Err(ApiError::validation(
-                "visibility_level",
-                format!("{visibility} is not allowed in a {} group", ns.visibility),
-            ));
-        }
+        check_group_visibility(&ns, visibility)?;
     } else if ns.user_id != Some(user.id) {
         auth.admin()?;
     }
     Ok(ns)
+}
+
+/// A project is never more visible than its group.
+fn check_group_visibility(ns: &Namespace, visibility: &str) -> ApiResult<()> {
+    if ns.is_group() && visibility_rank(visibility) > visibility_rank(&ns.visibility) {
+        return Err(ApiError::validation(
+            "visibility_level",
+            format!("{visibility} is not allowed in a {} group", ns.visibility),
+        ));
+    }
+    Ok(())
+}
+
+/// A project and a subgroup of the same group can't share a path.
+async fn check_subgroup_path(app: &App, namespace_id: i64, path: &str) -> ApiResult<()> {
+    let clash: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM namespaces WHERE parent_id = ? AND path = ? COLLATE NOCASE",
+    )
+    .bind(namespace_id)
+    .bind(path)
+    .fetch_optional(&app.db)
+    .await?;
+    if clash.is_some() {
+        return Err(ApiError::validation("path", "has already been taken"));
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -312,17 +333,7 @@ pub async fn create_project(
     if !crate::api::repository::valid_ref_name(branch) {
         return Err(ApiError::validation("default_branch", "is invalid"));
     }
-    // A project and a subgroup of the same group can't share a path.
-    let clash: Option<i64> = sqlx::query_scalar(
-        "SELECT id FROM namespaces WHERE parent_id = ? AND path = ? COLLATE NOCASE",
-    )
-    .bind(ns.id)
-    .bind(path)
-    .fetch_optional(&app.db)
-    .await?;
-    if clash.is_some() {
-        return Err(ApiError::validation("path", "has already been taken"));
-    }
+    check_subgroup_path(app, ns.id, path).await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO projects (namespace_id, path, name, description, visibility, default_branch, created_by_id, created_at, updated_at, last_activity_at) \
          VALUES (?,?,?,?,?,?,?,?,?,?) RETURNING id",
@@ -343,6 +354,21 @@ pub async fn create_project(
         e if e.status == axum::http::StatusCode::CONFLICT => ApiError::validation("path", "has already been taken"),
         e => e,
     })?;
+    // Ids are never reused, but a database restored from a backup can be behind the files: `git init`
+    // would hand out the repository it finds.
+    if app.cfg.repo_path(id).exists() || app.cfg.wiki_path(id).exists() {
+        sqlx::query("DELETE FROM projects WHERE id = ?")
+            .bind(id)
+            .execute(&app.db)
+            .await?;
+        tracing::error!(
+            id,
+            "a repository with this id is already in the data directory"
+        );
+        return Err(ApiError::conflict(
+            "The project id is already in use on disk: try again",
+        ));
+    }
     // The default branch is born protected: push and merge for Maintainers, no force push.
     sqlx::query("INSERT INTO protected_branches (project_id, name, push_access_level, merge_access_level, allow_force_push) VALUES (?,?,40,40,0)")
         .bind(id)
@@ -524,6 +550,15 @@ async fn update(
         && !valid_path(pa)
     {
         return Err(ApiError::validation("path", "is invalid"));
+    }
+    if let Some(v) = vis.as_ref().filter(|v| **v != pr.visibility) {
+        let ns = perm::find_namespace(&app, &pr.namespace_id.to_string())
+            .await?
+            .ok_or_else(|| ApiError::not_found("Namespace"))?;
+        check_group_visibility(&ns, v)?;
+    }
+    if let Some(pa) = path.as_ref().filter(|x| **x != pr.path) {
+        check_subgroup_path(&app, pr.namespace_id, pa).await?;
     }
     if let Some(b) = p.text("default_branch")
         && Some(&b) != pr.default_branch.as_ref()
@@ -1602,10 +1637,13 @@ async fn update_hook(
     for (i, k) in HOOK_EVENTS.iter().enumerate() {
         flags.push(p.bool(k)?.unwrap_or(cur[i]));
     }
+    // The secret belongs to the receiver it was set for: a new URL needs it given again.
     let token = if p.has("token") {
         p.text("token").map(|t| app.key.encrypt_str(&t))
-    } else {
+    } else if url == h.url {
         h.token_enc.clone()
+    } else {
+        None
     };
     sqlx::query(
         "UPDATE webhooks SET url = ?, name = ?, description = ?, token_enc = ?, push_events = ?, push_events_branch_filter = ?, tag_push_events = ?, \

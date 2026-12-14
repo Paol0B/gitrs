@@ -66,7 +66,7 @@ async fn list(
 }
 
 /// `POST P/runners {runner_id}`: enables one of the caller's project runners here (the caller
-/// must be Maintainer of a project the runner already serves).
+/// must be Maintainer of a project the runner already serves), who answers for it from then on.
 async fn enable(
     State(app): State<AppState>,
     auth: Auth,
@@ -102,11 +102,13 @@ async fn enable(
         return Err(ApiError::forbidden());
     }
     sqlx::query(
-        "INSERT OR IGNORE INTO runner_projects (runner_id, project_id, created_at) VALUES (?,?,?)",
+        "INSERT INTO runner_projects (runner_id, project_id, created_at, created_by_id) VALUES (?,?,?,?) \
+         ON CONFLICT (runner_id, project_id) DO UPDATE SET created_by_id = excluded.created_by_id",
     )
     .bind(rid)
     .bind(ctx.id())
     .bind(db::now())
+    .bind(ctx.user()?.id)
     .execute(&app.db)
     .await?;
     Ok(super::created(row(&app, rid).await?))

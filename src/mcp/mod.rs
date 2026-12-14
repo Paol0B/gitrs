@@ -181,7 +181,7 @@ async fn authenticate(
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .ok_or(AuthFail::Missing)?;
-    if app.limiter.blocked(ip, None) {
+    if app.limiter.blocked(ip) {
         return Err(AuthFail::Blocked);
     }
     let row: Option<TokenRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
@@ -192,7 +192,7 @@ async fn authenticate(
     .await
     .map_err(|_| AuthFail::Internal)?;
     let Some(row) = row.filter(|r| !r.revoked && !r.expired()) else {
-        app.limiter.fail(ip, None);
+        app.limiter.fail(ip);
         return Err(AuthFail::Missing);
     };
     let user = crate::auth::user_by_id(app, row.user_id)

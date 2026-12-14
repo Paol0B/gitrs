@@ -1,7 +1,7 @@
 // Self-checks for the pure parsers (run: npm test).
 import assert from 'node:assert/strict';
 import { parseDiff, rowLines, rowMatches } from '../src/diff.js';
-import { parseLog } from '../src/joblog.js';
+import { capSegments, parseLog } from '../src/joblog.js';
 import { htmlToLines } from '../src/highlight.js';
 import { hashId } from '../src/palette.js';
 import { createRequire } from 'node:module';
@@ -53,6 +53,21 @@ console.log('selftest: ok');
   assert.ok(!text.some((t) => /2026-12-02T/.test(t)));
 }
 console.log('timestamped log ok');
+
+// Lines made to send the parser's patterns to their end over and over.
+{
+  const t = performance.now();
+  for (const part of ['\x1b]', '\x1b]x', 'section_start:1:a[', 'section_start:1:aaaaaaaa', '\x1b[1;1', '\r', '\x1b']) {
+    const r = parseLog(`${part.repeat(400_000)}x\n`);
+    assert.equal(r.lines.length, 1);
+  }
+  parseLog('section_start:1:a\r\x1b[0K\n'.repeat(60_000) + 'section_end:1:b\r\x1b[0K\n'.repeat(60_000));
+  assert.ok(performance.now() - t < 10_000, 'crafted logs take too long');
+  const many = capSegments(parseLog(`${'\x1b[1mx\x1b[0my'.repeat(60_000)}\n\x1b[31mred\x1b[0m plain\n`).lines);
+  assert.deepEqual(many.map((l) => l.segs.length), [1, 2]);
+  assert.equal(many[0].segs[0].t.length, 120_000);
+}
+console.log('crafted logs ok');
 
 // highlight.js HTML -> per-line text segments (spans crossing newlines are split).
 assert.deepEqual(

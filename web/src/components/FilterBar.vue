@@ -62,11 +62,12 @@
 <script>
 import { GlButton, GlCollapsibleListbox, GlDisclosureDropdown, GlFilteredSearch, GlIcon } from '@gitlab/ui';
 import { describeTokens, normalizeTokens, TERM } from '../filters';
+import { privateKey, RECENT, session } from '../session';
 
 const MAX_RECENT = 5;
 const load = (key) => {
   try {
-    return JSON.parse(localStorage.getItem(`gitrs:recent:${key}`)) || [];
+    return JSON.parse(localStorage.getItem(privateKey(RECENT, key))) || [];
   } catch {
     return [];
   }
@@ -100,6 +101,7 @@ export default {
       local: this.tokens ? [...this.value] : [],
       emitted: this.tokens ? normalizeTokens(this.value) : [],
       timer: null,
+      owner: session.user?.id,
     };
   },
   computed: {
@@ -188,8 +190,9 @@ export default {
       this.save();
     },
     save() {
+      if (session.user?.id !== this.owner) return; // signed out meanwhile: not this visitor's searches
       try {
-        localStorage.setItem(`gitrs:recent:${this.storageKey}`, JSON.stringify(this.recent));
+        localStorage.setItem(privateKey(RECENT, this.storageKey), JSON.stringify(this.recent));
       } catch {
         // per-browser convenience only
       }

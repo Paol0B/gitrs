@@ -1037,3 +1037,65 @@ async fn public_projects_and_job_tokens() {
         "a job token reaches only its own project"
     );
 }
+
+#[tokio::test]
+async fn an_npm_name_belongs_to_the_project_that_published_it() {
+    let e = env().await;
+    let first = project(&e, &e.alice, "public", false).await;
+    let other = project(&e, &e.alice, "public", false).await;
+    let t = pat(&e, &e.alice, r#"["api"]"#).await;
+    let auth = || Some(("authorization", format!("Bearer {t}")));
+    let put = async |pid: i64, name: &str, version: &str, data: &[u8]| {
+        let uri = format!(
+            "/api/v4/projects/{pid}/packages/npm/{}",
+            name.replace('/', "%2f")
+        );
+        let body = npm_body(name, version, data);
+        raw(&e, Method::PUT, &uri, auth(), "application/json", body)
+            .await
+            .0
+    };
+    assert_eq!(put(first, "@alice/lib", "1.0.0", b"good").await, 200);
+    assert_eq!(put(other, "@alice/lib", "9.9.9", b"evil").await, 409);
+    assert_eq!(put(first, "@alice/lib", "1.1.0", b"good").await, 200);
+    assert_eq!(
+        put(other, "unscoped", "1.0.0", b"x").await,
+        200,
+        "names outside the scope are per project"
+    );
+    // A shadow from before the rule is not served either.
+    sqlx::query("UPDATE packages SET name = '@alice/lib' WHERE name = 'unscoped'")
+        .execute(&e.app.db)
+        .await
+        .unwrap();
+    let uri = "/api/v4/packages/npm/@alice%2flib";
+    let (_, _, b) = raw(&e, Method::GET, uri, auth(), "", vec![]).await;
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["dist-tags"]["latest"], "1.1.0", "{v}");
+    // Nor does a project bring its own in from outside.
+    let g = crate::api::tests::ok(
+        &e.app,
+        &e.alice,
+        Method::POST,
+        "/api/v4/groups",
+        serde_json::json!({"name": "acme", "path": "acme"}),
+    )
+    .await;
+    let b = serde_json::json!({"name": "in", "namespace_id": g["id"]});
+    let inside = crate::api::tests::ok(&e.app, &e.alice, Method::POST, "/api/v4/projects", b).await
+        ["id"]
+        .as_i64()
+        .unwrap();
+    let outside = project(&e, &e.alice, "public", false).await;
+    assert_eq!(put(outside, "@acme/lib", "1.0.0", b"evil").await, 200);
+    assert_eq!(put(inside, "@acme/lib", "1.0.0", b"good").await, 200);
+    let r = crate::api::tests::call(
+        &e.app,
+        &e.alice,
+        Method::PUT,
+        &format!("/api/v4/projects/{outside}/transfer"),
+        serde_json::json!({"namespace": "acme"}),
+    )
+    .await;
+    assert_eq!(r.status, 400);
+}

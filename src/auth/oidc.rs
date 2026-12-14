@@ -16,12 +16,20 @@ use openidconnect::{
 use crate::config::OidcProvider;
 use crate::state::App;
 
+/// Ties a sign-in to the browser that started it, so that nobody can make another browser finish
+/// theirs.
+pub const BROWSER_COOKIE: &str = "_gitrs_oidc";
+pub const PENDING_SECS: u64 = 600;
+pub const EXPIRED: &str = "login expired, try again";
+
 pub struct PendingAuth {
     pub provider: String,
     pub verifier: PkceCodeVerifier,
     pub nonce: Nonce,
     pub redirect: String,
     pub link_user_id: Option<i64>,
+    /// The browser that started the flow (`BROWSER_COOKIE`): only it may finish it.
+    pub browser: String,
 }
 
 pub struct Claims {
@@ -115,6 +123,7 @@ pub async fn start(
     name: &str,
     redirect: String,
     link_user_id: Option<i64>,
+    browser: String,
 ) -> Result<String, String> {
     let p = provider(app, name).ok_or("unknown provider")?;
     let meta = app.oidc.metadata(app, p).await?;
@@ -144,8 +153,9 @@ pub async fn start(
             nonce,
             redirect,
             link_user_id,
+            browser,
         },
-        Duration::from_secs(600),
+        Duration::from_secs(PENDING_SECS),
     );
     Ok(url.to_string())
 }
@@ -156,14 +166,14 @@ pub async fn finish(
     name: &str,
     state: &str,
     code: &str,
+    browser: &str,
 ) -> Result<(PendingAuth, Claims), String> {
-    let pending = app
-        .ephemeral
-        .oidc
-        .take(&state.to_string())
-        .ok_or("login expired, try again")?;
+    let pending = app.ephemeral.oidc.take(&state.to_string()).ok_or(EXPIRED)?;
     if pending.provider != name {
         return Err("provider mismatch".into());
+    }
+    if pending.browser != browser {
+        return Err(EXPIRED.into());
     }
     let p = provider(app, name).ok_or("unknown provider")?;
     let meta = app.oidc.metadata(app, p).await?;

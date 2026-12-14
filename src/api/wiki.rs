@@ -136,6 +136,11 @@ async fn commit(
     changes: Vec<(String, Option<Vec<u8>>)>,
     file: Option<(&str, &FsPath)>,
 ) -> ApiResult<String> {
+    // Paths end with a NUL in the index input below.
+    let paths = changes.iter().map(|c| c.0.as_str());
+    if paths.chain(file.map(|f| f.0)).any(|p| p.contains('\0')) {
+        return Err(ApiError::bad_request("a file name cannot contain NUL"));
+    }
     let dir = ensure_repo(app, pid).await?;
     let refname = format!("refs/heads/{BRANCH}");
     let parent = cmd::run(

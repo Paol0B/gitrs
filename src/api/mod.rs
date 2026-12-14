@@ -24,6 +24,8 @@ pub mod releases;
 pub mod repository;
 pub mod review;
 pub mod schedules;
+#[cfg(test)]
+mod security_tests;
 pub mod snippets;
 #[cfg(test)]
 pub(crate) mod tests;
@@ -497,13 +499,13 @@ async fn list_namespaces(
     ];
     if !u.is_admin {
         filter.push(format!(
-            "(n.user_id = {id} OR (n.kind = 'group' AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {id} AND instr(n.traversal, '/' || gm.namespace_id || '/') > 0)))",
+            "(n.user_id = {id} OR (n.kind = 'group' AND EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {id} AND (gm.expires_at IS NULL OR gm.expires_at > date('now')) AND instr(n.traversal, '/' || gm.namespace_id || '/') > 0)))",
             id = u.id
         ));
     }
     if p.flag("owned_only")? {
         filter.push(format!(
-            "(n.user_id = {id} OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {id} AND gm.access_level >= 50 AND instr(n.traversal, '/' || gm.namespace_id || '/') > 0))",
+            "(n.user_id = {id} OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {id} AND gm.access_level >= 50 AND (gm.expires_at IS NULL OR gm.expires_at > date('now')) AND instr(n.traversal, '/' || gm.namespace_id || '/') > 0))",
             id = u.id
         ));
     }
@@ -674,10 +676,13 @@ fn todo_filter(u: &User, p: &Params, snoozed: bool) -> ApiResult<String> {
     if let Some(id) = p.i64("author_id")? {
         filter.push_str(&format!(" AND author_id = {id}"));
     }
-    // Only projects the user still sees, so that X-Total matches the rows (C03).
+    // Only projects the user still sees (merge requests: whose code they read), so that X-Total
+    // matches the rows (C03).
     filter.push_str(&format!(
-        " AND project_id IN (SELECT p.id FROM projects p WHERE {})",
-        perm::visibility_filter(Some(u))
+        " AND project_id IN (SELECT p.id FROM projects p WHERE {}) \
+         AND (target_type != 'MergeRequest' OR project_id IN (SELECT p.id FROM projects p WHERE {}))",
+        perm::visibility_filter(Some(u)),
+        perm::code_filter(Some(u))
     ));
     Ok(filter)
 }
@@ -738,6 +743,9 @@ async fn todo_json(app: &App, auth: &Auth, t: &TodoRow) -> ApiResult<Option<Valu
         Ok(c) => c,
         Err(_) => return Ok(None),
     };
+    if t.target_type == "MergeRequest" && !ctx.can_read_code() {
+        return Ok(None);
+    }
     let author = crate::auth::user_by_id(app, t.author_id).await?;
     let web = entities::project_url(app, &ctx.project);
     let anchor = t.note_id.map(|n| format!("#note_{n}")).unwrap_or_default();
@@ -967,7 +975,7 @@ pub async fn add_todos(
 }
 
 /// Users mentioned in `text` but not in `previous` (the text before an edit, C04) who can see the
-/// project get a `mentioned` todo.
+/// target (merge requests need code access) get a `mentioned` todo.
 #[allow(clippy::too_many_arguments)]
 pub async fn mention_todos(
     app: &App,
@@ -998,7 +1006,11 @@ pub async fn mention_todos(
             && u.active()
         {
             let member = perm::member_level(app, project, u.id).await?;
-            if perm::visible(project, Some(&u), member) {
+            let reads = target_type != "MergeRequest"
+                || u.is_admin
+                || project.visibility != "private"
+                || member.unwrap_or(0) >= crate::models::REPORTER;
+            if reads && perm::visible(project, Some(&u), member) {
                 if leading.contains(&name.to_lowercase()) {
                     direct.push(u.id);
                 } else {
@@ -1030,8 +1042,8 @@ pub async fn prune_todos(app: &App, project_id: i64) -> ApiResult<()> {
     sqlx::query(
         "DELETE FROM todos WHERE project_id = ?1 AND NOT EXISTS (SELECT 1 FROM projects p, users u WHERE p.id = ?1 AND u.id = todos.user_id \
          AND (u.is_admin OR p.visibility IN ('public','internal') OR EXISTS (SELECT 1 FROM namespaces un WHERE un.id = p.namespace_id AND un.user_id = u.id) \
-         OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = u.id) \
-         OR EXISTS (SELECT 1 FROM namespaces gn JOIN group_members gm ON instr(gn.traversal, '/' || gm.namespace_id || '/') > 0 WHERE gn.id = p.namespace_id AND gm.user_id = u.id)))",
+         OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = u.id AND (m.expires_at IS NULL OR m.expires_at > date('now'))) \
+         OR EXISTS (SELECT 1 FROM namespaces gn JOIN group_members gm ON instr(gn.traversal, '/' || gm.namespace_id || '/') > 0 WHERE gn.id = p.namespace_id AND gm.user_id = u.id AND (gm.expires_at IS NULL OR gm.expires_at > date('now')))))",
     )
     .bind(project_id)
     .execute(&app.db)

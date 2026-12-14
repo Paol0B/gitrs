@@ -70,6 +70,10 @@ fn allowed(cmd: &str, kind: &str, ctx: &ProjectCtx, author_id: i64) -> bool {
         }
 }
 
+/// What an MCP token does only through its own tools, which check the token's level and branch
+/// patterns.
+pub const NOT_FOR_MCP: &[&str] = &["merge", "rebase", "target_branch"];
+
 /// Splits `text` into (text without the recognised command lines, commands as (name, args)).
 pub fn extract(
     text: &str,
@@ -77,6 +81,11 @@ pub fn extract(
     ctx: &ProjectCtx,
     author_id: i64,
 ) -> (String, Vec<(String, String)>) {
+    split(text, |name| allowed(name, kind, ctx, author_id))
+}
+
+/// `extract`, for the commands `accept` takes.
+pub fn split(text: &str, accept: impl Fn(&str) -> bool) -> (String, Vec<(String, String)>) {
     let mut out = vec![];
     let mut cmds = vec![];
     let mut fence: Option<&str> = None;
@@ -99,7 +108,7 @@ pub fn extract(
             let (name, args) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
             if !name.is_empty()
                 && name.chars().all(|c| c.is_ascii_lowercase() || c == '_')
-                && allowed(name, kind, ctx, author_id)
+                && accept(name)
             {
                 cmds.push((name.to_string(), args.trim().to_string()));
                 continue;
@@ -562,7 +571,7 @@ pub async fn apply(
                     let body = json!({"target_project_id": proj, "target_issue_iid": n, "link_type": link_type});
                     let (ok, v) = api.call(Method::POST, &format!("{base}/links"), body).await;
                     // An existing link is fine for /duplicate.
-                    done &= ok || (cmd == "duplicate" && v["message"].is_string());
+                    done &= ok || (cmd == "duplicate" && v["message"] == crate::api::links::EXISTS);
                 }
                 if done && cmd == "duplicate" {
                     let nid = current["id"].as_i64().unwrap_or(0);

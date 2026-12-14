@@ -245,7 +245,9 @@ async fn toggle_task(
     Ok(super::created(v))
 }
 
-/// Description templates: `.md` files in `.gitlab/{issue,merge_request}_templates/` of the default branch.
+/// Description templates: `.md` files in `.gitlab/{issue,merge_request}_templates/` of the default
+/// branch. Whoever opens issues uses the issue templates, so Guests read those too; merge request
+/// templates need code access, like merge requests.
 async fn template_files(
     app: &App,
     ctx: &ProjectCtx,
@@ -253,7 +255,10 @@ async fn template_files(
 ) -> ApiResult<Vec<(String, String)>> {
     let dir = match kind {
         "issues" => ".gitlab/issue_templates",
-        "merge_requests" => ".gitlab/merge_request_templates",
+        "merge_requests" => {
+            ctx.require_code()?;
+            ".gitlab/merge_request_templates"
+        }
         _ => return Err(ApiError::param("type does not have a valid value")),
     };
     let Some(head) = super::repository::default_head(app, ctx).await else {

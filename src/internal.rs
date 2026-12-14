@@ -10,7 +10,8 @@ use axum::{Json, Router};
 use serde_json::{Value, json};
 
 use crate::auth::routes::{
-    current_session, enroll_url, insert_user, new_enrollment_link, user_brief,
+    ClientIp, check_code, check_password, enroll_url, insert_user, new_enrollment_link,
+    session_user, sudo_user, user_brief,
 };
 use crate::auth::{Auth, totp, webauthn};
 use crate::crypto;
@@ -27,6 +28,11 @@ pub fn router() -> Router<AppState> {
         .route("/-/profile/tokens", get(list_tokens).post(create_token))
         .route("/-/profile/tokens/{id}", delete(revoke_token))
         .route("/-/profile/security", get(security))
+        .route("/-/profile/reauth", post(reauth))
+        .route(
+            "/-/profile/reauth/webauthn/start",
+            post(reauth_passkey_start),
+        )
         .route("/-/profile/totp/setup", post(totp_setup))
         .route("/-/profile/totp/enable", post(totp_enable))
         .route("/-/profile/totp/disable", post(totp_disable))
@@ -66,15 +72,6 @@ pub fn router() -> Router<AppState> {
         )
 }
 
-/// A full session user with a valid CSRF token (for mutations).
-async fn session_user(app: &App, headers: &HeaderMap) -> ApiResult<(i64, User)> {
-    let (_, sid, user, stage) = current_session(app, headers).await?;
-    if stage != "full" {
-        return Err(ApiError::unauthorized());
-    }
-    Ok((sid, user))
-}
-
 /// GET endpoints accept the session cookie without CSRF (via the normal Auth extractor).
 fn session_only(auth: &Auth) -> ApiResult<&User> {
     match auth.via {
@@ -104,8 +101,10 @@ async fn update_profile(
     {
         return Err(ApiError::validation("public_email", "is invalid"));
     }
-    // Like GitLab, the public email must be one of the user's confirmed emails (E2.1).
+    // Like GitLab, the public email must be one of the user's confirmed emails (E2.1); one kept
+    // from before that rule may stay.
     if p.has("public_email")
+        && email != u.public_email
         && let Some(e) = email.as_deref()
     {
         let ok: Option<i64> = sqlx::query_scalar(
@@ -252,7 +251,7 @@ async fn create_token(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     let p = Params::from_map(b.as_object().cloned().unwrap_or_default());
     let name = p.req("name")?;
     let scopes = p.list("scopes").unwrap_or_default();
@@ -341,8 +340,51 @@ async fn security(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<Val
     })))
 }
 
-async fn totp_setup(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+/// `POST /-/profile/reauth`: proves again who is at the keyboard, with the password
+/// (`login_id`, `finishLoginRequest`, after `/-/auth/opaque/login/start`), a two-factor code
+/// (`code`) or a passkey (`credential`). Accounts with none of them sign in again.
+async fn reauth(
+    State(app): State<AppState>,
+    ClientIp(ip): ClientIp,
+    headers: HeaderMap,
+    Json(b): Json<Value>,
+) -> ApiResult<Response> {
+    let (sid, u) = session_user(&app, &headers).await?;
+    let failed = || ApiError::new(StatusCode::UNAUTHORIZED, "Verification failed");
+    if let Some(code) = b["code"].as_str() {
+        check_code(&app, ip, &u, code).await?;
+    } else if b["credential"].is_object() {
+        if !webauthn::mfa_finish(&app, u.id, b["credential"].clone()).await? {
+            return Err(failed());
+        }
+    } else {
+        let (login, finish) = (
+            b["login_id"].as_str().unwrap_or(""),
+            b["finishLoginRequest"].as_str().unwrap_or(""),
+        );
+        let (who, _, _) = check_password(&app, ip, login, finish).await?;
+        if who.id != u.id {
+            return Err(failed());
+        }
+    }
+    sqlx::query("UPDATE sessions SET reauth_at = ? WHERE id = ?")
+        .bind(db::now())
+        .bind(sid)
+        .execute(&app.db)
+        .await?;
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+async fn reauth_passkey_start(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+) -> ApiResult<Json<Value>> {
     let (_, u) = session_user(&app, &headers).await?;
+    Ok(Json(webauthn::mfa_start(&app, u.id).await?))
+}
+
+async fn totp_setup(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    let (_, u) = sudo_user(&app, &headers).await?;
     let secret = totp::setup(&app, u.id).await?;
     Ok(Json(
         json!({"secret": totp::base32(&secret), "otpauth_url": totp::otpauth_url(&app, &u.username, &secret)}),
@@ -354,7 +396,17 @@ async fn totp_enable(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
+    let enabled: Option<bool> =
+        sqlx::query_scalar("SELECT enabled FROM totp_secrets WHERE user_id = ?")
+            .bind(u.id)
+            .fetch_optional(&app.db)
+            .await?;
+    if enabled == Some(true) {
+        return Err(ApiError::conflict(
+            "Two-factor authentication is already enabled",
+        ));
+    }
     let code = b["code"].as_str().unwrap_or("");
     if !totp::verify(&app, u.id, code, false).await? {
         return Err(ApiError::validation("code", "is invalid"));
@@ -369,22 +421,31 @@ async fn totp_enable(
 }
 
 async fn totp_disable(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Response> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     sqlx::query("DELETE FROM totp_secrets WHERE user_id = ?")
         .bind(u.id)
         .execute(&app.db)
         .await?;
-    if !webauthn::has_passkeys(&app, u.id).await? {
-        sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
-            .bind(u.id)
-            .execute(&app.db)
-            .await?;
-    }
+    drop_unused_recovery_codes(&app, u.id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
+/// Recovery codes end with the last second factor.
+async fn drop_unused_recovery_codes(app: &App, user_id: i64) -> ApiResult<()> {
+    if crate::auth::routes::mfa_methods(app, user_id)
+        .await?
+        .is_empty()
+    {
+        sqlx::query("DELETE FROM recovery_codes WHERE user_id = ?")
+            .bind(user_id)
+            .execute(&app.db)
+            .await?;
+    }
+    Ok(())
+}
+
 async fn recovery_codes(State(app): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     Ok(Json(
         json!({"recovery_codes": totp::new_recovery_codes(&app, u.id).await?}),
     ))
@@ -395,7 +456,7 @@ async fn passkey_start(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     Ok(Json(
         webauthn::register_start(
             &app,
@@ -432,7 +493,7 @@ async fn passkey_delete(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     let res = sqlx::query("DELETE FROM webauthn_credentials WHERE id = ? AND user_id = ?")
         .bind(id)
         .bind(u.id)
@@ -441,6 +502,7 @@ async fn passkey_delete(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("Passkey"));
     }
+    drop_unused_recovery_codes(&app, u.id).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -449,7 +511,7 @@ async fn oidc_unlink(
     headers: HeaderMap,
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     // Never leave an account without any way to sign in.
     let has_password: Option<(i64,)> =
         sqlx::query_as("SELECT user_id FROM opaque_records WHERE user_id = ?")
@@ -483,7 +545,7 @@ async fn password_start(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Json<Value>> {
-    let (_, u) = session_user(&app, &headers).await?;
+    let (_, u) = sudo_user(&app, &headers).await?;
     let req = b["registrationRequest"]
         .as_str()
         .ok_or_else(|| ApiError::param("registrationRequest is missing"))?;
@@ -499,7 +561,7 @@ async fn password_finish(
     headers: HeaderMap,
     Json(b): Json<Value>,
 ) -> ApiResult<Response> {
-    let (sid, u) = session_user(&app, &headers).await?;
+    let (sid, u) = sudo_user(&app, &headers).await?;
     let rec = b["registrationRecord"]
         .as_str()
         .ok_or_else(|| ApiError::param("registrationRecord is missing"))?;
@@ -507,18 +569,24 @@ async fn password_finish(
         .opaque
         .register_finish(rec)
         .map_err(ApiError::bad_request)?;
+    let mut tx = app.db.begin().await?;
     sqlx::query("INSERT INTO opaque_records (user_id, record, created_at) VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET record = excluded.record, created_at = excluded.created_at")
         .bind(u.id)
         .bind(record)
         .bind(db::now())
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
-    // Other sessions are signed out after a password change.
+    // Other sessions are signed out after a password change; tokens are revoked if asked, because
+    // scripts of the same user may depend on them.
     sqlx::query("DELETE FROM sessions WHERE user_id = ? AND id != ?")
         .bind(u.id)
         .bind(sid)
-        .execute(&app.db)
+        .execute(&mut *tx)
         .await?;
+    if b["revoke_tokens"].as_bool() == Some(true) {
+        crate::auth::routes::revoke_tokens(&mut tx, u.id).await?;
+    }
+    tx.commit().await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
@@ -582,8 +650,9 @@ async fn admin_users(State(app): State<AppState>, auth: Auth, p: Params) -> ApiR
     ))
 }
 
+/// Administration needs a recent sign-in too: a reset link replaces anyone's credentials.
 async fn admin_session(app: &App, headers: &HeaderMap) -> ApiResult<User> {
-    let (_, u) = session_user(app, headers).await?;
+    let (_, u) = sudo_user(app, headers).await?;
     if !u.is_admin {
         return Err(ApiError::forbidden());
     }
@@ -651,6 +720,7 @@ async fn admin_update_user(
             .bind(id)
             .execute(&app.db)
             .await?;
+        crate::ci::pipeline::cancel_revoked_jobs(&app).await?;
     }
     let u = crate::auth::user_by_id(&app, id)
         .await?
@@ -714,6 +784,7 @@ async fn admin_delete_user(
         .bind(id)
         .execute(&app.db)
         .await?;
+    crate::ci::pipeline::cancel_user_jobs(&app, id).await?;
     let res = sqlx::query("DELETE FROM users WHERE id = ?")
         .bind(id)
         .execute(&app.db)
@@ -721,6 +792,7 @@ async fn admin_delete_user(
     if res.rows_affected() == 0 {
         return Err(ApiError::not_found("User"));
     }
+    crate::api::identity::drop_signature_cache(&app).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 

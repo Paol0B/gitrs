@@ -78,6 +78,7 @@ pub fn start(app: AppState) {
             app.repos.sweep();
             app.ephemeral.opaque_login.sweep();
             app.ephemeral.webauthn.sweep();
+            app.ephemeral.passkey_login.sweep();
             app.ephemeral.oidc.sweep();
             app.limiter.sweep();
             app.mcp_calls.sweep();
@@ -202,6 +203,7 @@ async fn housekeeping(app: &App) -> ApiResult<()> {
         .await?;
     crate::ci::pipeline::expire_artifacts(app).await?;
     crate::ci::pipeline::fail_stuck_jobs(app).await?;
+    crate::ci::pipeline::cancel_revoked_jobs(app).await?;
     crate::ci::deploy::auto_stop(app).await?;
     crate::mcp::audit::expire(app).await?;
     // Hourly: waits an hour in the queue, then housekeeping enqueues the next one.

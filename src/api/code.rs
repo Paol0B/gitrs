@@ -58,7 +58,13 @@ async fn stream_lines(
     deadline: Duration,
     mut f: impl FnMut(&str) -> bool,
 ) -> ApiResult<bool> {
-    let _permit = cmd::permit(app).await?;
+    // Looking up a page of tree entries is short; the rest are long scans, which share their slots.
+    let _permits = if deadline > Duration::from_secs(LOGS_TREE_SECS) {
+        let (scan, git) = cmd::scan_permit(app).await?;
+        (Some(scan), git)
+    } else {
+        (None, cmd::permit(app).await?)
+    };
     let mut c = cmd::command(app, Some(dir));
     c.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
     let mut child = c

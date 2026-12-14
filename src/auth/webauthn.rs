@@ -200,7 +200,7 @@ pub fn login_start(app: &App) -> ApiResult<(String, Value)> {
         .start_discoverable_authentication()
         .map_err(wa_err)?;
     let id = crate::crypto::b64url(&crate::crypto::random_bytes::<16>());
-    app.ephemeral.webauthn.insert(
+    app.ephemeral.passkey_login.insert(
         id.clone(),
         Pending::Login { state },
         std::time::Duration::from_secs(300),
@@ -210,7 +210,8 @@ pub fn login_start(app: &App) -> ApiResult<(String, Value)> {
 
 /// Passwordless login: returns the authenticated user.
 pub async fn login_finish(app: &App, ceremony: &str, cred: Value) -> ApiResult<Option<User>> {
-    let Some(Pending::Login { state }) = app.ephemeral.webauthn.take(&ceremony.to_string()) else {
+    let Some(Pending::Login { state }) = app.ephemeral.passkey_login.take(&ceremony.to_string())
+    else {
         return Ok(None);
     };
     let cred: PublicKeyCredential =

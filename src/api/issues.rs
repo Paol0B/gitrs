@@ -1449,15 +1449,17 @@ pub(super) async fn label_json(
         "color": l.color, "archived": false, "subscribed": false, "priority": l.priority, "is_project_label": l.group_id.is_none(),
     });
     if counts {
+        // A group label is used in other projects too: only this project's uses are counted.
         let c = |sql: &'static str| async move {
             sqlx::query_scalar::<_, i64>(sql)
                 .bind(l.id)
+                .bind(ctx.id())
                 .fetch_one(&app.db)
                 .await
         };
-        v["open_issues_count"] = json!(c("SELECT COUNT(*) FROM issue_labels x JOIN issues i ON i.id = x.issue_id WHERE x.label_id = ? AND i.state = 'opened'").await?);
-        v["closed_issues_count"] = json!(c("SELECT COUNT(*) FROM issue_labels x JOIN issues i ON i.id = x.issue_id WHERE x.label_id = ? AND i.state = 'closed'").await?);
-        v["open_merge_requests_count"] = json!(c("SELECT COUNT(*) FROM mr_labels x JOIN merge_requests m ON m.id = x.merge_request_id WHERE x.label_id = ? AND m.state = 'opened'").await?);
+        v["open_issues_count"] = json!(c("SELECT COUNT(*) FROM issue_labels x JOIN issues i ON i.id = x.issue_id WHERE x.label_id = ? AND i.project_id = ? AND i.state = 'opened'").await?);
+        v["closed_issues_count"] = json!(c("SELECT COUNT(*) FROM issue_labels x JOIN issues i ON i.id = x.issue_id WHERE x.label_id = ? AND i.project_id = ? AND i.state = 'closed'").await?);
+        v["open_merge_requests_count"] = json!(c("SELECT COUNT(*) FROM mr_labels x JOIN merge_requests m ON m.id = x.merge_request_id WHERE x.label_id = ? AND m.project_id = ? AND m.state = 'opened'").await?);
     }
     Ok(v)
 }

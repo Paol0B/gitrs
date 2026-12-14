@@ -60,27 +60,31 @@ fn valid_version(v: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b"-.+".contains(&b))
 }
 
-/// The project of a request: `:id`, or at instance level the project in the scope's root
-/// namespace with the newest version of the package.
-async fn resolve(app: &App, auth: &Auth, p: &HashMap<String, String>) -> ApiResult<ProjectCtx> {
-    if let Some(id) = p.get("id") {
-        return client_ctx(app, auth, id).await;
-    }
-    let root = p["name"]
+/// The projects of the scope's root namespace that have the package, the one that published it first
+/// (and so owns the name) first.
+async fn publishers(app: &App, name: &str) -> ApiResult<Vec<i64>> {
+    let root = name
         .strip_prefix('@')
         .and_then(|s| s.split_once('/'))
         .map(|(s, _)| s)
         .unwrap_or("");
-    let ids: Vec<i64> = sqlx::query_scalar(
+    Ok(sqlx::query_scalar(
         "SELECT k.project_id FROM packages k JOIN projects p ON p.id = k.project_id JOIN namespaces n ON n.id = p.namespace_id \
          JOIN namespaces r ON r.parent_id IS NULL AND r.full_path = ? AND instr(n.traversal, '/' || r.id || '/') = 1 \
-         WHERE k.package_type = 'npm' AND k.name = ? GROUP BY k.project_id ORDER BY MAX(k.id) DESC",
+         WHERE k.package_type = 'npm' AND k.name = ? GROUP BY k.project_id ORDER BY MIN(k.id)",
     )
     .bind(root)
-    .bind(&p["name"])
+    .bind(name)
     .fetch_all(&app.db)
-    .await?;
-    for id in ids {
+    .await?)
+}
+
+/// The project of a request: `:id`, or at instance level the owner of the package's name.
+async fn resolve(app: &App, auth: &Auth, p: &HashMap<String, String>) -> ApiResult<ProjectCtx> {
+    if let Some(id) = p.get("id") {
+        return client_ctx(app, auth, id).await;
+    }
+    for id in publishers(app, &p["name"]).await? {
         if let Ok(c) = super::ctx(app, auth, &id.to_string()).await {
             return Ok(c);
         }
@@ -186,6 +190,17 @@ async fn publish(
     if !valid_name(name) {
         return Err(ApiError::bad_request("invalid package name"));
     }
+    // At instance level `@root/name` means one package: no project of the root namespace may put its
+    // own in place of another's.
+    if let (Some(owner), true) = (
+        publishers(&app, name).await?.first(),
+        in_scope(&ctx.project, name),
+    ) && *owner != ctx.id()
+    {
+        return Err(ApiError::conflict(format!(
+            "{name} is already published by another project of this namespace"
+        )));
+    }
     let mut split = Splitter::default();
     let mut sha512 = Sha512::new();
     let mut up = Upload::new(&app).await?;
@@ -247,6 +262,41 @@ async fn publish(
         }
     }
     Ok(Json(json!({"ok": true})).into_response())
+}
+
+/// Is the package scoped to the project's root namespace (`@root/name`)?
+fn in_scope(p: &crate::models::Project, name: &str) -> bool {
+    let path = p.full_path();
+    let root = path.split('/').next().unwrap_or_default();
+    name.strip_prefix('@')
+        .and_then(|s| s.split_once('/'))
+        .is_some_and(|(scope, _)| scope.eq_ignore_ascii_case(root))
+}
+
+/// A package of the project that another project of `root` has too, where instance-level installs
+/// could take one for the other (see `publish`).
+pub(in crate::api) async fn name_clash(
+    app: &App,
+    project_id: i64,
+    root: &str,
+) -> ApiResult<Option<String>> {
+    let names: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT name FROM packages WHERE project_id = ? AND package_type = 'npm' AND instr(lower(name), '@' || lower(?) || '/') = 1",
+    )
+    .bind(project_id)
+    .bind(root)
+    .fetch_all(&app.db)
+    .await?;
+    for name in names {
+        if publishers(app, &name)
+            .await?
+            .iter()
+            .any(|p| *p != project_id)
+        {
+            return Ok(Some(name));
+        }
+    }
+    Ok(None)
 }
 
 async fn tag_version(
@@ -342,8 +392,18 @@ enum Str {
 
 /// The JSON besides the tarball (manifest, readme).
 const MAX_JSON: usize = 8 << 20;
+/// Nesting serde_json accepts.
+const MAX_DEPTH: usize = 128;
 
 impl Splitter {
+    fn keep(&mut self, c: u8) -> ApiResult<()> {
+        if self.json.len() >= MAX_JSON {
+            return Err(ApiError::too_large("The package metadata is too large"));
+        }
+        self.json.push(c);
+        Ok(())
+    }
+
     fn feed(&mut self, chunk: &[u8]) -> ApiResult<Vec<u8>> {
         let mut out = vec![];
         let mut i = 0;
@@ -358,6 +418,7 @@ impl Splitter {
                     }
                     self.escaped = false;
                     self.b64.push(c);
+                    self.decode(&mut out, false)?;
                 }
                 Some(Str::Data) => match c {
                     b'\\' => self.escaped = true,
@@ -379,7 +440,7 @@ impl Splitter {
                     }
                 },
                 Some(kind) => {
-                    self.json.push(c);
+                    self.keep(c)?;
                     if self.escaped {
                         self.escaped = false;
                     } else if c == b'\\' {
@@ -395,6 +456,9 @@ impl Splitter {
                     }
                 }
                 None => {
+                    if matches!(c, b'{' | b'[') && self.stack.len() >= MAX_DEPTH {
+                        return Err(ApiError::bad_request("invalid JSON body"));
+                    }
                     match c {
                         b'"' if self.want_key => {
                             if let Some(Some(k)) = self.stack.last_mut() {
@@ -423,10 +487,7 @@ impl Splitter {
                         b',' => self.want_key = matches!(self.stack.last(), Some(Some(_))),
                         _ => {}
                     }
-                    self.json.push(c);
-                    if self.json.len() > MAX_JSON {
-                        return Err(ApiError::too_large("The package metadata is too large"));
-                    }
+                    self.keep(c)?;
                 }
             }
         }
@@ -488,6 +549,18 @@ mod tests {
         let mut s = Splitter::default();
         s.feed(br#"{"name":"x","_attachments":{}}"#).unwrap();
         assert!(s.finish().is_err(), "no attachment");
+        // The limits hold inside strings and for nesting too.
+        let mut s = Splitter::default();
+        s.feed(br#"{"readme":""#).unwrap();
+        let chunk = vec![b'a'; 1 << 20];
+        assert!((0..9).any(|_| s.feed(&chunk).is_err()));
+        assert!(s.json.len() <= MAX_JSON);
+        assert!(Splitter::default().feed(&vec![b'['; 1000]).is_err());
+        // Escaped data is handed out like any other.
+        let mut s = Splitter::default();
+        s.feed(br#"{"_attachments":{"x":{"data":""#).unwrap();
+        let got = s.feed(&br"\/".repeat(1 << 20)).unwrap();
+        assert!(got.len() > 700_000 && s.b64.len() < 1 << 17);
     }
 
     #[test]

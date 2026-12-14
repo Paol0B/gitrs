@@ -16,7 +16,7 @@ use crate::db;
 use crate::entities;
 use crate::error::{ApiError, ApiResult};
 use crate::git::repo;
-use crate::models::{DEVELOPER, MAINTAINER, Project, User};
+use crate::models::{DEVELOPER, MAINTAINER, User};
 use crate::params::{Params, paginated};
 use crate::perm::{self, ProjectCtx};
 use crate::state::{App, AppState};
@@ -252,8 +252,30 @@ async fn last_deployment(app: &App, env_id: i64) -> ApiResult<Option<DeployRow>>
         .await?)
 }
 
+/// May the job be started for this user: active, and with the rights its pipeline needs?
+async fn may_start(app: &App, j: &JobRow, user_id: Option<i64>) -> ApiResult<bool> {
+    let user = match user_id {
+        Some(id) => crate::auth::user_by_id(app, id).await?.filter(User::active),
+        None => None,
+    };
+    let (Some(u), Some(p), Some(pl)) = (
+        user,
+        crate::events::load_project(app, j.project_id).await?,
+        pipeline::pipeline(app, j.pipeline_id).await?,
+    ) else {
+        return Ok(false);
+    };
+    let access = if u.is_admin {
+        crate::models::OWNER
+    } else {
+        perm::member_level(app, &p, u.id).await?.unwrap_or(0)
+    };
+    pipeline::can_run_jobs(app, &pl, access).await
+}
+
 /// Stops an environment: runs the last deployment's `on_stop` job when there is one (the
-/// environment is `stopping` until it ends), otherwise marks it stopped.
+/// environment is `stopping` until it ends), otherwise marks it stopped. The job runs as `user_id`,
+/// else as whoever deployed; 403 if that user may not run it.
 pub async fn stop(app: &App, env: &EnvRow, user_id: Option<i64>, force: bool) -> ApiResult<()> {
     let now = db::now();
     let stop_job: Option<JobRow> = match (force, last_deployment(app, env.id).await?) {
@@ -276,6 +298,15 @@ pub async fn stop(app: &App, env: &EnvRow, user_id: Option<i64>, force: bool) ->
             .await?;
         return Ok(());
     };
+    let idle = matches!(
+        sj.status.as_str(),
+        "manual" | "success" | "failed" | "canceled" | "skipped"
+    );
+    if idle && !may_start(app, &sj, user_id.or(sj.user_id)).await? {
+        return Err(ApiError::forbidden_msg(
+            "You do not have permission to run the stop job of this environment",
+        ));
+    }
     sqlx::query("UPDATE environments SET state = 'stopping', auto_stop_at = NULL, updated_at = ? WHERE id = ?")
         .bind(&now)
         .bind(env.id)
@@ -296,6 +327,15 @@ pub async fn stop(app: &App, env: &EnvRow, user_id: Option<i64>, force: bool) ->
     }
 }
 
+/// `stop` without anyone asking for it now: when nobody may run the stop job any more (its user was
+/// removed or blocked), the environment is only marked stopped.
+async fn stop_unattended(app: &App, env: &EnvRow, user_id: Option<i64>) -> ApiResult<()> {
+    match stop(app, env, user_id, false).await {
+        Err(e) if e.status == axum::http::StatusCode::FORBIDDEN => stop(app, env, None, true).await,
+        r => r,
+    }
+}
+
 /// Deleting a branch stops the environments whose last deployment came from it.
 pub async fn stop_for_branch(
     app: &App,
@@ -312,7 +352,7 @@ pub async fn stop_for_branch(
     .fetch_all(&app.db)
     .await?;
     for e in envs {
-        stop(app, &e, user_id, false).await?;
+        stop_unattended(app, &e, user_id).await?;
     }
     Ok(())
 }
@@ -324,7 +364,7 @@ pub async fn auto_stop(app: &App) -> ApiResult<()> {
         .fetch_all(&app.db)
         .await?;
     for e in envs {
-        stop(app, &e, None, false).await?;
+        stop_unattended(app, &e, None).await?;
     }
     Ok(())
 }
@@ -403,7 +443,7 @@ fn env_json(e: &EnvRow) -> Value {
 
 async fn deploy_json(
     app: &App,
-    p: &Project,
+    ctx: &ProjectCtx,
     d: &DeployRow,
     env: Option<&EnvRow>,
 ) -> ApiResult<Value> {
@@ -416,7 +456,7 @@ async fn deploy_json(
         None => None,
     };
     let deployable = match &job {
-        Some(j) => pipeline::job_json(app, p, j, None, false).await?,
+        Some(j) => pipeline::job_json(app, ctx, j, None, false).await?,
         None => Value::Null,
     };
     let env = match env {
@@ -458,7 +498,7 @@ async fn with_last(app: &App, ctx: &ProjectCtx, e: &EnvRow) -> ApiResult<Value> 
     .fetch_optional(&app.db)
     .await?;
     v["last_deployment"] = match last {
-        Some(d) => deploy_json(app, &ctx.project, &d, Some(e)).await?,
+        Some(d) => deploy_json(app, ctx, &d, Some(e)).await?,
         None => Value::Null,
     };
     // GitLab's BasicProjectDetails: the namespace is an object here, not the webhook string.
@@ -718,7 +758,7 @@ async fn deployments(
     .await?;
     let mut items = vec![];
     for d in &rows {
-        items.push(deploy_json(&app, &ctx.project, d, None).await?);
+        items.push(deploy_json(&app, &ctx, d, None).await?);
     }
     Ok(paginated(
         &app.cfg.external_url,
@@ -741,7 +781,7 @@ async fn deployment(
         .fetch_optional(&app.db)
         .await?
         .ok_or_else(|| ApiError::not_found("Deployment"))?;
-    Ok(Json(deploy_json(&app, &ctx.project, &d, None).await?))
+    Ok(Json(deploy_json(&app, &ctx, &d, None).await?))
 }
 
 /// Where the MR's head commit is deployed: the latest deployment per environment.
@@ -767,7 +807,7 @@ async fn mr_deployments(
     .await?;
     let mut out = vec![];
     for d in &rows {
-        out.push(deploy_json(&app, &ctx.project, d, None).await?);
+        out.push(deploy_json(&app, &ctx, d, None).await?);
     }
     Ok(Json(Value::Array(out)))
 }

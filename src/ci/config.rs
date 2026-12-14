@@ -190,9 +190,19 @@ const MAX_TOTAL_BYTES: usize = 4 << 20;
 const MAX_INCLUDES: usize = 50;
 const MAX_INCLUDE_DEPTH: usize = 10;
 const MAX_PARALLEL: usize = 200;
+/// Jobs of a configuration, copies of parallel jobs included, before `rules` (GitLab's default is
+/// 500 active jobs per pipeline).
+const MAX_JOBS: usize = 2000;
+/// Entries of `needs` or `dependencies` a job may name (GitLab: 50), and all of them once parallel
+/// jobs stand for their copies.
+const MAX_NEEDS: usize = 200;
+const MAX_LINKS: usize = 100_000;
 const MAX_EXTENDS_DEPTH: usize = 11;
-/// Bounds the copies made by `extends`/`default`, which the YAML budget cannot see.
+/// Bounds the copies made by `extends`/`default`, by `!reference` and by `parallel`, which the YAML
+/// budget cannot see: values, with long texts counting as more (`weight`).
 const MAX_EXPANDED_NODES: usize = 200_000;
+/// Bytes of global variables, which every job carries, times the number of jobs.
+const MAX_GLOBALS: usize = 64 << 20;
 const TOP_UNSUPPORTED: &[&str] = &[
     "image",
     "services",
@@ -316,6 +326,7 @@ pub fn parse_with(
     };
     let mut cands = vec![];
     let mut parallel_names: HashMap<String, Vec<String>> = HashMap::new();
+    let mut copies_left = MAX_EXPANDED_NODES;
     for (name, v) in &raw {
         if name.starts_with('.') {
             continue; // hidden: template only, may hold any value
@@ -332,10 +343,31 @@ pub fn parse_with(
             }
         }
         let (def, rules) = job_def(name, &job, &all)?;
+        for (k, n) in [
+            ("needs", def.needs.as_ref().map_or(0, Vec::len)),
+            (
+                "dependencies",
+                def.dependencies.as_ref().map_or(0, Vec::len),
+            ),
+        ] {
+            if n > MAX_NEEDS {
+                return Err(format!("jobs:{name}:{k} can list at most {MAX_NEEDS} jobs"));
+            }
+        }
         match job.get("parallel") {
             None => cands.push((def, rules)),
             Some(p) => {
-                let copies = parallel(p, &def.name)?;
+                // Each copy repeats the whole job.
+                let copies = parallel(p, &def.name, |total| {
+                    copies_left = job
+                        .values()
+                        .map(size)
+                        .sum::<usize>()
+                        .checked_mul(total)
+                        .and_then(|n| copies_left.checked_sub(n))
+                        .ok_or("configuration is too large after expanding parallel jobs")?;
+                    Ok(())
+                })?;
                 let total = copies.len();
                 for (i, (suffix, extra)) in copies.into_iter().enumerate() {
                     let mut d = def.clone();
@@ -362,9 +394,30 @@ pub fn parse_with(
                 );
             }
         }
+        if cands.len() > MAX_JOBS {
+            return Err(format!("the configuration has more than {MAX_JOBS} jobs"));
+        }
+    }
+    let shared: usize = globals.iter().map(|v| v.key.len() + v.value.len()).sum();
+    if shared.saturating_mul(cands.len()) > MAX_GLOBALS {
+        return Err("the global variables are too large for this many jobs".into());
     }
     // `needs` and `dependencies` on a parallel job mean all of its copies.
+    let mut links = 0;
+    let mut count = |job: &str| {
+        links += parallel_names.get(job).map_or(1, Vec::len);
+        if links > MAX_LINKS {
+            return Err(format!(
+                "needs and dependencies name more than {MAX_LINKS} jobs in all"
+            ));
+        }
+        Ok(())
+    };
     for (d, _) in &mut cands {
+        let needed = d.needs.iter().flatten().map(|n| &n.job);
+        for job in needed.chain(d.dependencies.iter().flatten()) {
+            count(job)?;
+        }
         if let Some(needs) = &mut d.needs {
             let mut out = vec![];
             for n in needs.drain(..) {
@@ -571,11 +624,15 @@ fn mark_references(src: &str) -> Result<String, String> {
 /// Substitutes `!reference` markers with the referenced values (up to 10 levels deep); a
 /// reference to a list inside a list is spliced in, like GitLab does for scripts.
 fn resolve_references(doc: Obj) -> Result<Obj, String> {
-    fn lookup(doc: &Obj, path: &[Value]) -> Result<Value, String> {
-        let mut cur = Value::Object(doc.clone());
+    fn lookup<'a>(doc: &'a Obj, path: &[Value]) -> Result<&'a Value, String> {
+        let mut cur = None;
         for k in path {
             let k = k.as_str().ok_or("!reference keys must be strings")?;
-            cur = cur.get(k).cloned().ok_or_else(|| {
+            let next = match cur {
+                None => doc.get(k),
+                Some(v) => Value::get(v, k),
+            };
+            cur = Some(next.ok_or_else(|| {
                 format!(
                     "!reference [{}] could not be found",
                     path.iter()
@@ -583,46 +640,52 @@ fn resolve_references(doc: Obj) -> Result<Obj, String> {
                         .collect::<Vec<_>>()
                         .join(", ")
                 )
-            })?;
+            })?);
         }
-        Ok(cur)
+        cur.ok_or_else(|| "!reference needs a list".to_string())
     }
-    fn walk(v: Value, doc: &Obj, depth: usize) -> Result<Value, String> {
+    fn target(v: &Value) -> Option<&Value> {
+        v.as_object()
+            .filter(|m| m.len() == 1)
+            .and_then(|m| m.get("!reference"))
+    }
+    /// Copies `v` with its references replaced. `left` counts the values copied for references
+    /// (`depth` > 0); the document itself is within the YAML budget.
+    fn walk(v: &Value, doc: &Obj, depth: usize, left: &mut usize) -> Result<Value, String> {
         if depth > 10 {
             return Err("!reference nesting is deeper than 10 levels".into());
         }
+        if depth > 0 {
+            *left = left
+                .checked_sub(weight(v))
+                .ok_or("!reference expands to too many values")?;
+        }
+        if let Some(path) = target(v) {
+            let path = path.as_array().ok_or("!reference needs a list")?;
+            return walk(lookup(doc, path)?, doc, depth + 1, left);
+        }
         match v {
-            Value::Object(m) if m.len() == 1 && m.contains_key("!reference") => {
-                let path = m["!reference"]
-                    .as_array()
-                    .cloned()
-                    .ok_or("!reference needs a list")?;
-                walk(lookup(doc, &path)?, doc, depth + 1)
-            }
             Value::Object(m) => Ok(Value::Object(
-                m.into_iter()
-                    .map(|(k, v)| Ok((k, walk(v, doc, depth)?)))
+                m.iter()
+                    .map(|(k, v)| Ok((k.clone(), walk(v, doc, depth, left)?)))
                     .collect::<Result<_, String>>()?,
             )),
             Value::Array(a) => {
                 let mut out = vec![];
                 for x in a {
-                    let is_ref = x
-                        .as_object()
-                        .is_some_and(|m| m.len() == 1 && m.contains_key("!reference"));
-                    match walk(x, doc, depth)? {
-                        Value::Array(inner) if is_ref => out.extend(inner),
+                    match walk(x, doc, depth, left)? {
+                        Value::Array(inner) if target(x).is_some() => out.extend(inner),
                         y => out.push(y),
                     }
                 }
                 Ok(Value::Array(out))
             }
-            v => Ok(v),
+            v => Ok(v.clone()),
         }
     }
-    let snapshot = doc.clone();
-    doc.into_iter()
-        .map(|(k, v)| Ok((k, walk(v, &snapshot, 0)?)))
+    let mut left = MAX_EXPANDED_NODES;
+    doc.iter()
+        .map(|(k, v)| Ok((k.clone(), walk(v, &doc, 0, &mut left)?)))
         .collect()
 }
 
@@ -771,8 +834,13 @@ fn expand(
     Ok(merged)
 }
 
-/// `parallel: N` or `parallel: {matrix: [...]}`: (name suffix, variables) of each copy.
-fn parallel(v: &Value, name: &str) -> Result<Vec<(String, Vec<Var>)>, String> {
+/// `parallel: N` or `parallel: {matrix: [...]}`: (name suffix, variables) of each copy. `fits` is
+/// asked about their number before any is made.
+fn parallel(
+    v: &Value,
+    name: &str,
+    fits: impl FnOnce(usize) -> Result<(), String>,
+) -> Result<Vec<(String, Vec<Var>)>, String> {
     let ctx = format!("jobs:{name}:parallel");
     if let Some(n) = v.as_u64() {
         if !(2..=MAX_PARALLEL as u64).contains(&n) {
@@ -780,6 +848,7 @@ fn parallel(v: &Value, name: &str) -> Result<Vec<(String, Vec<Var>)>, String> {
                 "{ctx} should be an integer between 2 and {MAX_PARALLEL}"
             ));
         }
+        fits(n as usize)?;
         return Ok((1..=n).map(|i| (format!(" {i}/{n}"), vec![])).collect());
     }
     let m = obj(v, &ctx)?;
@@ -788,56 +857,55 @@ fn parallel(v: &Value, name: &str) -> Result<Vec<(String, Vec<Var>)>, String> {
         .get("matrix")
         .and_then(Value::as_array)
         .ok_or_else(|| format!("{ctx}:matrix should be an array of hashes"))?;
-    let mut out = vec![];
+    let mut entries = vec![];
+    let mut total: usize = 0;
     for entry in list {
-        let e = obj(entry, &format!("{ctx}:matrix"))?;
-        // Cartesian product of the entry's variables, in order.
-        let mut combos: Vec<Vec<(String, String)>> = vec![vec![]];
-        for (k, vals) in e {
+        let mut vars = vec![];
+        let mut n: usize = 1;
+        for (k, vals) in obj(entry, &format!("{ctx}:matrix"))? {
             let vals = match vals {
                 Value::Array(a) => a.iter().map(scalar).collect::<Option<Vec<_>>>(),
                 v => scalar(v).map(|x| vec![x]),
             }
             .ok_or_else(|| format!("{ctx}:matrix values should be strings or lists of strings"))?;
-            combos = combos
-                .into_iter()
-                .flat_map(|c| {
-                    vals.iter().map(move |v| {
-                        let mut c = c.clone();
-                        c.push((k.clone(), v.clone()));
-                        c
-                    })
-                })
-                .collect();
-            if combos.len() > MAX_PARALLEL {
-                break;
-            }
+            n = n.saturating_mul(vals.len());
+            vars.push((k, vals));
         }
-        out.extend(combos);
-        if out.len() > MAX_PARALLEL {
+        total = total.saturating_add(n);
+        if total > MAX_PARALLEL {
             return Err(format!("{ctx} generates more than {MAX_PARALLEL} jobs"));
         }
+        entries.push((n, vars));
     }
-    Ok(out
-        .into_iter()
-        .map(|c| {
-            let label = c
+    fits(total)?;
+    let mut out = Vec::with_capacity(total);
+    for (n, vars) in &entries {
+        // Cartesian product of the entry's variables, in order: the last one changes fastest.
+        for copy in 0..*n {
+            let mut left = copy;
+            let mut c: Vec<Var> = vars
                 .iter()
-                .map(|(_, v)| v.as_str())
-                .collect::<Vec<_>>()
-                .join(", ");
-            (
-                format!(": [{label}]"),
-                c.into_iter()
-                    .map(|(key, value)| Var {
-                        key,
+                .rev()
+                .map(|(k, vals)| {
+                    let value = vals[left % vals.len()].clone();
+                    left /= vals.len();
+                    Var {
+                        key: k.to_string(),
                         value,
                         raw: false,
-                    })
-                    .collect(),
-            )
-        })
-        .collect())
+                    }
+                })
+                .collect();
+            c.reverse();
+            let label = c
+                .iter()
+                .map(|v| v.value.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            out.push((format!(": [{label}]"), c));
+        }
+    }
+    Ok(out)
 }
 
 fn scalar(v: &Value) -> Option<String> {
@@ -862,9 +930,19 @@ fn deep_merge(base: &mut Obj, over: Obj) {
 }
 
 fn size(v: &Value) -> usize {
+    weight(v)
+        + match v {
+            Value::Array(a) => a.iter().map(size).sum(),
+            Value::Object(m) => m.values().map(size).sum(),
+            _ => 0,
+        }
+}
+
+/// A value without what it contains: 1, plus 1 for every 100 bytes of text.
+fn weight(v: &Value) -> usize {
     1 + match v {
-        Value::Array(a) => a.iter().map(size).sum(),
-        Value::Object(m) => m.values().map(size).sum(),
+        Value::String(s) => s.len() / 100,
+        Value::Object(m) => m.keys().map(|k| k.len() / 100).sum(),
         _ => 0,
     }
 }
@@ -1142,7 +1220,7 @@ fn check_needs(cands: &[(JobDef, Option<Vec<Rule>>)]) -> Result<(), String> {
                 return Err(format!("{} job: undefined dependency: {d}", j.name));
             };
             if !needs.is_empty() {
-                if !needs.iter().any(|n| n.job == *d) {
+                if !seen.contains(d) {
                     return Err(format!(
                         "jobs:{} dependencies the {d} should be part of needs",
                         j.name
@@ -2332,6 +2410,77 @@ excluded: { script: x, rules: [] }
         );
         assert!(err(&y).contains("budget breached"));
         assert!(err(&"#".repeat(MAX_FILE_BYTES + 1)).contains("larger than 1 MiB"));
+    }
+
+    #[test]
+    fn expansion_bombs_are_rejected() {
+        // `!reference` fan-out: 10^9 values if it were expanded.
+        let mut y = String::from(".l0: [x]\n");
+        for i in 1..10 {
+            let refs = vec![format!("!reference [.l{}]", i - 1); 10].join(", ");
+            y += &format!(".l{i}: [{refs}]\n");
+        }
+        y += "job: { script: !reference [.l9] }\n";
+        assert!(err(&y).contains("too many values"), "{}", err(&y));
+        // A long text copied many times.
+        let text = "x".repeat(400_000);
+        let refs = vec!["!reference [.a, t]"; 200].join(", ");
+        let y = format!(".a: {{ t: \"{text}\" }}\njob: {{ script: [{refs}] }}\n");
+        assert!(err(&y).contains("too many values"), "{}", err(&y));
+        let jobs: String = (0..200)
+            .map(|i| format!("j{i}: {{ extends: .a }}\n"))
+            .collect();
+        let y = format!(".a: {{ script: \"{text}\" }}\n{jobs}");
+        assert!(err(&y).contains("too large after extends"), "{}", err(&y));
+        // The matrix product is refused before it is built.
+        let many = (0..50_000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let two = (0..200)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        let y = format!(
+            "j: {{ script: x, parallel: {{ matrix: [ {{ A: [{two}], B: [{many}] }} ] }} }}\n"
+        );
+        assert!(err(&y).contains("more than 200 jobs"), "{}", err(&y));
+        // ...and so are its variables, however many there are.
+        let keys: String = (0..45_000).map(|i| format!("k{i}: 1, ")).collect();
+        let y =
+            format!("j: {{ script: x, parallel: {{ matrix: [ {{ A: [{two}], {keys} }} ] }} }}\n");
+        let start = std::time::Instant::now();
+        assert!(err(&y).contains("too large after expanding"), "{}", err(&y));
+        assert!(start.elapsed().as_secs() < 10);
+        let p = pipe(
+            "j: { script: x, parallel: { matrix: [ { A: [1, 2], B: [x, z] }, { A: 3 } ] } }\n",
+            &[],
+        );
+        assert_eq!(
+            names(&p),
+            ["j: [1, x]", "j: [1, z]", "j: [2, x]", "j: [2, z]", "j: [3]"]
+        );
+        // Jobs, and what they need, are limited in all.
+        let y: String = (0..11)
+            .map(|i| format!("j{i}: {{ script: x, parallel: 200 }}\n"))
+            .collect();
+        assert!(err(&y).contains("more than 2000 jobs"), "{}", err(&y));
+        let needs = vec!["a"; 300].join(", ");
+        let y =
+            format!("a: {{ script: x, parallel: 200 }}\nb: {{ script: x, needs: [{needs}] }}\n");
+        assert!(err(&y).contains("at most 200"), "{}", err(&y));
+        let y = format!(
+            "a: {{ script: x, parallel: 200 }}\nb: {{ script: x, parallel: 200, dependencies: [{}] }}\n",
+            vec!["a"; 100].join(", ")
+        );
+        assert!(err(&y).contains("in all"), "{}", err(&y));
+        // What people write still works.
+        let p = pipe(
+            ".s: { script: [a, b] }\nt: { script: [!reference [.s, script], c], parallel: 3 }\nd: { stage: deploy, script: x, needs: [t] }\n",
+            &[],
+        );
+        assert_eq!(job(&p, "t 1/3").script, ["a", "b", "c"]);
+        assert_eq!(job(&p, "d").needs.as_ref().unwrap().len(), 3);
     }
 
     #[test]
