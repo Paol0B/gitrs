@@ -33,14 +33,25 @@ async function confirmationOk(sessionKey, confirmation) {
 
 export class LoginError extends Error {}
 
-// Returns the finish response ({status: "ok"|"mfa_required", mfa_methods}).
-export async function opaqueLogin(username, password) {
+// The first round trip: what the finish request needs, and the session key.
+async function prove(username, password) {
   const client = await lib();
   const { clientLoginState, startLoginRequest } = client.startLogin({ password });
   const start = await api.post('/-/auth/opaque/login/start', { username, startLoginRequest });
   const finish = client.finishLogin({ clientLoginState, loginResponse: start.loginResponse, password, keyStretching: KSF });
   if (!finish) throw new LoginError('Invalid login or password.');
-  const res = await api.post('/-/auth/opaque/login/finish', { login_id: start.login_id, finishLoginRequest: finish.finishLoginRequest });
+  return { body: { login_id: start.login_id, finishLoginRequest: finish.finishLoginRequest }, sessionKey: finish.sessionKey };
+}
+
+// Proves the signed-in user's password again (see reauth.js).
+export async function opaqueReauth(username, password) {
+  await api.post('/-/profile/reauth', (await prove(username, password)).body);
+}
+
+// Returns the finish response ({status: "ok"|"mfa_required", mfa_methods}).
+export async function opaqueLogin(username, password) {
+  const finish = await prove(username, password);
+  const res = await api.post('/-/auth/opaque/login/finish', finish.body);
   if (!(await confirmationOk(finish.sessionKey, res.server_confirmation))) {
     await api.post('/-/auth/logout').catch(() => {});
     throw new LoginError('The server could not prove it knows your credentials. Login aborted.');

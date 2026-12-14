@@ -134,7 +134,7 @@ pub(crate) async fn project(e: &Env, owner: &User, visibility: &str, readme: boo
         .unwrap()
 }
 
-async fn member(e: &Env, owner: &User, pid: i64, u: &User, level: i64) {
+pub(crate) async fn member(e: &Env, owner: &User, pid: i64, u: &User, level: i64) {
     ok(
         &e.app,
         owner,
@@ -622,7 +622,7 @@ async fn c29_unknown_order_by_is_rejected() {
 
 // ---- Phase 1 (1.1) ----
 
-async fn issue(e: &Env, u: &User, pid: i64, body: Value) -> Value {
+pub(crate) async fn issue(e: &Env, u: &User, pid: i64, body: Value) -> Value {
     ok(
         &e.app,
         u,
@@ -1509,7 +1509,7 @@ async fn e1_10_templates_from_the_default_branch() {
 
 // ---- Phase 2 (1.2) ----
 
-fn sh(dir: &std::path::Path, cmd: &str, envs: &[(&str, &str)]) -> String {
+pub(crate) fn sh(dir: &std::path::Path, cmd: &str, envs: &[(&str, &str)]) -> String {
     let out = std::process::Command::new("sh")
         .arg("-c")
         .arg(cmd)
@@ -1526,7 +1526,7 @@ fn sh(dir: &std::path::Path, cmd: &str, envs: &[(&str, &str)]) -> String {
 }
 
 /// A commit signed by `signing` (git `-c` flags), fetched into the project's repository.
-fn signed_commit(
+pub(crate) fn signed_commit(
     e: &Env,
     pid: i64,
     work: &std::path::Path,
@@ -1559,7 +1559,7 @@ fn signed_commit(
     sha
 }
 
-async fn admin(e: &Env, u: &User) -> User {
+pub(crate) async fn admin(e: &Env, u: &User) -> User {
     sqlx::query("UPDATE users SET is_admin = 1 WHERE id = ?")
         .bind(u.id)
         .execute(&e.app.db)
@@ -1600,18 +1600,16 @@ async fn e2_1_only_confirmed_emails_attribute_commits() {
     )
     .await;
     assert!(em["confirmed_at"].is_null());
-    assert_eq!(
-        call(
-            &e.app,
-            &e.bob,
-            Method::POST,
-            "/api/v4/user/emails",
-            json!({"email": "ALICE@work.example"})
-        )
-        .await
-        .status,
-        400
-    );
+    // An unproven claim takes the address from nobody; a confirmed one ends the other claims.
+    let claim = json!({"email": "ALICE@work.example"});
+    ok(
+        &e.app,
+        &e.bob,
+        Method::POST,
+        "/api/v4/user/emails",
+        claim.clone(),
+    )
+    .await;
     assert!(
         commit("alice@work.example").await["author"].is_null(),
         "unconfirmed email must not attribute"
@@ -1629,6 +1627,17 @@ async fn e2_1_only_confirmed_emails_attribute_commits() {
         commit("alice@work.example").await["author"]["username"],
         "alice"
     );
+    let mine = ok(
+        &e.app,
+        &e.bob,
+        Method::GET,
+        "/api/v4/user/emails",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(mine, json!([]));
+    let r = call(&e.app, &e.bob, Method::POST, "/api/v4/user/emails", claim).await;
+    assert_eq!(r.status, 400);
     // Choosing the noreply address for web commits.
     sqlx::query(
         "UPDATE users SET commit_email_id = 0, public_email = 'alice@work.example' WHERE id = ?",
@@ -1936,7 +1945,7 @@ async fn e2_4_status() {
 
 // ---- Phase 3 (1.3) ----
 
-async fn put_file(
+pub(crate) async fn put_file(
     e: &Env,
     u: &User,
     pid: i64,
@@ -1973,7 +1982,7 @@ async fn put_file(
     .await;
 }
 
-async fn mr(e: &Env, u: &User, pid: i64, source: &str) -> Value {
+pub(crate) async fn mr(e: &Env, u: &User, pid: i64, source: &str) -> Value {
     ok(
         &e.app,
         u,
@@ -2437,7 +2446,7 @@ async fn e3_3_many_conflicts_are_resolved_locally() {
         c["commands"]
             .as_str()
             .unwrap()
-            .contains("git merge origin/main")
+            .contains("git merge 'origin/main'\n")
     );
 }
 
@@ -2715,7 +2724,7 @@ async fn e3_4_merge_request_pipelines() {
 // ---- Phase 4 (1.4) ----
 
 /// A personal access token for `u` (for git/LFS HTTP calls).
-async fn pat(e: &Env, u: &User) -> String {
+pub(crate) async fn pat(e: &Env, u: &User) -> String {
     let t = crypto::new_token("glpat-");
     sqlx::query("INSERT INTO personal_access_tokens (user_id, name, token_hash, scopes, created_at) VALUES (?, 't', ?, '[\"api\"]', ?)")
         .bind(u.id)
@@ -2728,7 +2737,7 @@ async fn pat(e: &Env, u: &User) -> String {
 }
 
 /// A raw HTTP call with Basic auth (git and LFS endpoints).
-async fn basic(
+pub(crate) async fn basic(
     e: &Env,
     user: &str,
     token: &str,
@@ -3031,7 +3040,8 @@ async fn e4_4_lfs_batch_upload_download() {
         .unwrap()
         .to_string();
     let tok = pat(&e, &e.alice).await;
-    let data = b"large file content".to_vec();
+    // Over 2 MB, the limit of other bodies.
+    let data = b"large file content".repeat(200_000);
     let oid = crypto::sha256_hex(&data);
     let batch = |op: &str| {
         json!({"operation": op, "transfers": ["basic"], "objects": [{"oid": oid, "size": data.len()}]}).to_string().into_bytes()
@@ -3059,7 +3069,7 @@ async fn e4_4_lfs_batch_upload_download() {
         &tok,
         Method::PUT,
         &href,
-        b"tampered content!!".to_vec(),
+        b"tampered content!!".repeat(200_000),
         "application/octet-stream",
     )
     .await;
@@ -3177,7 +3187,7 @@ async fn e4_5_mirror_to_loopback_is_refused() {
 
 // ---- Phase 5 (1.5) ----
 
-async fn pipelines(e: &Env, pid: i64) -> Vec<Value> {
+pub(crate) async fn pipelines(e: &Env, pid: i64) -> Vec<Value> {
     ok(
         &e.app,
         &e.alice,
@@ -3192,11 +3202,11 @@ async fn pipelines(e: &Env, pid: i64) -> Vec<Value> {
 }
 
 /// The latest attempt of each job of a pipeline, trigger jobs included.
-async fn ci_jobs(e: &Env, pl: i64) -> Vec<crate::ci::pipeline::JobRow> {
+pub(crate) async fn ci_jobs(e: &Env, pl: i64) -> Vec<crate::ci::pipeline::JobRow> {
     crate::ci::pipeline::latest_jobs(&e.app, pl).await.unwrap()
 }
 
-async fn finish(e: &Env, pl: i64, name: &str, status: &str) {
+pub(crate) async fn finish(e: &Env, pl: i64, name: &str, status: &str) {
     let j = ci_jobs(e, pl)
         .await
         .into_iter()
@@ -3712,7 +3722,13 @@ async fn e5_6_project_runner_takes_only_its_projects_jobs() {
 
 // ---- Phase 6 (2.0) ----
 
-async fn group(e: &Env, u: &User, path: &str, parent: Option<i64>, visibility: &str) -> Value {
+pub(crate) async fn group(
+    e: &Env,
+    u: &User,
+    path: &str,
+    parent: Option<i64>,
+    visibility: &str,
+) -> Value {
     let mut body = json!({"name": path.to_uppercase(), "path": path, "visibility": visibility});
     if let Some(p) = parent {
         body["parent_id"] = json!(p);

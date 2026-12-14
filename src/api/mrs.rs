@@ -558,9 +558,8 @@ pub async fn list(
         None => {
             let user = auth.user()?;
             f.sql.push(format!(
-                "m.project_id IN (SELECT p.id FROM projects p WHERE {} AND (p.visibility != 'private' OR {}))",
-                perm::visibility_filter(Some(user)),
-                if user.is_admin { "1=1".to_string() } else { perm::membership_filter(user.id) }
+                "m.project_id IN (SELECT p.id FROM projects p WHERE {})",
+                perm::code_filter(Some(user))
             ));
             // Set by `GET /groups/:id/merge_requests`: the group's traversal prefix.
             let group = p
@@ -919,14 +918,14 @@ async fn create(
     .await?;
     crate::webhooks::merge_request_event(&app, &ctx.project, mr_id, Some(&user), "open").await?;
     let mr = load(&app, &ctx, iid).await?;
-    mr_pipeline(&app, &ctx.project, &mr, Some(&user)).await?;
+    mr_pipeline(&app, &ctx.project, &mr, &user).await?;
     // Approvers a rule requires get an `approval_required` todo (E1.13).
     for r in super::approvals::rules_for(&app, &ctx.project, &mr).await? {
         if r.required > 0 && r.rule_type != "any_approver" {
             let ids: Vec<i64> = r
                 .eligible
                 .iter()
-                .map(|u| u.id)
+                .map(|(u, _)| u.id)
                 .filter(|u| *u != user.id)
                 .collect();
             super::add_todos(
@@ -1173,6 +1172,17 @@ async fn update(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
+    // Whoever set the auto-merge agreed to merge into the old target.
+    if target != mr.target_branch {
+        cancel_auto_merge(
+            &app,
+            &ctx.project,
+            mr.id,
+            Some(&user),
+            "the target branch was changed",
+        )
+        .await?;
+    }
     super::resolve_todos(&app, user.id, "MergeRequest", mr.id).await?;
     for (f, kind) in &fresh {
         super::issues::assignee_todos(&app, &ctx, "MergeRequest", mr.id, f, &user, kind).await?;
@@ -1201,14 +1211,25 @@ async fn update(
                 .execute(&app.db)
                 .await?;
             system_note(&app, ctx.id(), "MergeRequest", mr.id, user.id, "closed").await?;
+            cancel_auto_merge(
+                &app,
+                &ctx.project,
+                mr.id,
+                Some(&user),
+                "the merge request was closed",
+            )
+            .await?;
             action = "close";
         }
         Some("reopen") if mr.state == "closed" => {
             let head = source_head(&app, &mr).await?.ok_or_else(|| {
                 ApiError::bad_request("Cannot reopen: the source branch does not exist")
             })?;
-            sqlx::query("UPDATE merge_requests SET state = 'opened', closed_at = NULL, closed_by_id = NULL, head_sha = ?, merge_status_key = NULL, updated_at = ? WHERE id = ?")
-                .bind(head.to_string())
+            // Pushes to a closed merge request leave its head and approvals alone: they move here.
+            if Some(head.to_string()) != mr.head_sha {
+                move_head(&app, &ctx.project, mr.id, &head.to_string()).await?;
+            }
+            sqlx::query("UPDATE merge_requests SET state = 'opened', closed_at = NULL, closed_by_id = NULL, merge_status_key = NULL, updated_at = ? WHERE id = ?")
                 .bind(&now)
                 .bind(mr.id)
                 .execute(&app.db)
@@ -1543,6 +1564,30 @@ async fn unapprove(
     Ok(created(approvals_json(&app, &ctx, &mr).await?))
 }
 
+/// Moves an MR to a new head. Its approvals end in the same transaction (unless the project keeps
+/// them), so that none counts for commits nobody approved.
+pub async fn move_head(app: &App, project: &Project, mr_id: i64, head: &str) -> ApiResult<()> {
+    let mut tx = app.db.begin().await?;
+    sqlx::query("UPDATE merge_requests SET head_sha = ?, updated_at = ?, merge_status_key = NULL WHERE id = ?")
+        .bind(head)
+        .bind(db::now())
+        .bind(mr_id)
+        .execute(&mut *tx)
+        .await?;
+    if project.reset_approvals_on_push {
+        sqlx::query("DELETE FROM approvals WHERE merge_request_id = ?")
+            .bind(mr_id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE mr_reviewers SET state = 'unreviewed' WHERE merge_request_id = ? AND state = 'approved'")
+            .bind(mr_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// May the current user merge into `target` (protected branch merge level or Developer)?
 pub(super) async fn can_merge_target(app: &App, ctx: &ProjectCtx, target: &str) -> ApiResult<bool> {
     let rules = crate::git::hooks::protected_branches(app, ctx.id()).await?;
@@ -1565,6 +1610,10 @@ async fn merge(
     merge_mr(&app, &auth, &id, iid, &p).await
 }
 
+/// The target branch a merge was agreed on, set by the auto-merge and by the MCP tool (which checks
+/// it against the token's patterns): the merge is refused if the target changed since.
+pub const AGREED_TARGET: &str = "__target_branch";
+
 /// `PUT MR/merge`, also run by the auto-merge job as the user who set it.
 pub async fn merge_mr(
     app: &App,
@@ -1578,6 +1627,9 @@ pub async fn merge_mr(
     let user = ctx.user()?.clone();
     let auto = p.flag("merge_when_pipeline_succeeds")? || p.flag("auto_merge")?;
     let mut mr = load(app, &ctx, iid).await?;
+    if p.str(AGREED_TARGET).is_some_and(|t| t != mr.target_branch) {
+        return Err(ApiError::conflict("The target branch was changed"));
+    }
     // Auto-merge: while the head pipeline runs, remember who asked and with which options (E3.4).
     if auto
         && mr.state == "opened"
@@ -1592,6 +1644,7 @@ pub async fn merge_mr(
         if let Some(h) = &mr.head_sha {
             opts.insert("sha".into(), json!(h));
         }
+        opts.insert(AGREED_TARGET.into(), json!(mr.target_branch));
         sqlx::query("UPDATE merge_requests SET merge_when_pipeline_succeeds = 1, merge_user_id = ?, merge_params = ?, updated_at = ? WHERE id = ?")
             .bind(user.id)
             .bind(Value::Object(opts).to_string())
@@ -1630,12 +1683,8 @@ pub async fn merge_mr(
             )
             .await?;
         }
+        move_head(app, &ctx.project, mr.id, &h.to_string()).await?;
         mr.head_sha = Some(h.to_string());
-        sqlx::query("UPDATE merge_requests SET head_sha = ?, merge_status_key = NULL WHERE id = ?")
-            .bind(h.to_string())
-            .bind(mr.id)
-            .execute(&app.db)
-            .await?;
         mr.merge_status_key = None;
     }
     if let Some(sha) = p.text("sha")
@@ -1979,7 +2028,7 @@ pub async fn mr_pipeline(
     app: &App,
     project: &Project,
     mr: &MrRow,
-    user: Option<&User>,
+    user: &User,
 ) -> ApiResult<Option<i64>> {
     let Some(head) = mr.head_sha.clone() else {
         return Ok(None);
@@ -2011,6 +2060,15 @@ pub async fn mr_pipeline(
         let Some(fork) = crate::events::load_project(app, source_project_id(mr)).await? else {
             return Ok(None);
         };
+        // As for any pipeline there, the branch may be protected.
+        let access = if user.is_admin {
+            OWNER
+        } else {
+            perm::member_level(app, &fork, user.id).await?.unwrap_or(0)
+        };
+        if !crate::ci::pipeline::can_run(app, fork.id, &mr.source_branch, false, access).await? {
+            return Ok(None);
+        }
         return crate::ci::pipeline::create(
             app,
             &fork,
@@ -2019,7 +2077,7 @@ pub async fn mr_pipeline(
             &head,
             "",
             "merge_request_event",
-            user,
+            Some(user),
             vars,
         )
         .await;
@@ -2032,13 +2090,14 @@ pub async fn mr_pipeline(
         &head,
         "",
         "merge_request_event",
-        user,
+        Some(user),
         vars,
     )
     .await
 }
 
-/// `POST MR/pipelines`: runs an MR pipeline now.
+/// `POST MR/pipelines`: runs an MR pipeline now. That of an MR from a fork runs the fork's code and
+/// configuration, so it runs as the MR's author: the caller's rights stay out of its reach.
 async fn create_mr_pipeline(
     State(app): State<AppState>,
     auth: Auth,
@@ -2048,7 +2107,21 @@ async fn create_mr_pipeline(
     ctx.require(DEVELOPER)?;
     let user = ctx.user()?.clone();
     let mr = load(&app, &ctx, iid).await?;
-    let pid = mr_pipeline(&app, &ctx.project, &mr, Some(&user))
+    let fork = source_project_id(&mr);
+    let runner = if fork == ctx.id() {
+        user
+    } else {
+        let author = crate::auth::user_by_id(&app, mr.author_id).await?;
+        match author {
+            Some(a) if crate::auth::active_developer(&app, fork, &a).await? => a,
+            _ => {
+                return Err(ApiError::forbidden_msg(
+                    "The author of this merge request can no longer run pipelines in the fork",
+                ));
+            }
+        }
+    };
+    let pid = mr_pipeline(&app, &ctx.project, &mr, &runner)
         .await?
         .ok_or_else(|| ApiError::bad_request("No jobs accept merge request pipelines (rules with CI_PIPELINE_SOURCE == \"merge_request_event\")"))?;
     let pl = crate::ci::pipeline::pipeline(&app, pid)

@@ -111,7 +111,7 @@ async fn list(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<R
         .unwrap_or(user.is_none_or(|u| u.is_admin));
     if let Some(u) = user.filter(|_| !all_available) {
         filter.push(format!(
-            "EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {} AND instr(g.traversal, '/' || gm.namespace_id || '/') > 0)",
+            "EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {} AND (gm.expires_at IS NULL OR gm.expires_at > date('now')) AND instr(g.traversal, '/' || gm.namespace_id || '/') > 0)",
             u.id
         ));
     }
@@ -123,7 +123,7 @@ async fn list(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<R
     if let Some(l) = level {
         let u = auth.user()?;
         filter.push(format!(
-            "EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {} AND gm.access_level >= {l} AND instr(g.traversal, '/' || gm.namespace_id || '/') > 0)",
+            "EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {} AND gm.access_level >= {l} AND (gm.expires_at IS NULL OR gm.expires_at > date('now')) AND instr(g.traversal, '/' || gm.namespace_id || '/') > 0)",
             u.id
         ));
     }
@@ -216,6 +216,18 @@ fn group_visibility(p: &Params, default: &str) -> ApiResult<String> {
     Ok(v)
 }
 
+/// A project and a subgroup of the same group can't share a path.
+async fn project_path_taken(app: &App, group_id: i64, path: &str) -> ApiResult<bool> {
+    let clash: Option<i64> = sqlx::query_scalar(
+        "SELECT id FROM projects WHERE namespace_id = ? AND path = ? COLLATE NOCASE",
+    )
+    .bind(group_id)
+    .bind(path)
+    .fetch_optional(&app.db)
+    .await?;
+    Ok(clash.is_some())
+}
+
 /// `POST /groups`: top-level groups as allowed by `groups.creation`, subgroups for Maintainers of
 /// the parent, at most 8 levels deep. The creator becomes Owner.
 async fn create(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<Response> {
@@ -262,17 +274,10 @@ async fn create(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult
         Some(g) => format!("{}/{path}", g.full_path),
         None => path.clone(),
     };
-    if let Some(g) = &parent {
-        let clash: Option<i64> = sqlx::query_scalar(
-            "SELECT id FROM projects WHERE namespace_id = ? AND path = ? COLLATE NOCASE",
-        )
-        .bind(g.id)
-        .bind(&path)
-        .fetch_optional(&app.db)
-        .await?;
-        if clash.is_some() {
-            return Err(ApiError::validation("path", "has already been taken"));
-        }
+    if let Some(g) = &parent
+        && project_path_taken(&app, g.id, &path).await?
+    {
+        return Err(ApiError::validation("path", "has already been taken"));
     }
     let now = db::now();
     let mut tx = app.db.begin().await?;
@@ -392,6 +397,11 @@ async fn update(
     };
     if !ok_path {
         return Err(ApiError::validation("path", "is invalid or reserved"));
+    }
+    if let Some(pid) = g.parent_id
+        && project_path_taken(&app, pid, &path).await?
+    {
+        return Err(ApiError::validation("path", "has already been taken"));
     }
     let new_full = match g.full_path.rsplit_once('/') {
         Some((parent, _)) => format!("{parent}/{path}"),
@@ -683,7 +693,7 @@ async fn keeps_owner(app: &App, g: &Namespace, uid: i64) -> ApiResult<()> {
     if g.parent_id.is_some() {
         return Ok(());
     }
-    let others: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE namespace_id = ? AND access_level >= 50 AND user_id != ?")
+    let others: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_members WHERE namespace_id = ? AND access_level >= 50 AND user_id != ? AND (expires_at IS NULL OR expires_at > date('now'))")
         .bind(g.id)
         .bind(uid)
         .fetch_one(&app.db)
@@ -967,27 +977,44 @@ struct LabelRow {
     description: Option<String>,
 }
 
-async fn label_json(app: &App, l: &LabelRow, g: &Namespace, counts: bool) -> ApiResult<Value> {
+/// `counts`: the caller, to count what they can see in the projects below the group.
+async fn label_json(
+    app: &App,
+    l: &LabelRow,
+    g: &Namespace,
+    counts: Option<&Auth>,
+) -> ApiResult<Value> {
     let mut v = json!({
         "id": l.id, "name": l.name, "description": l.description, "text_color": super::issues::text_color(&l.color),
         "description_html": crate::markdown::render(l.description.as_deref().unwrap_or(""), None),
         "color": l.color, "archived": false, "subscribed": false, "priority": null, "is_project_label": false,
     });
-    if counts {
-        let like = format!("{}%", g.traversal);
-        let c = |sql: &'static str| {
-            let like = like.clone();
+    if let Some(auth) = counts {
+        let user = auth.user.as_ref();
+        let c = |of: &'static str, state: &'static str| {
+            let visible = if of == "issue" {
+                perm::visibility_filter(user)
+            } else {
+                perm::code_filter(user)
+            };
+            let (links, rows) = match of {
+                "issue" => ("issue_labels", "issues"),
+                _ => ("mr_labels", "merge_requests"),
+            };
             async move {
-                sqlx::query_scalar::<_, i64>(sql)
-                    .bind(l.id)
-                    .bind(like)
-                    .fetch_one(&app.db)
-                    .await
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                    "SELECT COUNT(*) FROM {links} x JOIN {rows} t ON t.id = x.{of}_id JOIN projects p ON p.id = t.project_id \
+                     JOIN namespaces n ON n.id = p.namespace_id WHERE x.label_id = ? AND n.traversal LIKE ? AND t.state = '{state}' AND {visible}"
+                )))
+                .bind(l.id)
+                .bind(format!("{}%", g.traversal))
+                .fetch_one(&app.db)
+                .await
             }
         };
-        v["open_issues_count"] = json!(c("SELECT COUNT(*) FROM issue_labels x JOIN issues i ON i.id = x.issue_id JOIN projects p ON p.id = i.project_id JOIN namespaces n ON n.id = p.namespace_id WHERE x.label_id = ? AND n.traversal LIKE ? AND i.state = 'opened'").await?);
-        v["closed_issues_count"] = json!(c("SELECT COUNT(*) FROM issue_labels x JOIN issues i ON i.id = x.issue_id JOIN projects p ON p.id = i.project_id JOIN namespaces n ON n.id = p.namespace_id WHERE x.label_id = ? AND n.traversal LIKE ? AND i.state = 'closed'").await?);
-        v["open_merge_requests_count"] = json!(c("SELECT COUNT(*) FROM mr_labels x JOIN merge_requests m ON m.id = x.merge_request_id JOIN projects p ON p.id = m.project_id JOIN namespaces n ON n.id = p.namespace_id WHERE x.label_id = ? AND n.traversal LIKE ? AND m.state = 'opened'").await?);
+        v["open_issues_count"] = json!(c("issue", "opened").await?);
+        v["closed_issues_count"] = json!(c("issue", "closed").await?);
+        v["open_merge_requests_count"] = json!(c("merge_request", "opened").await?);
     }
     let _ = l.group_id;
     Ok(v)
@@ -1023,7 +1050,7 @@ async fn list_labels(
     .bind(&search)
     .fetch_one(&app.db)
     .await?;
-    let counts = p.flag("with_counts")?;
+    let counts = p.flag("with_counts")?.then_some(&auth);
     let mut items = vec![];
     for l in &rows {
         items.push(label_json(&app, l, &ctx.group, counts).await?);
@@ -1054,7 +1081,7 @@ async fn get_label(
 ) -> ApiResult<Json<Value>> {
     let ctx = perm::group_ctx(&app, &auth, &id).await?;
     let l = find_label(&app, ctx.id(), &key).await?;
-    Ok(Json(label_json(&app, &l, &ctx.group, true).await?))
+    Ok(Json(label_json(&app, &l, &ctx.group, Some(&auth)).await?))
 }
 
 async fn create_label(
@@ -1090,7 +1117,7 @@ async fn create_label(
         });
     }
     let l = find_label(&app, ctx.id(), name.trim()).await?;
-    Ok(created(label_json(&app, &l, &ctx.group, false).await?))
+    Ok(created(label_json(&app, &l, &ctx.group, None).await?))
 }
 
 async fn update_label(
@@ -1124,7 +1151,7 @@ async fn update_label(
     .execute(&app.db)
     .await?;
     let l = find_label(&app, ctx.id(), &l.id.to_string()).await?;
-    Ok(Json(label_json(&app, &l, &ctx.group, false).await?))
+    Ok(Json(label_json(&app, &l, &ctx.group, None).await?))
 }
 
 async fn delete_label(
@@ -1409,6 +1436,12 @@ async fn transfer(
         return Err(ApiError::bad_request(
             "A project or group with the same path already exists in the target namespace",
         ));
+    }
+    let root = ns.full_path.split('/').next().unwrap_or_default();
+    if let Some(name) = super::packages::npm::name_clash(&app, ctx.id(), root).await? {
+        return Err(ApiError::bad_request(format!(
+            "The npm package {name} already exists in another project of {root}"
+        )));
     }
     let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM registry_tags t JOIN registry_repositories r ON r.id = t.repository_id WHERE r.project_id = ?")
         .bind(ctx.id())

@@ -184,8 +184,8 @@ pub async fn group_ctx_for(app: &App, auth: &Auth, g: Namespace) -> ApiResult<Gr
         Some(u) if access == 0 && g.visibility == "private" => {
             let like = format!("{}%", g.traversal);
             let n: i64 = sqlx::query_scalar(
-                "SELECT (SELECT COUNT(*) FROM group_members gm JOIN namespaces x ON x.id = gm.namespace_id WHERE gm.user_id = ?1 AND x.traversal LIKE ?2) \
-                 + (SELECT COUNT(*) FROM project_members m JOIN projects p ON p.id = m.project_id JOIN namespaces x ON x.id = p.namespace_id WHERE m.user_id = ?1 AND x.traversal LIKE ?2)",
+                "SELECT (SELECT COUNT(*) FROM group_members gm JOIN namespaces x ON x.id = gm.namespace_id WHERE gm.user_id = ?1 AND x.traversal LIKE ?2 AND (gm.expires_at IS NULL OR gm.expires_at > date('now'))) \
+                 + (SELECT COUNT(*) FROM project_members m JOIN projects p ON p.id = m.project_id JOIN namespaces x ON x.id = p.namespace_id WHERE m.user_id = ?1 AND x.traversal LIKE ?2 AND (m.expires_at IS NULL OR m.expires_at > date('now')))",
             )
             .bind(u.id)
             .bind(&like)
@@ -210,10 +210,10 @@ pub fn group_visibility_filter(user: Option<&User>) -> String {
     match user {
         Some(u) if u.is_admin => "1=1".into(),
         Some(u) => format!(
-            "(g.visibility IN ('public','internal') OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {id} \
+            "(g.visibility IN ('public','internal') OR EXISTS (SELECT 1 FROM group_members gm WHERE gm.user_id = {id} AND (gm.expires_at IS NULL OR gm.expires_at > date('now')) \
              AND (instr(g.traversal, '/' || gm.namespace_id || '/') > 0 OR instr((SELECT x.traversal FROM namespaces x WHERE x.id = gm.namespace_id), g.traversal) = 1)) \
              OR EXISTS (SELECT 1 FROM project_members m JOIN projects mp ON mp.id = m.project_id JOIN namespaces x ON x.id = mp.namespace_id \
-             WHERE m.user_id = {id} AND instr(x.traversal, g.traversal) = 1))",
+             WHERE m.user_id = {id} AND (m.expires_at IS NULL OR m.expires_at > date('now')) AND instr(x.traversal, g.traversal) = 1))",
             id = u.id
         ),
         None => "g.visibility = 'public'".into(),
@@ -293,12 +293,25 @@ pub fn visibility_filter(user: Option<&User>) -> String {
     }
 }
 
+/// `visibility_filter` narrowed to projects whose code, and so whose merge requests, the user reads
+/// (`ProjectCtx::can_read_code`).
+pub fn code_filter(user: Option<&User>) -> String {
+    match user {
+        Some(u) if u.is_admin => "1=1".into(),
+        Some(u) => format!(
+            "(p.visibility IN ('public','internal') OR {})",
+            access_filter(u.id, REPORTER)
+        ),
+        None => "p.visibility = 'public'".into(),
+    }
+}
+
 /// SQL fragment for projects the user is a member of: owner of the personal namespace, direct
 /// member, or member of a group above (`projects p` only, no other alias needed).
 pub fn membership_filter(user_id: i64) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM namespaces un WHERE un.id = p.namespace_id AND un.user_id = {user_id}) \
-         OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = {user_id}) \
+         OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = {user_id} AND (m.expires_at IS NULL OR m.expires_at > date('now'))) \
          OR EXISTS (SELECT 1 FROM namespaces gn JOIN group_members gm ON instr(gn.traversal, '/' || gm.namespace_id || '/') > 0 \
             WHERE gn.id = p.namespace_id AND gm.user_id = {user_id} AND (gm.expires_at IS NULL OR gm.expires_at > date('now'))))"
     )
@@ -308,7 +321,7 @@ pub fn membership_filter(user_id: i64) -> String {
 pub fn access_filter(user_id: i64, level: i64) -> String {
     format!(
         "(EXISTS (SELECT 1 FROM namespaces un WHERE un.id = p.namespace_id AND un.user_id = {user_id}) \
-         OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = {user_id} AND m.access_level >= {level}) \
+         OR EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = p.id AND m.user_id = {user_id} AND m.access_level >= {level} AND (m.expires_at IS NULL OR m.expires_at > date('now'))) \
          OR EXISTS (SELECT 1 FROM namespaces gn JOIN group_members gm ON instr(gn.traversal, '/' || gm.namespace_id || '/') > 0 \
             WHERE gn.id = p.namespace_id AND gm.user_id = {user_id} AND gm.access_level >= {level} AND (gm.expires_at IS NULL OR gm.expires_at > date('now'))))"
     )

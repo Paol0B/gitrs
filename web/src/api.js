@@ -13,6 +13,12 @@ export function onUnauthorized(fn) {
   unauthorizedHandler = fn;
 }
 
+// Asks the user to prove who they are again; resolves true when they did (see reauth.js).
+let reauthHandler = null;
+export function onReauth(fn) {
+  reauthHandler = fn;
+}
+
 // GitLab errors: {message: "..."} or {message: {field: ["err"]}} or {error: "..."}.
 function errorText(body) {
   const m = body?.message ?? body?.error;
@@ -35,7 +41,7 @@ export function apiUrl(path, query) {
 }
 
 // Paths starting with /-/ go to internal endpoints, everything else to /api/v4.
-export async function request(method, path, { query, body, raw = false } = {}) {
+export async function request(method, path, { query, body, raw = false, again = false } = {}) {
   const headers = { Accept: 'application/json' };
   if (method !== 'GET') headers['X-CSRF-Token'] = session.csrf;
   let payload;
@@ -52,7 +58,13 @@ export async function request(method, path, { query, body, raw = false } = {}) {
     } catch {
       // non-JSON error body
     }
-    if (res.status === 401 && !path.startsWith('/-/auth/') && unauthorizedHandler) unauthorizedHandler(method);
+    // Changing credentials needs a recent sign-in: confirm it, then repeat the request once.
+    if (data?.error === 'reauth_required' && !again && reauthHandler && (await reauthHandler())) {
+      return request(method, path, { query, body, raw, again: true });
+    }
+    // A 401 of these is about the proof given, not about the session.
+    const proof = path.startsWith('/-/auth/') || path === '/-/profile/reauth';
+    if (res.status === 401 && !proof && unauthorizedHandler) unauthorizedHandler(method);
     throw new ApiError(res.status, errorText(data) || `${res.status} ${res.statusText}`, data);
   }
   if (raw) return res;

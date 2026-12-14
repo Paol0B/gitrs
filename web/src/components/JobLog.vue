@@ -20,7 +20,7 @@
 </template>
 
 <script>
-import { parseLog } from '../joblog';
+import { capSegments, parseLog } from '../joblog';
 import { formatDuration } from '../utils';
 
 const MAX_LINES = 10000;
@@ -44,7 +44,7 @@ export default {
       handler(t) {
         const { lines, sections } = parseLog(t || '');
         this.truncated = lines.length > MAX_LINES;
-        this.lines = Object.freeze(this.truncated ? lines.slice(-MAX_LINES) : lines);
+        this.lines = Object.freeze(capSegments(this.truncated ? lines.slice(-MAX_LINES) : lines));
         this.sections = Object.freeze(sections);
         const collapsed = {};
         sections.forEach((s) => {

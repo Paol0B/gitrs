@@ -183,25 +183,29 @@ export default {
     branch() {
       return this.project.default_branch || 'main';
     },
+    // For the shell commands below: a branch name may hold characters the shell acts on.
+    shellBranch() {
+      return /^[\w./-]+$/.test(this.branch) ? this.branch : `'${this.branch.replace(/'/g, "'\\''")}'`;
+    },
     newRepo() {
       return [
         `git clone ${this.clone}`,
         `cd ${this.project.path}`,
-        `git switch --create ${this.branch}`,
+        `git switch --create ${this.shellBranch}`,
         'touch README.md',
         'git add README.md',
         'git commit -m "Add README"',
-        `git push --set-upstream origin ${this.branch}`,
+        `git push --set-upstream origin ${this.shellBranch}`,
       ].join('\n');
     },
     existingFolder() {
       return [
         'cd existing_folder',
-        `git init --initial-branch=${this.branch}`,
+        `git init --initial-branch=${this.shellBranch}`,
         `git remote add origin ${this.clone}`,
         'git add .',
         'git commit -m "Initial commit"',
-        `git push --set-upstream origin ${this.branch}`,
+        `git push --set-upstream origin ${this.shellBranch}`,
       ].join('\n');
     },
     existingRepo() {

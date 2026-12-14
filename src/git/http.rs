@@ -1,10 +1,7 @@
 //! Smart HTTP transport: authenticate, authorize, then pipe the HTTP stream through
 //! `git upload-pack` / `git receive-pack --stateless-rpc`. Packs are never buffered.
 
-use std::pin::Pin;
 use std::process::Stdio;
-use std::task::{Context, Poll};
-use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -14,15 +11,13 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use futures_util::{Stream, StreamExt};
 use serde::Deserialize;
-use std::future::Future;
 use tokio::io::AsyncWriteExt;
-use tokio::process::{Child, ChildStdout};
-use tokio::sync::OwnedSemaphorePermit;
-use tokio_util::io::ReaderStream;
+use tokio::process::ChildStdin;
 
 use crate::auth::routes::ClientIp;
 use crate::auth::{GitIdentity, git_basic_auth};
 use crate::error::{ApiError, ApiResult};
+use crate::git::cmd::{self, Pace};
 use crate::models::DEVELOPER;
 use crate::perm;
 use crate::state::{App, AppState};
@@ -116,9 +111,14 @@ fn need_auth() -> Response {
 pub(crate) struct Authorized {
     pub project_id: i64,
     pub user_id: Option<i64>,
-    pub access: i64,
+    /// The personal access token used, if any.
+    pub token_id: Option<i64>,
+    /// May the caller read the project's code? Not implied by reading its wiki.
+    pub code: bool,
     /// `<project>.wiki.git`: the project's wiki repository (E6.2).
     pub wiki: bool,
+    /// Who the git process works for (`cmd::client_key`).
+    pub client: String,
 }
 
 /// Resolves the project and checks the caller may use `svc` on it.
@@ -164,11 +164,14 @@ pub(crate) async fn authorize(
                     "The CI job token can only read its own project.",
                 ));
             }
+            let user_id = user.map(|u| u.id);
             Ok(Authorized {
                 project_id: project.id,
-                user_id: user.map(|u| u.id),
-                access: 0,
+                user_id,
+                token_id: None,
+                code: true,
                 wiki,
+                client: cmd::client_key(user_id, ip),
             })
         }
         GitIdentity::Anonymous => {
@@ -176,14 +179,20 @@ pub(crate) async fn authorize(
                 Ok(Authorized {
                     project_id: project.id,
                     user_id: None,
-                    access: 0,
+                    token_id: None,
+                    code: true,
                     wiki,
+                    client: cmd::client_key(None, ip),
                 })
             } else {
                 Err(need_auth())
             }
         }
-        GitIdentity::User { user, scopes } => {
+        GitIdentity::User {
+            user,
+            scopes,
+            token_id,
+        } => {
             let scope_ok = scopes.iter().any(|s| {
                 s == "api"
                     || s == "write_repository"
@@ -209,11 +218,10 @@ pub(crate) async fn authorize(
             } else {
                 member.unwrap_or(0)
             };
+            let code = access >= crate::models::REPORTER || project.visibility != "private";
             let can = match svc {
                 // Anyone who sees the project reads its wiki.
-                Service::Upload => {
-                    wiki || access >= crate::models::REPORTER || project.visibility != "private"
-                }
+                Service::Upload => wiki || code,
                 Service::Receive => access >= DEVELOPER,
             };
             if !can {
@@ -225,8 +233,10 @@ pub(crate) async fn authorize(
             Ok(Authorized {
                 project_id: project.id,
                 user_id: Some(user.id),
-                access,
+                token_id: Some(token_id),
+                code,
                 wiki,
+                client: cmd::client_key(Some(user.id), ip),
             })
         }
     }
@@ -280,7 +290,7 @@ async fn info_refs(
         let line = format!("# service=git-{}\n", svc.name());
         prefix.extend_from_slice(format!("{:04x}{line}0000", line.len() + 4).as_bytes());
     }
-    match spawn(&app, &auth, svc, true, proto, Body::empty()).await {
+    match spawn(&app, &auth, svc, proto, None).await {
         Ok(stream) => {
             let body =
                 futures_util::stream::once(
@@ -340,7 +350,7 @@ async fn rpc(
         Err(r) => return r,
     };
     let proto = protocol_env(&headers);
-    match spawn(&app, &auth, svc, false, proto, body).await {
+    match spawn(&app, &auth, svc, proto, Some(body)).await {
         Ok(stream) => git_response(
             &format!("application/x-git-{}-result", svc.name()),
             Body::from_stream(stream),
@@ -365,136 +375,87 @@ fn git_response(ctype: &str, body: Body) -> Response {
     r
 }
 
-/// Child process output as a body stream; keeps the semaphore permit until git exits.
-struct ProcStream {
-    inner: ReaderStream<ChildStdout>,
-    child: Option<Child>,
-    permit: Option<OwnedSemaphorePermit>,
-    /// Resolves once the request body has been fully read: the response only ends after that,
-    /// so reverse proxies never see a response completing before its request.
-    body_done: Option<tokio::sync::oneshot::Receiver<()>>,
-}
-
-impl Stream for ProcStream {
-    type Item = std::io::Result<Bytes>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        match Pin::new(&mut self.inner).poll_next(cx) {
-            Poll::Ready(None) => match self.body_done.as_mut() {
-                Some(rx) => match Pin::new(rx).poll(cx) {
-                    Poll::Ready(_) => {
-                        self.body_done = None;
-                        Poll::Ready(None)
-                    }
-                    Poll::Pending => Poll::Pending,
-                },
-                None => Poll::Ready(None),
-            },
-            other => other,
-        }
-    }
-}
-
-impl Drop for ProcStream {
-    fn drop(&mut self) {
-        if let Some(mut child) = self.child.take() {
-            let permit = self.permit.take();
-            tokio::spawn(async move {
-                // Let git finish (post-receive hooks run after the report); hard cap at 1 h.
-                if tokio::time::timeout(Duration::from_secs(3600), child.wait())
-                    .await
-                    .is_err()
-                {
-                    let _ = child.kill().await;
-                }
-                drop(permit);
-            });
-        }
-    }
-}
-
+/// Runs git for a client and returns its output as a body stream.
 async fn spawn(
     app: &AppState,
     auth: &Authorized,
     svc: Service,
-    advertise: bool,
     proto: Option<String>,
-    body: Body,
-) -> ApiResult<ProcStream> {
+    body: Option<Body>,
+) -> ApiResult<impl Stream<Item = std::io::Result<Bytes>> + Send + 'static> {
     let dir = if auth.wiki {
         crate::api::wiki::ensure_repo(app, auth.project_id).await?
     } else {
         app.cfg.repo_path(auth.project_id)
     };
-    let permit = crate::git::cmd::permit(app).await?;
-    let mut c = crate::git::cmd::command(app, None);
+    let permit = cmd::client_permit(app, &auth.client).await?;
+    let mut c = cmd::command(app, None);
     c.arg(svc.name()).arg("--stateless-rpc");
-    if advertise {
+    if body.is_none() {
         c.arg("--http-backend-info-refs");
     }
-    c.arg(&dir)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .stdin(Stdio::piped());
+    c.arg(&dir).stdout(Stdio::piped()).stderr(Stdio::null());
     if let Some(p) = proto {
         c.env("GIT_PROTOCOL", p);
     }
-    if svc == Service::Receive && !advertise {
-        let token = crate::git::hooks::register_push(
-            app,
-            auth.project_id,
-            auth.user_id.unwrap_or(0),
-            auth.access,
-            auth.wiki,
-        );
-        c.env("GITRS_HOOK_TOKEN", token)
-            .env("GITRS_SOCKET", app.cfg.socket_path());
+    // Dropped, and forgotten, with the process.
+    let mut push = None;
+    if svc == Service::Receive && body.is_some() {
+        let token = crate::git::hooks::register_push(crate::git::hooks::PushCtx {
+            project_id: auth.project_id,
+            user_id: auth.user_id.unwrap_or(0),
+            token_id: auth.token_id,
+            wiki: auth.wiki,
+        });
+        c.env("GITRS_HOOK_TOKEN", &token.0)
+            .env("GITRS_SOCKET", &app.cfg.socket);
+        push = Some(token);
+    }
+    if body.is_some() {
+        c.stdin(Stdio::piped());
     }
     let mut child = c
         .spawn()
         .map_err(|e| ApiError::internal(format!("spawning git {}: {e}", svc.name())))?;
-    let mut stdin = child.stdin.take().expect("stdin piped");
-    let stdout = child.stdout.take().expect("stdout piped");
-    // If git stops reading early (e.g. the pack exceeds receive.maxInputSize) keep draining the
-    // request, up to a cap, so the client gets git's error report instead of a broken stream.
-    let drain_cap = crate::params::drain_cap(app.cfg.max_push_size);
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    tokio::spawn(async move {
-        let mut s = body.into_data_stream();
-        let mut open = true;
-        let mut drained: u64 = 0;
-        while let Some(chunk) = s.next().await {
-            let Ok(chunk) = chunk else { break };
-            if open && stdin.write_all(&chunk).await.is_err() {
-                open = false;
-            }
-            if !open {
-                drained += chunk.len() as u64;
-                if drained > drain_cap {
-                    break;
-                }
+    if let Some(body) = body {
+        let stdin = child.stdin.take().expect("stdin piped");
+        // Like `git http-backend` behind a CGI server, the response starts only once the request
+        // has been read entirely: reverse proxies such as nginx are not full-duplex and stop
+        // forwarding the request body once response headers arrive. Nothing is buffered here,
+        // git reads straight from the pipe. A client that stalls ends its request early, which git
+        // refuses.
+        feed(stdin, body, crate::params::drain_cap(app.cfg.max_push_size)).await;
+    }
+    Ok(cmd::stream_output(
+        child,
+        svc == Service::Receive,
+        (permit, push),
+    ))
+}
+
+/// Copies the request body to git. If git stops reading early (e.g. the pack exceeds
+/// receive.maxInputSize) the request is still drained, up to `drain_cap`, so the client gets git's
+/// error report instead of a broken stream. Git may also stop reading because its own output waits
+/// for a client that is still sending: that too ends the request after a while.
+async fn feed(mut stdin: ChildStdin, body: Body, drain_cap: u64) {
+    let mut s = body.into_data_stream();
+    let mut pace = Pace::default();
+    let mut open = true;
+    let mut drained: u64 = 0;
+    while let Some(Some(Ok(chunk))) = pace.wait(s.next()).await {
+        pace.moved(chunk.len());
+        if open {
+            match pace.wait(stdin.write_all(&chunk)).await {
+                Some(r) => open = r.is_ok(),
+                None => break,
             }
         }
-        let _ = stdin.shutdown().await;
-        drop(stdin);
-        let _ = done_tx.send(());
-    });
-    // Like `git http-backend` behind a CGI server, the response starts only once the request
-    // has been read entirely: reverse proxies such as nginx are not full-duplex and stop
-    // forwarding the request body once response headers arrive. Nothing is buffered here,
-    // git reads straight from the pipe.
-    if !advertise {
-        let _ = done_rx.await;
-        return Ok(ProcStream {
-            inner: ReaderStream::with_capacity(stdout, 64 * 1024),
-            child: Some(child),
-            permit: Some(permit),
-            body_done: None,
-        });
+        if !open {
+            drained += chunk.len() as u64;
+            if drained > drain_cap {
+                break;
+            }
+        }
     }
-    Ok(ProcStream {
-        inner: ReaderStream::with_capacity(stdout, 64 * 1024),
-        child: Some(child),
-        permit: Some(permit),
-        body_done: Some(done_rx),
-    })
+    let _ = stdin.shutdown().await;
 }

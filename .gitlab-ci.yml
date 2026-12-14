@@ -2,6 +2,9 @@
 # itself with any gitlab-runner using the docker executor; it only uses keywords gitrs supports.
 stages: [check, test]
 
+# Caches hold downloaded crates only, never programs or unpacked sources that a later job would run:
+# any branch's pipeline can write what it likes into its cache. (gitrs, like GitLab, also keeps the
+# caches of protected branches apart.)
 variables:
   CARGO_HOME: "$CI_PROJECT_DIR/.cargo"
 
@@ -23,12 +26,12 @@ cargo-deny:
   image: docker.io/library/rust:1.100-alpine3.24
   before_script:
     - apk add --no-cache musl-dev
-    - cargo install cargo-deny --locked
+    - cargo install cargo-deny --locked --root /usr/local
   script:
     - cargo deny check
   cache:
     key: cargo-deny
-    paths: [.cargo/]
+    paths: [.cargo/registry/cache/]
 
 rust:
   stage: test
@@ -41,4 +44,4 @@ rust:
     - cargo build --release --locked
   cache:
     key: cargo
-    paths: [.cargo/registry/]
+    paths: [.cargo/registry/cache/]

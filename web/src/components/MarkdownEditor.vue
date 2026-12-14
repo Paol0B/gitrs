@@ -81,10 +81,10 @@ import { api } from '../api';
 import { applyCompletion, findTrigger, formatText, quickActions, refText, searchEmojis } from '../editor';
 import { emojis } from '../emojis';
 import { suggestionInsert } from '../review';
+import { DRAFTS, privateKey } from '../session';
 import { avatarSrc, projectApi } from '../utils';
 import MarkdownView from './MarkdownView.vue';
 
-const DRAFT_PREFIX = 'gitrs-draft:';
 
 // Markdown textarea with preview, toolbar, attachments (button, drag & drop, paste) and autocomplete
 // (@ # ! ~ % : and, with `kind`, / quick actions). With `draftKey` the text is kept in localStorage until
@@ -321,7 +321,7 @@ export default {
     readDraft() {
       if (!this.draftKey) return null;
       try {
-        return localStorage.getItem(DRAFT_PREFIX + this.draftKey);
+        return localStorage.getItem(privateKey(DRAFTS, this.draftKey));
       } catch {
         return null; // storage disabled
       }
@@ -334,7 +334,7 @@ export default {
       }
       this.unsaved = true;
       try {
-        localStorage.setItem(DRAFT_PREFIX + this.draftKey, text);
+        localStorage.setItem(privateKey(DRAFTS, this.draftKey), text);
       } catch {
         // storage full or disabled: the draft is only lost on reload
       }
@@ -343,7 +343,7 @@ export default {
       this.unsaved = false;
       if (!this.draftKey) return;
       try {
-        localStorage.removeItem(DRAFT_PREFIX + this.draftKey);
+        localStorage.removeItem(privateKey(DRAFTS, this.draftKey));
       } catch {
         // storage disabled
       }

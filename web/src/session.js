@@ -16,6 +16,23 @@ export const session = reactive({
   mcpEnabled: false,
 });
 
+// Texts kept in localStorage (drafts, recent searches) belong to who wrote them: the keys carry the
+// user's id, another user signing in on this browser removes them, and so does signing out.
+export const DRAFTS = 'gitrs-draft:';
+export const RECENT = 'gitrs:recent:';
+export const privateKey = (prefix, key) => `${prefix}u${session.user ? session.user.id : 0}:${key}`;
+
+export function dropPrivate(keepUser = null) {
+  try {
+    for (const key of Object.keys(localStorage)) {
+      const prefix = [DRAFTS, RECENT].find((p) => key.startsWith(p));
+      if (prefix && !(keepUser && key.startsWith(`${prefix}u${keepUser.id}:`))) localStorage.removeItem(key);
+    }
+  } catch {
+    // storage disabled
+  }
+}
+
 export async function loadSession() {
   const res = await fetch('/-/session', { credentials: 'same-origin', headers: { Accept: 'application/json' } });
   if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
@@ -34,7 +51,10 @@ export async function loadSession() {
     mcpEnabled: Boolean(s.mcp_enabled),
   });
   // Signed-in users carry their appearance; anonymous visitors keep this browser's last choice.
-  if (s.user) setAppearance(s.user);
+  if (s.user) {
+    setAppearance(s.user);
+    dropPrivate(s.user);
+  }
   return session;
 }
 

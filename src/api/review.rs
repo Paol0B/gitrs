@@ -363,9 +363,17 @@ async fn apply(
     if !trailers.is_empty() {
         msg = format!("{}\n\n{}", msg.trim_end(), trailers.join("\n"));
     }
-    let sha = super::files::update_files(app, &src, auth, &mr.source_branch, &msg, files)
-        .await?
-        .to_string();
+    let sha = super::files::update_files(
+        app,
+        &src,
+        auth,
+        &mr.source_branch,
+        &msg,
+        files,
+        super::mr_ops::ci_of(&ctx, &src, &mr),
+    )
+    .await?
+    .to_string();
     for (s, n) in rows.iter().zip(&notes) {
         sqlx::query("UPDATE suggestions SET applied = 1, commit_id = ? WHERE id = ?")
             .bind(&sha)

@@ -4,7 +4,7 @@
 //! hashed and are renamed into place, downloads stream from disk.
 
 mod cargo;
-mod npm;
+pub(super) mod npm;
 mod nuget;
 #[cfg(test)]
 mod tests;

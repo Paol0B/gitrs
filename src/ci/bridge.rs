@@ -70,8 +70,10 @@ async fn child_yaml(app: &App, j: &JobRow, includes: &[Value]) -> Result<String,
     let max = 1 << 20; // the size limit of any CI file
     tokio::task::spawn_blocking(move || {
         use std::io::Read;
-        let f = std::fs::File::open(&zip).map_err(|_| format!("job {job} has no artifacts"))?;
-        let mut z = zip::ZipArchive::new(f).map_err(|e| e.to_string())?;
+        if !zip.exists() {
+            return Err(format!("job {job} has no artifacts"));
+        }
+        let mut z = super::reports::open_zip(&zip)?;
         let e = z
             .by_name(&path)
             .map_err(|_| format!("{path} is not in the artifacts of {job}"))?;
@@ -160,11 +162,11 @@ async fn run(app: &App, job_id: i64) -> ApiResult<()> {
         )
         .await;
     }
-    let user = match j.user_id.or(up.user_id) {
-        Some(id) => crate::auth::user_by_id(app, id)
-            .await?
-            .filter(|u| u.active()),
-        None => None,
+    let user = match j.user_id {
+        Some(id) if pipeline::may_run(app, j.project_id, Some(id)).await? => {
+            crate::auth::user_by_id(app, id).await?
+        }
+        _ => None,
     };
     let Some(user) = user else {
         return fail(app, &j, "the pipeline has no user who can run it").await;

@@ -287,6 +287,7 @@ async fn handle(
             // Cross-repository mounts (`?mount=&from=`) fall back to a normal upload session.
             t.need(true)?;
             let repo = t.repo_id(app, true).await?;
+            check_room(app, t.project_id).await?;
             let uuid = hex::encode(crate::crypto::random_bytes::<16>());
             sqlx::query(
                 "INSERT INTO registry_uploads (uuid, repository_id, created_at) VALUES (?,?,?)",
@@ -326,7 +327,7 @@ async fn handle(
                             format!("the upload continues at byte {size}"),
                         ));
                     }
-                    let size = append(app, uuid, body).await?;
+                    let size = append(app, t.project_id, uuid, body).await?;
                     Ok(upload_status(&t, uuid, size, StatusCode::ACCEPTED))
                 }
                 Method::PUT => {
@@ -504,7 +505,7 @@ async fn target(app: &App, ident: GitIdentity, name: &str) -> Result<Target, Reg
         }
         // Other projects: the job's user may pull what they can read.
         GitIdentity::Job { user, .. } => (user, vec!["read_registry".to_string()]),
-        GitIdentity::User { user, scopes } => (Some(user), scopes),
+        GitIdentity::User { user, scopes, .. } => (Some(user), scopes),
         GitIdentity::Anonymous => (None, vec!["read_registry".to_string()]),
     };
     let member = match &user {
@@ -604,13 +605,67 @@ async fn cancel(app: &App, uuid: &str) {
     let _ = tokio::fs::remove_file(uploads_dir(app).join(uuid)).await;
 }
 
-/// Streams `body` to the end of the upload file; the session is dropped when it grows too large.
-async fn append(app: &App, uuid: &str, body: Body) -> Result<u64, RegError> {
+/// Uploads a project may have open: clients send a few layers at a time, and the cleanup job removes
+/// what they abandon.
+const MAX_UPLOADS: i64 = 100;
+/// How often a running upload is checked against the project's limit.
+const ROOM_STEP: u64 = 32 << 20;
+
+/// Is there room for more in the project: uploads open, and bytes of what it stores and uploads?
+async fn check_room(app: &App, project_id: i64) -> Result<(), RegError> {
+    let (open, uploading): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(u.size), 0) FROM registry_uploads u JOIN registry_repositories r ON r.id = u.repository_id WHERE r.project_id = ?",
+    )
+    .bind(project_id)
+    .fetch_one(&app.db)
+    .await?;
+    if open > MAX_UPLOADS {
+        return Err(oci(
+            StatusCode::TOO_MANY_REQUESTS,
+            "TOOMANYREQUESTS",
+            "the project has too many uploads in progress",
+        ));
+    }
+    let stored: i64 = sqlx::query_scalar(
+        "SELECT (SELECT COALESCE(SUM(size), 0) FROM registry_blobs WHERE digest IN (SELECT l.digest FROM registry_repository_blobs l \
+         JOIN registry_repositories r ON r.id = l.repository_id WHERE r.project_id = ?1)) \
+         + (SELECT COALESCE(SUM(length(m.content)), 0) FROM registry_manifests m JOIN registry_repositories r ON r.id = m.repository_id WHERE r.project_id = ?1)",
+    )
+    .bind(project_id)
+    .fetch_one(&app.db)
+    .await?;
+    if (stored + uploading) as u64 >= app.cfg.max_registry_project_size {
+        return Err(oci(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "DENIED",
+            "the images of the project reached limits.max_registry_project_size",
+        ));
+    }
+    Ok(())
+}
+
+/// Held while a blob's file and row change together, so that the cleanup never takes a file that was
+/// just uploaded again.
+static STORE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+async fn save_size(app: &App, uuid: &str, size: u64) -> Result<(), RegError> {
+    sqlx::query("UPDATE registry_uploads SET size = ? WHERE uuid = ?")
+        .bind(size as i64)
+        .bind(uuid)
+        .execute(&app.db)
+        .await?;
+    Ok(())
+}
+
+/// Streams `body` to the end of the upload file; the session is dropped when it, or what the
+/// project stores, grows too large.
+async fn append(app: &App, project_id: i64, uuid: &str, body: Body) -> Result<u64, RegError> {
     let mut f = tokio::fs::OpenOptions::new()
         .append(true)
         .open(uploads_dir(app).join(uuid))
         .await?;
     let mut n = f.metadata().await?.len();
+    let mut checked = n;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| {
@@ -631,13 +686,18 @@ async fn append(app: &App, uuid: &str, body: Body) -> Result<u64, RegError> {
             ));
         }
         f.write_all(&chunk).await?;
+        if n - checked >= ROOM_STEP {
+            checked = n;
+            save_size(app, uuid, n).await?;
+            if let Err(e) = check_room(app, project_id).await {
+                drop(f);
+                cancel(app, uuid).await;
+                return Err(e);
+            }
+        }
     }
     f.flush().await?;
-    sqlx::query("UPDATE registry_uploads SET size = ? WHERE uuid = ?")
-        .bind(n as i64)
-        .bind(uuid)
-        .execute(&app.db)
-        .await?;
+    save_size(app, uuid, n).await?;
     Ok(n)
 }
 
@@ -658,7 +718,7 @@ async fn upload_finish(
             "only sha256 digests are supported",
         ));
     }
-    let size = append(app, uuid, body).await?;
+    let size = append(app, t.project_id, uuid, body).await?;
     let tmp = uploads_dir(app).join(uuid);
     let path = tmp.clone();
     let got = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
@@ -679,6 +739,7 @@ async fn upload_finish(
     }
     let dest = blob_path(app, digest);
     tokio::fs::create_dir_all(dest.parent().expect("parent")).await?;
+    let _lock = STORE.lock().await;
     // Same digest, same bytes: overwriting is harmless and repairs a missing file.
     tokio::fs::rename(&tmp, &dest).await?;
     sqlx::query("INSERT INTO registry_blobs (digest, size, created_at) VALUES (?,?,?) ON CONFLICT(digest) DO UPDATE SET unreferenced_since = NULL")
@@ -741,6 +802,7 @@ async fn manifest_put(
     body: Body,
 ) -> R {
     let repo = t.repo_id(app, true).await?;
+    check_room(app, t.project_id).await?;
     let bytes = axum::body::to_bytes(body, MAX_MANIFEST)
         .await
         .map_err(|_| {
@@ -984,6 +1046,7 @@ pub async fn gc(app: &App) -> ApiResult<()> {
             .fetch_all(&app.db)
             .await?;
     for d in old {
+        let _lock = STORE.lock().await;
         // Re-checked in the DELETE: a manifest pushed meanwhile keeps the blob.
         let gone = sqlx::query("DELETE FROM registry_blobs WHERE digest = ? AND unreferenced_since < ? AND digest NOT IN (SELECT digest FROM registry_manifest_refs)")
             .bind(&d)
@@ -1897,6 +1960,23 @@ mod tests {
             .unwrap();
         assert_eq!(left, 0, "the upload is dropped");
         push_blob(&app, &t, "dave/p", b"12345678").await;
+        // The project's limit counts what it stores and what it uploads.
+        let (app, _, t) = instance("c", "[limits]\nmax_registry_project_size = 10\n").await;
+        push_blob(&app, &t, "dave/p", b"12345678").await;
+        push_blob(&app, &t, "dave/p", b"1234").await;
+        let uploads = "/v2/dave/p/blobs/uploads/";
+        let r = req(&app, Some(&t), Method::POST, uploads, b"", "").await;
+        assert_eq!(
+            (r.status, r.code()),
+            (StatusCode::PAYLOAD_TOO_LARGE, "DENIED".into())
+        );
+        let (app, _, t) = instance("d", "").await;
+        for _ in 0..=super::MAX_UPLOADS {
+            let r = req(&app, Some(&t), Method::POST, uploads, b"", "").await;
+            assert_eq!(r.status, StatusCode::ACCEPTED);
+        }
+        let r = req(&app, Some(&t), Method::POST, uploads, b"", "").await;
+        assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
         let (app, u, t) = instance("b", "[registry]\nenabled = false\n").await;
         assert_eq!(
             req(&app, Some(&t), Method::GET, "/v2/", b"", "")

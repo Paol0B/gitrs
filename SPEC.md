@@ -218,6 +218,9 @@ Tutti i comandi e le opzioni di questa sezione sono stati provati con git 2.53.
 - **Contenimento.** Semaforo sui processi git concorrenti (`limits.max_git_processes`), timeout,
   `pack.threads=1`, `pack.windowMemory=32m`, `receive.maxInputSize` pari a
   `limits.max_push_size`, ambiente ripulito (`GIT_CONFIG_NOSYSTEM`, `GIT_TERMINAL_PROMPT=0`).
+  Un client (utente, o indirizzo se anonimo) non occupa mai tutti i processi: al più tutti meno uno.
+  Se tiene fermo git (120 s di pausa, o in tutto 10 minuti più il tempo dei suoi dati a 8 KiB/s) il
+  processo è terminato. Le scansioni della storia (ricerca, grafo, contributori) ne usano al più metà.
 
 ## 8. Autenticazione
 
@@ -250,7 +253,8 @@ Conseguenze da accettare:
 - Il server non può reimpostare una password: il reset è una nuova registrazione.
 - Un solo meccanismo, il **link monouso di registrazione credenziali** (256 bit casuali, hash nel
   database, scadenza 24 ore), copre tre casi: primo amministratore (link stampato nel log al primo
-  avvio), invito di un nuovo utente, reset (`gitrs admin reset-link <utente>` o pagina admin).
+  avvio), invito di un nuovo utente, reset (`gitrs admin reset-link <utente>` o pagina admin). Il
+  reset chiude le sessioni, revoca token personali e MCP e annulla i login iniziati prima.
 - L'iscrizione libera è disattivata di default; un'impostazione la apre.
 
 ### 8.2 Altri metodi
@@ -260,18 +264,27 @@ Conseguenze da accettare:
 - **TOTP.** Secondo fattore, con 10 codici di recupero monouso.
 - **OIDC esterno.** Authorization code + PKCE verso uno o più provider configurati. Associazione
   per coppia `iss` + `sub`. Creazione automatica dell'utente opzionale. Un utente OIDC può non
-  avere credenziali OPAQUE.
+  avere credenziali OPAQUE. Il flusso vale solo nel browser che lo ha iniziato (cookie); collegare
+  un'identità è un `POST` con CSRF e riautenticazione (`/-/auth/oidc/:provider/link`).
 
 ### 8.3 Sessioni e token
 
 - **Sessione web.** Cookie con valore casuale, `HttpOnly`, `Secure`, `SameSite=Lax`; token CSRF
   in header obbligatorio su ogni richiesta mutante autenticata via cookie.
+- **Riautenticazione.** Cambiare credenziali (password, TOTP, codici di recupero, passkey, identità
+  OIDC, token personali e MCP) o amministrare gli utenti richiede un accesso o una prova (password,
+  codice, passkey) negli ultimi 15 minuti: altrimenti 403 con `error: reauth_required`, e la prova va
+  a `POST /-/profile/reauth`.
 - **Token personali.** Scope `api`, `read_api`, `read_repository`, `write_repository`, scadenza
   opzionale. Mostrati una sola volta.
-- **Token di job CI.** Uno per job, valido solo mentre il job è in esecuzione: lettura del repo
-  del progetto, caricamento e scaricamento artefatti.
-- **Token runner.** Creato dall'amministratore, identifica un runner.
-- **Limite tentativi.** Su login e token errati, per IP e per utente, in memoria. L'IP reale è
+- **Token di job CI.** Uno per job, valido solo mentre il job è in esecuzione e il suo utente è
+  attivo e almeno Developer del progetto: lettura del progetto, pacchetti e immagini, caricamento e
+  scaricamento artefatti. Ogni altro endpoint risponde 403.
+- **Token runner.** Creato dall'amministratore, da un Owner del gruppo o da un Maintainer del progetto,
+  identifica un runner.
+- **Limite tentativi.** In memoria, contati prima della verifica: 30 errori in 10 minuti per indirizzo
+  (gli IPv6 per /64), 10 password per coppia utente e indirizzo (nessuno blocca l'account altrui), 10
+  codici del secondo fattore per utente; 300 login iniziati per indirizzo. L'IP reale è
   letto da `X-Forwarded-For` solo se la richiesta arriva da un proxy dichiarato fidato.
 
 ## 9. Autorizzazione
@@ -377,7 +390,9 @@ runner. I job non girano mai nel processo gitrs.
 
 **Runner.** Runner d'istanza, creati dall'amministratore, e dalla 1.5 runner di progetto, creati da
 un Maintainer (`POST /user/runners` con `runner_type=project_type`) e abilitabili su altri suoi
-progetti (`P/runners`): prendono solo i job dei loro progetti. Un progetto con
+progetti (`P/runners`): prendono solo i job dei loro progetti. Un runner di progetto o di gruppo
+lavora finché chi lo ha registrato (e chi lo ha abilitato lì) è Maintainer del progetto o Owner del
+gruppo; un altro lo rileva con `POST /runners/:id/reset_authentication_token`. Un progetto con
 `shared_runners_enabled = false` non dà job ai runner d'istanza. La scelta avviene tramite `tags`. Si usa
 il `gitlab-runner` ufficiale 19.6.x con il flusso a token di autenticazione. Il contratto che
 segue è letto dal sorgente del runner v19.6.1 (`network/gitlab.go`, `common/network.go`,
@@ -499,7 +514,8 @@ Webhook di progetto per gli eventi `push`, `tag_push`, `issue`, `merge_request`,
 `pipeline`, `job`, `release` e dalla 1.5 `deployment` (deploy avviato, riuscito, fallito o annullato), con payload e header (`X-Gitlab-Event`, `X-Gitlab-Token`) nel
 formato GitLab. Consegna dalla coda persistita, con ritentativi e storico. Le destinazioni
 loopback e link-local sono sempre bloccate; le reti private sono bloccate salvo
-`webhooks.allow_local_network = true`.
+`webhooks.allow_local_network = true`. Cambiare l'URL senza reinserire il token lo elimina: un segreto
+non segue una destinazione nuova.
 
 ### 11.6 Markdown
 
@@ -649,6 +665,7 @@ runner, impostazioni).
   | `limits.max_junit_size` | `10MiB` | Report JUnit compresso (1.5) |
   | `groups.creation` | `users` | Chi crea gruppi di primo livello: `users` o `admins` (2.0) |
   | `registry.enabled`, `limits.max_registry_blob_size` | `true`, `2GiB` | Container registry su `/v2/` (2.0) |
+  | `limits.max_registry_project_size` | `50GiB` | Immagini di un progetto, caricamenti in corso inclusi |
   | `packages.enabled`, `limits.max_package_size` | `true`, `512MiB` | Package registry (2.0) |
   | `limits.max_blob_render_size` | `1MiB` | Oltre, un file si può solo scaricare |
   | `ci.default_job_timeout` | `1h` | Timeout di un job senza `timeout` |

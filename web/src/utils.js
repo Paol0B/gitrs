@@ -61,7 +61,18 @@ export function localPath(url) {
 }
 
 // Only same-site relative paths are accepted as post-login redirects.
-export const safeRedirect = (r) => (typeof r === 'string' && /^\/(?![/\\])/.test(r) ? r : '/');
+export const safeRedirect = (r) => (typeof r === 'string' && /^\/(?![/\\])\S*$/.test(r) ? r : '/');
+
+// Error codes of the server's redirects (auth/routes.rs). Only these texts are shown: the link that
+// opens the page can carry anything.
+const SIGN_IN_ERRORS = {
+  expired: 'The sign-in expired or was started in another browser. Try again.',
+  provider: 'Signing in with that provider failed. Try again, or ask an administrator.',
+  linked: 'This identity is already linked to another account.',
+  no_account: 'No account is linked to this identity.',
+  blocked: 'Your account is blocked.',
+};
+export const signInError = (code) => (code ? (Object.hasOwn(SIGN_IN_ERRORS, code) && SIGN_IN_ERRORS[code]) || 'Sign in failed. Try again.' : '');
 
 const rtf = new Intl.RelativeTimeFormat('en', { numeric: 'auto' });
 const UNITS = [

@@ -179,7 +179,9 @@ sposta:
 | `commit_files` | `branch` |
 | `merge_mr` | Branch di destinazione; anche quello di origine se `delete_source_branch` |
 
-Nessuna eccezione. Con il default un LLM può lavorare su `llm/…` e aprire una MR verso `main`, ma
+Nessuna eccezione: le quick action `/merge`, `/rebase` e `/target_branch` in un commento o in una
+descrizione sono rifiutate con `invalid_arguments`, e `merge_mr` fallisce se il branch di destinazione
+è cambiato dopo il controllo. Con il default un LLM può lavorare su `llm/…` e aprire una MR verso `main`, ma
 non può né scrivere né fare merge su `main`: lo fa l'utente, oppure aggiunge `main` ai pattern.
 Tag e release non sono soggetti ai pattern.
 
@@ -435,7 +437,7 @@ Una riga in `mcp_calls` per ogni `tools/call` di un token valido, riuscita, fall
 
 Riduzioni degli argomenti:
 
-- `set_variable.value` → `"[redacted]"`.
+- `set_variable.value` e i valori delle variabili di `create_pipeline` → `"[redacted]"`.
 - `commit_files.actions[].content` → solo la lunghezza in byte. Il contenuto è nel commit, il cui
   SHA è nel risultato.
 - `description`, `body`, `message` → primi 500 caratteri più la lunghezza totale.

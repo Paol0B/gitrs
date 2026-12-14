@@ -161,9 +161,8 @@ async fn push(
 /// The `.nuspec` of a `.nupkg` (a zip archive), parsed.
 fn read_nuspec(path: &std::path::Path) -> Result<Value, String> {
     use std::io::Read;
-    let f = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let mut z =
-        zip::ZipArchive::new(f).map_err(|_| "the package is not a valid .nupkg".to_string())?;
+    let mut z = crate::ci::reports::open_zip(path)
+        .map_err(|_| "the package is not a valid .nupkg".to_string())?;
     for i in 0..z.len() {
         let e = z.by_index(i).map_err(|e| e.to_string())?;
         let name = e.name().map_err(|e| e.to_string())?.to_ascii_lowercase();

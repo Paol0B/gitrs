@@ -14,7 +14,7 @@ use crate::db;
 use crate::entities;
 use crate::error::{ApiError, ApiResult};
 use crate::git::repo;
-use crate::models::{MAINTAINER, Project, User};
+use crate::models::{MAINTAINER, Namespace, Project, User};
 use crate::params::Params;
 use crate::perm;
 use crate::state::{App, AppState};
@@ -49,9 +49,19 @@ pub struct Section {
     pub entries: Vec<(String, Vec<String>)>,
 }
 
+/// Patterns plus owners a CODEOWNERS file may hold (default owners count once per entry).
+const MAX_OWNERSHIP: usize = 20_000;
+/// Matching a pattern takes up to its length times the length of the path.
+const MAX_PATTERN: usize = 1024;
+const MAX_PATH: usize = 4096;
+const MATCH_TIME: std::time::Duration = std::time::Duration::from_secs(10);
+/// Matching keeps at most this many of the blocking threads that every repository read needs.
+static MATCHING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+
 /// Parses CODEOWNERS: `pattern owner…` lines, `[Section]`, optional `^[Section]`, `[Section][N]`
 /// and default owners after a section header.
-pub fn parse_codeowners(text: &str) -> Vec<Section> {
+pub fn parse_codeowners(text: &str) -> Result<Vec<Section>, String> {
+    let mut left = MAX_OWNERSHIP;
     let mut out = vec![Section {
         name: "codeowners".into(),
         optional: false,
@@ -102,11 +112,25 @@ pub fn parse_codeowners(text: &str) -> Vec<Section> {
                 c => pattern.push(c),
             }
         }
+        if pattern.len() > MAX_PATTERN {
+            return Err(format!(
+                "CODEOWNERS has a pattern longer than {MAX_PATTERN} bytes"
+            ));
+        }
         let owners: Vec<String> = chars
             .collect::<String>()
             .split_whitespace()
             .map(str::to_string)
             .collect();
+        let cost = 1 + if owners.is_empty() {
+            defaults.len()
+        } else {
+            owners.len()
+        };
+        // An error, not a shorter list: the last match wins, so a cut would drop protections.
+        left = left
+            .checked_sub(cost)
+            .ok_or_else(|| format!("CODEOWNERS has more than {MAX_OWNERSHIP} entries"))?;
         let owners = if owners.is_empty() {
             defaults.clone()
         } else {
@@ -118,7 +142,7 @@ pub fn parse_codeowners(text: &str) -> Vec<Section> {
             .push((pattern, owners));
     }
     out.retain(|s| !s.entries.is_empty());
-    out
+    Ok(out)
 }
 
 /// gitignore-like matching of a CODEOWNERS pattern against a repository path: a leading `/`
@@ -131,29 +155,39 @@ pub fn pattern_matches(pattern: &str, path: &str) -> bool {
         return pattern == "/" || pattern == "*";
     }
     let anchored = pattern.starts_with('/') || core.contains('/');
-    let mut re = String::from(if anchored { "^" } else { "^(?:.*/)?" });
-    let cs: Vec<char> = core.chars().collect();
-    let mut i = 0;
-    while i < cs.len() {
-        match cs[i] {
-            '*' if cs.get(i + 1) == Some(&'*') => {
-                if cs.get(i + 2) == Some(&'/') {
-                    re.push_str("(?:.*/)?");
-                    i += 3;
-                } else {
-                    re.push_str(".*");
-                    i += 2;
-                }
-                continue;
-            }
-            '*' => re.push_str("[^/]*"),
-            '?' => re.push_str("[^/]"),
-            c => re.push_str(&regex::escape(&c.to_string())),
-        }
-        i += 1;
+    let literal = core.split(['*', '?']).next().unwrap_or("");
+    if anchored && !path.starts_with(literal) {
+        return false;
     }
-    re.push_str(if dir { "/.*$" } else { "(?:/.*)?$" });
-    regex::Regex::new(&re).is_ok_and(|r| r.is_match(path))
+    let path: Vec<char> = path.chars().collect();
+    // `at[i]`: the pattern read so far can match the first `i` characters of the path.
+    let mut at: Vec<bool> = (0..=path.len())
+        .map(|i| i == 0 || (!anchored && path[i - 1] == '/'))
+        .collect();
+    let mut cs = core.chars().peekable();
+    while let Some(c) = cs.next() {
+        let deep = c == '*' && cs.next_if_eq(&'*').is_some();
+        let dirs = deep && cs.next_if_eq(&'/').is_some();
+        let mut next = vec![false; at.len()];
+        let mut seen = false;
+        for i in 0..at.len() {
+            let before = i.checked_sub(1).map(|j| path[j]);
+            seen |= at[i];
+            next[i] = match c {
+                // `**/`: nothing, or any directories.
+                '*' if dirs => at[i] || (seen && before == Some('/')),
+                '*' if deep => seen,
+                '*' => at[i] || (i > 0 && next[i - 1] && before != Some('/')),
+                '?' => i > 0 && at[i - 1] && before != Some('/'),
+                c => i > 0 && at[i - 1] && before == Some(c),
+            };
+        }
+        if !next.contains(&true) {
+            return false;
+        }
+        at = next;
+    }
+    (0..path.len()).any(|i| at[i] && path[i] == '/') || (!dir && at[path.len()])
 }
 
 /// The owners of `path` in a section: the last matching entry wins.
@@ -177,9 +211,8 @@ async fn read_codeowners(
                 if let Some(m) = repo::blob_meta(r, commit, f)?
                     && m.size <= 1 << 20
                 {
-                    return Ok(parse_codeowners(&String::from_utf8_lossy(
-                        &repo::read_blob(r, m.id)?,
-                    )));
+                    return parse_codeowners(&String::from_utf8_lossy(&repo::read_blob(r, m.id)?))
+                        .map_err(ApiError::bad_request);
                 }
             }
             Ok(vec![])
@@ -187,31 +220,72 @@ async fn read_codeowners(
         .await
 }
 
-/// Users named by owners (`@username`, email); groups come with 2.0.
-async fn owner_users(app: &App, owners: &BTreeSet<String>) -> ApiResult<Vec<User>> {
+/// Users who may approve, each with the group they were named through (None: named directly).
+pub type Named = Vec<(User, Option<i64>)>;
+
+fn users(n: &Named) -> Vec<User> {
     let mut out: Vec<User> = vec![];
+    for (u, _) in n {
+        if !out.iter().any(|x| x.id == u.id) {
+            out.push(u.clone());
+        }
+    }
+    out
+}
+
+/// Those of `n` the caller may know about, and whether some group stays hidden: who is in a private
+/// group is shown only to those who see the group.
+async fn shown(app: &App, auth: &Auth, n: &Named) -> ApiResult<(Vec<User>, bool)> {
+    let groups: BTreeSet<i64> = n.iter().filter_map(|(_, g)| *g).collect();
+    let mut visible = BTreeSet::new();
+    for g in &groups {
+        if group_visible(app, auth, *g).await?.is_some() {
+            visible.insert(*g);
+        }
+    }
+    let hidden = visible.len() < groups.len();
+    let n = n
+        .iter()
+        .filter(|(_, g)| g.is_none_or(|g| visible.contains(&g)))
+        .cloned()
+        .collect();
+    Ok((users(&n), hidden))
+}
+
+/// The group, if the caller sees it.
+async fn group_visible(app: &App, auth: &Auth, id: i64) -> ApiResult<Option<Namespace>> {
+    let g = perm::find_namespace(app, &id.to_string())
+        .await?
+        .filter(Namespace::is_group);
+    Ok(match g {
+        Some(g) => perm::group_ctx_for(app, auth, g)
+            .await
+            .ok()
+            .map(|c| c.group),
+        None => None,
+    })
+}
+
+/// Users named by owners: `@username`, email, `@group` (its direct Developers and above, E6.1).
+async fn owner_users(app: &App, owners: &BTreeSet<String>) -> ApiResult<Named> {
     let emails: BTreeSet<String> = owners
         .iter()
         .filter(|o| !o.starts_with('@') && o.contains('@'))
         .map(|o| o.to_lowercase())
         .collect();
-    for u in entities::users_by_emails(app, &emails).await?.into_values() {
-        if !out.iter().any(|x| x.id == u.id) {
-            out.push(u);
-        }
-    }
+    let mut out: Named = entities::users_by_emails(app, &emails)
+        .await?
+        .into_values()
+        .map(|u| (u, None))
+        .collect();
     for o in owners.iter().filter_map(|o| o.strip_prefix('@')) {
-        // `@group` (or `@group/sub`): its direct members with Developer or more (E6.1).
-        let found = match crate::auth::user_by_username(app, o).await? {
-            Some(u) => vec![u],
-            None => match perm::find_namespace(app, o).await?.filter(|n| n.is_group()) {
-                Some(g) => group_developers(app, g.id).await?,
-                None => vec![],
-            },
-        };
-        for u in found {
-            if !out.iter().any(|x| x.id == u.id) {
-                out.push(u);
+        match crate::auth::user_by_username(app, o).await? {
+            Some(u) => out.push((u, None)),
+            None => {
+                if let Some(g) = perm::find_namespace(app, o).await?.filter(|n| n.is_group()) {
+                    let members = group_developers(app, g.id).await?;
+                    out.extend(members.into_iter().map(|u| (u, Some(g.id))));
+                }
             }
         }
     }
@@ -241,15 +315,13 @@ async fn code_owners(
     let commit = super::repository::resolve(&app, &ctx, p.text("ref")).await?;
     let path = p.req("path")?;
     let mut out = vec![];
-    for s in read_codeowners(&app, ctx.id(), commit).await? {
-        if let Some(o) = owners_in(&s, &path) {
-            let set: BTreeSet<String> = o.iter().cloned().collect();
-            let users = owner_users(&app, &set).await?;
-            out.push(
-                json!({"section": s.name, "optional": s.optional, "owners": o,
+    let sections = read_codeowners(&app, ctx.id(), commit).await?;
+    for (s, (owners, _)) in touched(sections, vec![path]).await? {
+        let (users, _) = shown(&app, &auth, &owner_users(&app, &owners).await?).await?;
+        out.push(
+            json!({"section": s.name, "optional": s.optional, "owners": owners,
                 "users": users.iter().map(|u| entities::user_basic(&app, u)).collect::<Vec<_>>()}),
-            );
-        }
+        );
     }
     Ok(Json(json!({"sections": out})))
 }
@@ -265,15 +337,28 @@ struct RuleRow {
 }
 
 /// The approvers of a rule: its users and the Developers+ of its groups.
-async fn rule_users(app: &App, rule_id: i64) -> ApiResult<Vec<User>> {
-    Ok(sqlx::query_as(
-        "SELECT u.* FROM users u WHERE u.id IN (SELECT user_id FROM approval_rule_users WHERE rule_id = ?1 \
-         UNION SELECT gm.user_id FROM approval_rule_groups g JOIN group_members gm ON gm.namespace_id = g.group_id \
-         WHERE g.rule_id = ?1 AND gm.access_level >= 30 AND (gm.expires_at IS NULL OR gm.expires_at > date('now'))) ORDER BY u.id",
+async fn rule_users(app: &App, rule_id: i64) -> ApiResult<Named> {
+    let direct: Vec<User> = sqlx::query_as(
+        "SELECT u.* FROM users u JOIN approval_rule_users r ON r.user_id = u.id WHERE r.rule_id = ? ORDER BY u.id",
     )
-        .bind(rule_id)
-        .fetch_all(&app.db)
-        .await?)
+    .bind(rule_id)
+    .fetch_all(&app.db)
+    .await?;
+    let mut out: Named = direct.into_iter().map(|u| (u, None)).collect();
+    for g in rule_groups(app, rule_id).await? {
+        let members = group_developers(app, g).await?;
+        out.extend(members.into_iter().map(|u| (u, Some(g))));
+    }
+    Ok(out)
+}
+
+async fn rule_groups(app: &App, rule_id: i64) -> ApiResult<Vec<i64>> {
+    Ok(sqlx::query_scalar(
+        "SELECT group_id FROM approval_rule_groups WHERE rule_id = ? ORDER BY group_id",
+    )
+    .bind(rule_id)
+    .fetch_all(&app.db)
+    .await?)
 }
 
 async fn rule_branches(
@@ -289,23 +374,18 @@ async fn rule_branches(
     .await?)
 }
 
-async fn rule_json(app: &App, r: &RuleRow) -> ApiResult<Value> {
-    let users: Vec<Value> = rule_users(app, r.id)
-        .await?
-        .iter()
-        .map(|u| entities::user_basic(app, u))
-        .collect();
-    let ids: Vec<i64> =
-        sqlx::query_scalar("SELECT group_id FROM approval_rule_groups WHERE rule_id = ?")
-            .bind(r.id)
-            .fetch_all(&app.db)
-            .await?;
+async fn rule_json(app: &App, auth: &Auth, r: &RuleRow) -> ApiResult<Value> {
+    let (users, _) = shown(app, auth, &rule_users(app, r.id).await?).await?;
+    let users: Vec<Value> = users.iter().map(|u| entities::user_basic(app, u)).collect();
     let mut groups = vec![];
-    for g in ids {
-        if let Some(n) = perm::find_namespace(app, &g.to_string()).await? {
-            groups.push(json!({"id": n.id, "name": n.name, "path": n.path, "full_path": n.full_path, "avatar_url": crate::avatars::group_url(app, &n),
+    let mut hidden = false;
+    for g in rule_groups(app, r.id).await? {
+        let Some(n) = group_visible(app, auth, g).await? else {
+            hidden = true;
+            continue;
+        };
+        groups.push(json!({"id": n.id, "name": n.name, "path": n.path, "full_path": n.full_path, "avatar_url": crate::avatars::group_url(app, &n),
                 "web_url": entities::namespace_url(app, "group", &n.full_path)}));
-        }
     }
     let branches: Vec<Value> = rule_branches(app, r.id)
         .await?
@@ -315,7 +395,7 @@ async fn rule_json(app: &App, r: &RuleRow) -> ApiResult<Value> {
     Ok(json!({
         "id": r.id, "name": r.name, "rule_type": r.rule_type, "approvals_required": r.approvals_required,
         "eligible_approvers": users, "users": users, "groups": groups,
-        "contains_hidden_groups": false, "protected_branches": branches, "applies_to_all_protected_branches": false,
+        "contains_hidden_groups": hidden, "protected_branches": branches, "applies_to_all_protected_branches": false,
     }))
 }
 
@@ -341,7 +421,7 @@ async fn list(
         .await?;
     let mut out = vec![];
     for r in &rows {
-        out.push(rule_json(&app, r).await?);
+        out.push(rule_json(&app, &auth, r).await?);
     }
     Ok(Json(Value::Array(out)))
 }
@@ -354,12 +434,26 @@ async fn show(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require_code()?;
     Ok(Json(
-        rule_json(&app, &find(&app, ctx.id(), rid).await?).await?,
+        rule_json(&app, &auth, &find(&app, ctx.id(), rid).await?).await?,
     ))
 }
 
-/// Writes users, groups and protected branches of a rule (validated against the project).
-async fn set_members(app: &App, project: &Project, rid: i64, p: &Params) -> ApiResult<()> {
+/// Writes users, groups and protected branches of a rule (validated against the project). A group
+/// must be one the caller sees, or one the rule already has (a full update keeps hidden ones).
+async fn set_members(
+    app: &App,
+    auth: &Auth,
+    project: &Project,
+    rid: i64,
+    p: &Params,
+) -> ApiResult<()> {
+    let had = rule_groups(app, rid).await?;
+    let groups = p.ids("group_ids")?.unwrap_or_default();
+    for g in &groups {
+        if !had.contains(g) && group_visible(app, auth, *g).await?.is_none() {
+            return Err(ApiError::not_found("Group"));
+        }
+    }
     let mut tx = app.db.begin().await?;
     if p.has("user_ids") || p.has("usernames") {
         sqlx::query("DELETE FROM approval_rule_users WHERE rule_id = ?")
@@ -390,11 +484,7 @@ async fn set_members(app: &App, project: &Project, rid: i64, p: &Params) -> ApiR
             .bind(rid)
             .execute(&mut *tx)
             .await?;
-        for g in p.ids("group_ids")?.unwrap_or_default() {
-            perm::find_namespace(app, &g.to_string())
-                .await?
-                .filter(|n| n.is_group())
-                .ok_or_else(|| ApiError::not_found("Group"))?;
+        for g in groups {
             sqlx::query(
                 "INSERT OR IGNORE INTO approval_rule_groups (rule_id, group_id) VALUES (?,?)",
             )
@@ -466,9 +556,16 @@ async fn create(
     .fetch_optional(&app.db)
     .await?;
     let rid = rid.ok_or_else(|| ApiError::validation("name", "has already been taken"))?;
-    set_members(&app, &ctx.project, rid, &p).await?;
+    if let Err(e) = set_members(&app, &auth, &ctx.project, rid, &p).await {
+        // A refused request leaves no rule behind.
+        sqlx::query("DELETE FROM approval_rules WHERE id = ?")
+            .bind(rid)
+            .execute(&app.db)
+            .await?;
+        return Err(e);
+    }
     Ok(super::created(
-        rule_json(&app, &find(&app, ctx.id(), rid).await?).await?,
+        rule_json(&app, &auth, &find(&app, ctx.id(), rid).await?).await?,
     ))
 }
 
@@ -503,9 +600,9 @@ async fn update(
         }
         e => e,
     })?;
-    set_members(&app, &ctx.project, rid, &p).await?;
+    set_members(&app, &auth, &ctx.project, rid, &p).await?;
     Ok(Json(
-        rule_json(&app, &find(&app, ctx.id(), rid).await?).await?,
+        rule_json(&app, &auth, &find(&app, ctx.id(), rid).await?).await?,
     ))
 }
 
@@ -556,7 +653,7 @@ pub struct RuleState {
     pub name: String,
     pub rule_type: &'static str,
     pub required: i64,
-    pub eligible: Vec<User>,
+    pub eligible: Named,
     pub approved_by: Vec<User>,
     pub files: Vec<String>,
     pub section: Option<String>,
@@ -568,13 +665,64 @@ impl RuleState {
     }
 }
 
+/// The owners and the paths a section covers, for each section that covers some of `paths`. Every
+/// entry is tried on every path, so it runs on a blocking thread, for a limited time.
+async fn touched(
+    sections: Vec<Section>,
+    paths: Vec<String>,
+) -> ApiResult<Vec<(Section, (BTreeSet<String>, Vec<String>))>> {
+    if paths.iter().any(|p| p.len() > MAX_PATH) {
+        return Err(ApiError::bad_request(
+            "a path is too long to look up its code owners",
+        ));
+    }
+    let _permit = MATCHING.acquire().await.map_err(ApiError::internal)?;
+    let end = std::time::Instant::now() + MATCH_TIME;
+    tokio::task::spawn_blocking(move || {
+        let paths: BTreeSet<String> = paths.into_iter().collect();
+        let mut out = vec![];
+        for s in sections {
+            let mut owners = BTreeSet::new();
+            let mut hit = vec![];
+            for path in &paths {
+                if std::time::Instant::now() > end {
+                    return Err(ApiError::bad_request(
+                        "CODEOWNERS takes too long to match against the changed files",
+                    ));
+                }
+                if let Some(o) = owners_in(&s, path) {
+                    owners.extend(o.iter().cloned());
+                    hit.push(path.clone());
+                }
+            }
+            if !hit.is_empty() {
+                out.push((s, (owners, hit)));
+            }
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(ApiError::internal)?
+}
+
 /// The approval rules that apply to an MR (project rules for its target branch, and a
 /// `code_owner` rule per CODEOWNERS section touched), with who approved each.
+///
+/// An approval counts while its giver could still give it: an active Developer or above, and the
+/// author only if the project allows it.
 pub async fn rules_for(app: &App, p: &Project, mr: &MrRow) -> ApiResult<Vec<RuleState>> {
-    let approvers: Vec<User> = sqlx::query_as("SELECT u.* FROM users u JOIN approvals a ON a.user_id = u.id WHERE a.merge_request_id = ? ORDER BY a.created_at")
+    let given: Vec<User> = sqlx::query_as("SELECT u.* FROM users u JOIN approvals a ON a.user_id = u.id WHERE a.merge_request_id = ? ORDER BY a.created_at")
         .bind(mr.id)
         .fetch_all(&app.db)
         .await?;
+    let mut approvers: Vec<User> = vec![];
+    for u in given {
+        if (u.id != mr.author_id || p.merge_requests_author_approval)
+            && crate::auth::active_developer(app, p.id, &u).await?
+        {
+            approvers.push(u);
+        }
+    }
     let rows: Vec<RuleRow> = sqlx::query_as("SELECT id, name, rule_type, approvals_required FROM approval_rules WHERE project_id = ? ORDER BY id")
         .bind(p.id)
         .fetch_all(&app.db)
@@ -591,7 +739,7 @@ pub async fn rules_for(app: &App, p: &Project, mr: &MrRow) -> ApiResult<Vec<Rule
         let eligible = rule_users(app, r.id).await?;
         let approved_by = approvers
             .iter()
-            .filter(|a| any || eligible.iter().any(|e| e.id == a.id))
+            .filter(|a| any || eligible.iter().any(|(e, _)| e.id == a.id))
             .cloned()
             .collect();
         out.push(RuleState {
@@ -620,26 +768,15 @@ pub async fn rules_for(app: &App, p: &Project, mr: &MrRow) -> ApiResult<Vec<Rule
             let rules = crate::git::hooks::protected_branches(app, p.id).await?;
             let enforced = crate::git::hooks::matching_rule(&rules, &mr.target_branch)
                 .is_some_and(|r| r.code_owner_approval_required);
-            for s in &sections {
-                let mut owners = BTreeSet::new();
-                let mut touched = vec![];
-                for f in &files {
-                    for path in [&f.new_path, &f.old_path] {
-                        if let Some(o) = owners_in(s, path) {
-                            owners.extend(o.iter().cloned());
-                            if !touched.contains(path) {
-                                touched.push(path.clone());
-                            }
-                        }
-                    }
-                }
-                if touched.is_empty() {
-                    continue;
-                }
+            let paths = files
+                .iter()
+                .flat_map(|f| [f.new_path.clone(), f.old_path.clone()])
+                .collect();
+            for (s, (owners, touched)) in touched(sections, paths).await? {
                 let eligible = owner_users(app, &owners).await?;
                 let approved_by = approvers
                     .iter()
-                    .filter(|a| eligible.iter().any(|e| e.id == a.id))
+                    .filter(|a| eligible.iter().any(|(e, _)| e.id == a.id))
                     .cloned()
                     .collect();
                 out.push(RuleState {
@@ -662,18 +799,19 @@ pub async fn rules_for(app: &App, p: &Project, mr: &MrRow) -> ApiResult<Vec<Rule
     Ok(out)
 }
 
-pub fn rule_state_json(app: &App, r: &RuleState) -> Value {
+async fn rule_state_json(app: &App, auth: &Auth, r: &RuleState) -> ApiResult<Value> {
     let users = |l: &[User]| {
         l.iter()
             .map(|u| entities::user_basic(app, u))
             .collect::<Vec<_>>()
     };
-    json!({
-        "id": r.id, "name": r.name, "rule_type": r.rule_type, "eligible_approvers": users(&r.eligible),
-        "approvals_required": r.required, "users": users(&r.eligible), "groups": [], "contains_hidden_groups": false,
+    let (eligible, hidden) = shown(app, auth, &r.eligible).await?;
+    Ok(json!({
+        "id": r.id, "name": r.name, "rule_type": r.rule_type, "eligible_approvers": users(&eligible),
+        "approvals_required": r.required, "users": users(&eligible), "groups": [], "contains_hidden_groups": hidden,
         "approved_by": users(&r.approved_by), "source_rule": null, "approved": r.approved(), "overridden": false,
         "code_owner": r.rule_type == "code_owner", "section": r.section, "file_paths": r.files,
-    })
+    }))
 }
 
 /// `GET MR/approval_state`: the state rule by rule.
@@ -685,11 +823,13 @@ async fn approval_state(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require_code()?;
     let mr = load(&app, &ctx, iid).await?;
-    let rules = rules_for(&app, &ctx.project, &mr).await?;
-    Ok(Json(json!({
-        "approval_rules_overwritten": false,
-        "rules": rules.iter().map(|r| rule_state_json(&app, r)).collect::<Vec<_>>(),
-    })))
+    let mut rules = vec![];
+    for r in rules_for(&app, &ctx.project, &mr).await? {
+        rules.push(rule_state_json(&app, &auth, &r).await?);
+    }
+    Ok(Json(
+        json!({"approval_rules_overwritten": false, "rules": rules}),
+    ))
 }
 
 #[cfg(test)]
@@ -699,7 +839,7 @@ mod tests {
     #[test]
     fn codeowners_syntax_and_matching() {
         let t = "# comment\n*.md @docs\n/build/ @ops\nREADME.md @alice\n[Backend][2] @team\nsrc/**/*.rs @rust\n^[Optional]\ndocs/ jane@example.com\nmy\\ file.txt @bob\n";
-        let s = parse_codeowners(t);
+        let s = parse_codeowners(t).unwrap();
         assert_eq!(s.len(), 3);
         assert_eq!(s[0].entries.len(), 3);
         assert_eq!(
@@ -723,7 +863,55 @@ mod tests {
         );
         assert!(!pattern_matches("*.rs", "a/b.rsx"));
         // Default owners after a section header.
-        let d = parse_codeowners("[Docs] @writers\ndocs/\n");
+        let d = parse_codeowners("[Docs] @writers\ndocs/\n").unwrap();
         assert_eq!(owners_in(&d[0], "docs/a.md").unwrap(), ["@writers"]);
+        // Default owners are charged for every entry that takes them.
+        let many = format!("[S] {}\n{}", "@a ".repeat(200), "x\n".repeat(200));
+        assert!(parse_codeowners(&many).is_err());
+        assert!(parse_codeowners(&format!("{} @a\n", "*".repeat(2000))).is_err());
+    }
+
+    #[tokio::test]
+    async fn matching_is_limited() {
+        let line = format!("{} @a\n", "*?".repeat(500));
+        let s = || parse_codeowners(&line.repeat(1000)).unwrap();
+        assert!(touched(s(), vec!["a".repeat(5000)]).await.is_err());
+        let paths = (0..1000).map(|i| format!("{i}/{}", "a".repeat(4000)));
+        let start = std::time::Instant::now();
+        assert!(touched(s(), paths.collect()).await.is_err());
+        assert!(start.elapsed() < 2 * MATCH_TIME);
+    }
+
+    #[test]
+    fn patterns_follow_gitignore() {
+        for (p, path, want) in [
+            ("*", "a/b.rs", true),
+            ("/", "a/b.rs", true),
+            ("/*.md", "README.md", true),
+            ("/*.md", "docs/README.md", false),
+            ("docs/*", "docs/a.md", true),
+            ("docs/*", "docs/a/b.md", true),
+            ("docs/*.md", "docs/a/b.md", false),
+            ("a/**/z", "a/z", true),
+            ("a/**/z", "a/b/c/z", true),
+            ("a/**/z", "a/bz", false),
+            ("a/**", "a/b/c", true),
+            ("**/x.rs", "x.rs", true),
+            ("**/x.rs", "a/b/x.rs", true),
+            ("te?t", "src/test", true),
+            ("te?t", "te/t", false),
+            ("lib/", "lib", false),
+            ("lib/", "a/lib/x", true),
+            ("/lib/", "a/lib/x", false),
+            (
+                "a*a*a*b",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaac",
+                false,
+            ),
+            ("a.b", "axb", false),
+            ("*.rs", "src/é.rs", true),
+        ] {
+            assert_eq!(pattern_matches(p, path), want, "{p} on {path}");
+        }
     }
 }

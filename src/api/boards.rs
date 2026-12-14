@@ -342,7 +342,8 @@ async fn remove_list(
     Ok(no_content())
 }
 
-const GAP: i64 = 1024;
+/// Room left between two issues, for others to be moved there.
+const GAP: i64 = 1 << 20;
 
 async fn position(
     tx: &mut sqlx::SqliteConnection,
@@ -361,22 +362,64 @@ async fn position(
     .ok_or_else(|| ApiError::not_found("Issue"))
 }
 
-/// Renumbers the project's issues in their current manual order (unpositioned last, by id).
-async fn renumber(tx: &mut sqlx::SqliteConnection, project_id: i64) -> ApiResult<()> {
-    let ids: Vec<i64> = sqlx::query_scalar(
-        "SELECT id FROM issues WHERE project_id = ? ORDER BY relative_position IS NULL, relative_position, id",
+/// Gives positions to the issues that have none (they come last, by id).
+async fn settle(tx: &mut sqlx::SqliteConnection, project_id: i64) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE issues SET relative_position = r.p FROM (SELECT id, \
+         (SELECT COALESCE(MAX(relative_position), 0) FROM issues WHERE project_id = ?1) + ?2 * ROW_NUMBER() OVER (ORDER BY id) AS p \
+         FROM issues WHERE project_id = ?1 AND relative_position IS NULL) r WHERE issues.id = r.id",
     )
     .bind(project_id)
-    .fetch_all(&mut *tx)
+    .bind(GAP)
+    .execute(&mut *tx)
     .await?;
-    for (i, id) in ids.iter().enumerate() {
-        sqlx::query("UPDATE issues SET relative_position = ? WHERE id = ?")
-            .bind((i as i64 + 1) * GAP)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
-    }
     Ok(())
+}
+
+/// Spreads the project's (settled) issues evenly again, in their current order.
+async fn spread(tx: &mut sqlx::SqliteConnection, project_id: i64) -> ApiResult<()> {
+    sqlx::query(
+        "UPDATE issues SET relative_position = r.p FROM (SELECT id, ?2 * ROW_NUMBER() OVER (ORDER BY relative_position, id) AS p \
+         FROM issues WHERE project_id = ?1) r WHERE issues.id = r.id",
+    )
+    .bind(project_id)
+    .bind(GAP)
+    .execute(&mut *tx)
+    .await?;
+    Ok(())
+}
+
+/// A free position right after the issue `before`, or else right before the issue `after`; None if
+/// its neighbour leaves no room.
+async fn gap(
+    tx: &mut sqlx::SqliteConnection,
+    project_id: i64,
+    me: i64,
+    before: Option<i64>,
+    after: Option<i64>,
+) -> ApiResult<Option<i64>> {
+    let b = position(&mut *tx, project_id, before).await?;
+    let a = position(&mut *tx, project_id, after).await?;
+    let (from, side) = match (b, a) {
+        (Some(b), _) => (b, 1),
+        (None, Some(a)) => (a, -1),
+        (None, None) => unreachable!("one is required"),
+    };
+    let neighbour: Option<i64> = sqlx::query_scalar(
+        "SELECT CASE WHEN ?3 > 0 THEN (SELECT MIN(relative_position) FROM issues WHERE project_id = ?1 AND id != ?4 AND relative_position > ?2) \
+         ELSE (SELECT MAX(relative_position) FROM issues WHERE project_id = ?1 AND id != ?4 AND relative_position < ?2) END",
+    )
+    .bind(project_id)
+    .bind(from)
+    .bind(side)
+    .bind(me)
+    .fetch_one(&mut *tx)
+    .await?;
+    Ok(match neighbour {
+        None => Some(from + side * GAP),
+        Some(n) if (n - from).abs() > 1 => Some(from + (n - from) / 2),
+        Some(_) => None,
+    })
 }
 
 /// `PUT P/issues/:iid/reorder` with `move_after_id` (the issue that should come after this one)
@@ -403,34 +446,15 @@ async fn reorder(
         ));
     }
     let mut tx = app.db.begin().await?;
-    // shortcut: renumbers every issue of the project on each move (one UPDATE per issue); fine for
-    // thousands of issues, switch to gap-splitting with occasional rebalancing if that gets slow.
-    renumber(&mut tx, ctx.id()).await?;
-    // Make room after the "before" issue, then put this one in the gap.
-    let b = position(&mut tx, ctx.id(), before).await?;
-    let a = position(&mut tx, ctx.id(), after).await?;
-    let new = match (b, a) {
-        (Some(b), _) => {
-            sqlx::query("UPDATE issues SET relative_position = relative_position + ?1 WHERE project_id = ?2 AND relative_position > ?3 AND id != ?4")
-                .bind(GAP)
-                .bind(ctx.id())
-                .bind(b)
-                .bind(me)
-                .execute(&mut *tx)
-                .await?;
-            b + GAP / 2
+    settle(&mut tx, ctx.id()).await?;
+    let new = match gap(&mut tx, ctx.id(), me, before, after).await? {
+        Some(p) => p,
+        None => {
+            spread(&mut tx, ctx.id()).await?;
+            gap(&mut tx, ctx.id(), me, before, after)
+                .await?
+                .ok_or_else(|| ApiError::internal("no room after spreading"))?
         }
-        (None, Some(a)) => {
-            sqlx::query("UPDATE issues SET relative_position = relative_position + ?1 WHERE project_id = ?2 AND relative_position >= ?3 AND id != ?4")
-                .bind(GAP)
-                .bind(ctx.id())
-                .bind(a)
-                .bind(me)
-                .execute(&mut *tx)
-                .await?;
-            a + GAP / 2 - GAP
-        }
-        (None, None) => unreachable!(),
     };
     sqlx::query("UPDATE issues SET relative_position = ? WHERE id = ?")
         .bind(new)

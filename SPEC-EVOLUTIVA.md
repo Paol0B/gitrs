@@ -194,7 +194,7 @@ filtro (tutto, solo commenti, solo storico).
 ### E1.7 Issue collegate
 
 - Relazioni `relates_to`, `blocks`, `is_blocked_by`, anche tra progetti diversi se l'utente legge
-  entrambi. Ruolo: Reporter sulla issue di partenza.
+  entrambi. Ruolo: Reporter sulla issue di partenza, almeno Guest (membro) sull'altra.
 - Sezione "Linked items" raggruppata per tipo; si aggiunge per `#iid`, `progetto#iid` o URL.
 - Una issue aperta bloccata da un'altra aperta mostra "Blocked" in lista, board e dettaglio;
   chiuderla chiede conferma.
@@ -305,8 +305,10 @@ avanzamento calcolato sul server (`GET P/milestones/:id/issues`, `…/merge_requ
 - Conferma, in assenza di SMTP: automatica se l'indirizzo coincide con il claim `email` di
   un'identità OIDC collegata con `email_verified = true`; oppure dall'amministratore in Admin →
   Users; oppure automatica per tutti se `identity.auto_confirm_emails = true` (default `false`).
-- La migrazione porta `public_email` in `user_emails` come confermata: è l'indirizzo che gitrs già
-  usa per firmare i commit web di quell'utente.
+- La migrazione porta `public_email` in `user_emails`, confermata solo per gli amministratori o se un
+  provider OIDC l'ha verificata: nella 1.0 era un testo libero.
+- Un indirizzo è di chi lo conferma, non di chi lo inserisce per primo: la conferma elimina le
+  richieste non confermate degli altri utenti.
 - L'utente sceglie l'indirizzo per i commit web tra i confermati o l'indirizzo noreply; il default
   resta il comportamento attuale.
 - `GET, POST /user/emails`, `DELETE /user/emails/:id`; pagina User settings → Emails.
@@ -327,7 +329,8 @@ colore derivato dall'email.
   `GET /users/:id/keys`, `GET /users/:id/gpg_keys`.
 - Verifica nel processo, in `spawn_blocking`: l'header `gpgsig` del commit, il resto come payload.
   SSHSIG con `ssh-key` (namespace `git`), OpenPGP con `pgp`. La chiave si cerca per fingerprint
-  (SSH) o per id della chiave emittente, sottochiavi incluse (GPG).
+  (SSH) o per id della chiave emittente, sottochiavi incluse (GPG). Una chiave pubblica può essere
+  registrata da più utenti (non prova nulla): vale quella di chi ha l'email del committer.
 - `GET P/repository/commits/:sha/signature` con `verification_status`:
 
   | Stato | Condizione |
@@ -400,8 +403,8 @@ colore derivato dall'email.
 
 - **Auto-merge.** `PUT …/merge` con `auto_merge=true` (alias `merge_when_pipeline_succeeds`)
   mentre la pipeline di testa è in corso: la MR si unisce da sola al successo, a nome di chi l'ha
-  chiesto, ricontrollando permessi e condizioni. Pipeline fallita o nuovo push sul sorgente →
-  annullato, con nota di sistema. `POST …/cancel_merge_when_pipeline_succeeds`.
+  chiesto, ricontrollando permessi e condizioni. Pipeline fallita, nuovo push sul sorgente, cambio
+  del branch di destinazione o chiusura → annullato, con nota di sistema. `POST …/cancel_merge_when_pipeline_succeeds`.
 - **Pipeline di MR.** Sorgente `merge_request_event` sul ref `refs/merge-requests/<iid>/head`,
   creata all'apertura e a ogni push se almeno un job la accetta nelle `rules`. Variabili
   `CI_MERGE_REQUEST_IID`, `_SOURCE_BRANCH_NAME`, `_TARGET_BRANCH_NAME`, `_TITLE`, `_PROJECT_ID`,
@@ -411,7 +414,10 @@ colore derivato dall'email.
   fase 6 anche gruppi), branch protetti a cui si applica. `approvals_before_merge` esistente
   diventa una regola `any_approver`. `GET P/merge_requests/:iid/approval_state` mostra lo stato
   regola per regola. Impostazioni di progetto `merge_requests_author_approval` (default `false`) e
-  `reset_approvals_on_push` (default `true`).
+  `reset_approvals_on_push` (default `true`, anche alla riapertura se il sorgente è avanzato).
+  CODEOWNERS ha al più 20.000 voci, con pattern fino a 1 KiB: oltre, la MR non si unisce.
+  Un'approvazione conta finché chi l'ha data potrebbe ancora darla. I membri di un gruppo privato
+  sono mostrati solo a chi vede il gruppo.
 - **CODEOWNERS.** Primo file trovato tra `CODEOWNERS`, `docs/CODEOWNERS`, `.gitlab/CODEOWNERS` sul
   branch target, fino a 1 MiB. Sintassi: `pattern @utente email`, sezioni `[Nome]`, sezioni
   facoltative `^[Nome]`, numero di approvazioni `[Nome][2]`; in una sezione vince l'ultimo pattern
@@ -458,8 +464,9 @@ colore derivato dall'email.
   nel repository target con le sue regole.
 - `allow_collaboration`: chi può unire nel target può scrivere sul branch sorgente del fork
   (rebase, suggerimenti, risoluzione conflitti).
-- Le pipeline di una MR da fork girano nel fork. Se il fork viene eliminato la MR resta aperta e
-  unibile dal ref salvato, senza più aggiornamenti.
+- Le pipeline di una MR da fork girano nel fork. Quelle che altri fanno partire dalla MR (a mano, con
+  un rebase, risolvendo conflitti o applicando suggerimenti) girano come autore della MR. Se il fork
+  viene eliminato la MR resta aperta e unibile dal ref salvato, senza più aggiornamenti.
 - Interfaccia: pulsante Fork con conteggio, "Forked from …" sotto il titolo, scelta del progetto
   target nel form della MR.
 
@@ -467,6 +474,8 @@ colore derivato dall'email.
 
 - API batch (`POST /<path>.git/info/lfs/objects/batch`), trasferimento `basic`, verifica dopo il
   caricamento. Autenticazione come per git (token personale, token di job).
+- Un oggetto già presente in un altro progetto si collega senza ricaricarlo solo se chi fa push può
+  leggere quel progetto; altrimenti va caricato, che ne prova il possesso.
 - Oggetti in `/data/lfs/`, indirizzati per SHA-256 e condivisi tra progetti (un fork non duplica).
   Caricamento in streaming con verifica dell'hash; limite `limits.max_lfs_object_size`.
 - Un puntatore LFS nel browser dei file mostra dimensione e download del contenuto reale. Gli
@@ -483,6 +492,8 @@ colore derivato dall'email.
 - Le credenziali sono cifrate a riposo e passate a git per ambiente, mai in argomenti. Solo HTTPS.
   L'host viene risolto e controllato da gitrs e fissato con `http.curloptResolve`. Timeout 10
   minuti. I mirror usano la coda sequenziale: mentre uno gira, webhook e altri lavori attendono.
+- Un mirror agisce a nome del Maintainer che lo ha salvato per ultimo: se perde il ruolo o è bloccato,
+  il mirror si disattiva finché un altro Maintainer non lo salva.
 - Stato, ultimo errore e ultima esecuzione in Settings → Repository.
 
 ## 10. Fase 5 — CI/CD (1.5)
@@ -499,14 +510,14 @@ disattiva. Pagina `/-/pipeline_schedules`.
 - `artifacts:reports:junit`: il runner carica il file come artefatto `junit` (gzip). `job_artifacts`
   passa da un artefatto per job a uno per (job, tipo). I conteggi sono calcolati in streaming al
   caricamento (`quick-xml`); il dettaglio si rilegge a richiesta. Limiti: `limits.max_junit_size`,
-  100.000 casi per pipeline.
+  100.000 casi per pipeline, 1.000 elementi annidati.
 - `GET P/pipelines/:id/test_report` e `…/test_report_summary`; scheda Tests nella pipeline; nel
   widget della MR i test che falliscono nella pipeline di testa e non in quella del target.
 - `coverage: '/regex/'`: l'ultima corrispondenza nel log dà la copertura del job, mostrata in job,
   pipeline e MR.
 - **Browser artefatti**: `GET P/jobs/:job_id/artifacts/tree`, `…/artifacts/*artifact_path`,
   `GET P/jobs/artifacts/:ref_name/download`, `…/raw/*artifact_path`. L'indice dello zip è letto con
-  `zip` in `spawn_blocking`. I file sono sempre serviti come allegato con `nosniff`: un artefatto
+  `zip` in `spawn_blocking` (al più 100.000 file). I file sono sempre serviti come allegato con `nosniff`: un artefatto
   HTML non viene mai eseguito nell'origine di gitrs.
 
 ### E5.3 Environment e deploy
@@ -516,7 +527,8 @@ disattiva. Pagina `/-/pipeline_schedules`.
 - Un job con `environment` crea un deployment che ne segue lo stato. `P/environments`,
   `POST …/:id/stop`, `P/deployments`.
 - Stop: esegue il job `on_stop` se esiste, altrimenti segna l'ambiente fermo. Eliminare un branch
-  ferma gli ambienti nati da quel branch. `auto_stop_in` accoda lo stop.
+  ferma gli ambienti nati da quel branch. `auto_stop_in` accoda lo stop. Il job gira solo se il suo
+  utente può ancora avviarlo; altrimenti l'ambiente è solo segnato fermo.
 - Variabili `CI_ENVIRONMENT_NAME`, `_SLUG`, `_URL`. Evento webhook `deployment`.
 - Pagina `/-/environments` con ultimo deploy, "Open", "Stop", storico e "Re-deploy"; la MR mostra
   dove è stata pubblicata.
@@ -525,7 +537,8 @@ disattiva. Pagina `/-/pipeline_schedules`.
 
 | Keyword | Supporto |
 |---|---|
-| `parallel: N`, `parallel:matrix` | Fino a 200 job per job; `CI_NODE_INDEX`, `CI_NODE_TOTAL` |
+| `parallel: N`, `parallel:matrix` | Fino a 200 job per job e 2.000 in tutto; `CI_NODE_INDEX`, `CI_NODE_TOTAL` |
+| `needs`, `dependencies` | Fino a 200 voci per job |
 | `rules:changes` (`paths`, `compare_to`), `rules:exists`, `rules:variables`, `rules:allow_failure` | `changes` confronta il push, o la base della MR nelle pipeline di MR; su un branch nuovo vale vero. `exists` controlla al più 10.000 path |
 | `trigger` | Verso un altro progetto (`project`, `branch`) e pipeline figlie (`include` locale, da artefatto, da progetto), `strategy: depend`, `forward`. Chi ha avviato la pipeline deve poterla avviare a valle. Figlie fino a 2 livelli. `GET P/pipelines/:id/bridges` |
 | `include` | Più `project` + `file` + `ref` (serve Reporter su quel progetto) e `remote` (solo HTTPS, 1 MiB, 10 s, regole di rete della §3). Al più 50 inclusioni, 10 livelli |
@@ -645,6 +658,7 @@ cifrati a riposo come gli esistenti.
 | `packages.enabled`, `registry.enabled` | `true` | 6 | Package e container registry |
 | `limits.max_package_size` | `512MiB` | 6 | File di pacchetto |
 | `limits.max_registry_blob_size` | `2GiB` | 6 | Layer di immagine |
+| `limits.max_registry_project_size` | `50GiB` | 6 | Immagini di un progetto |
 
 Il reverse proxy deve accettare corpi di queste dimensioni sui path LFS, packages e `/v2/`.
 

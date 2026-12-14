@@ -171,7 +171,7 @@ pub async fn move_source(
             "The source branch changed meanwhile; try again",
         ));
     }
-    crate::events::on_push(
+    crate::events::on_push_opts(
         app,
         src.id(),
         Some(user.id),
@@ -181,8 +181,18 @@ pub async fn move_source(
             refname,
             force,
         }],
+        ci_of(target, src, mr),
     )
     .await
+}
+
+/// Who runs the pipelines when the branch of an MR moves from the MR itself.
+pub fn ci_of(target: &ProjectCtx, src: &ProjectCtx, mr: &MrRow) -> crate::events::Ci {
+    if src.id() == target.id() {
+        crate::events::Ci::Pusher
+    } else {
+        crate::events::Ci::User(mr.author_id)
+    }
 }
 
 async fn branch_tip(app: &App, project_id: i64, branch: &str) -> ApiResult<Option<gix::ObjectId>> {
@@ -659,10 +669,12 @@ async fn conflicts(
             files.push(json!({"path": path, "content": text, "sections": sections(&text)}));
         }
     }
+    // For a shell: branch names may hold any character that git allows, `$(…)` included.
+    let quote = |b: &str| format!("'{}'", b.replace('\'', "'\\''"));
     let commands = format!(
-        "git fetch origin\ngit checkout {s}\ngit merge origin/{t}\n# resolve the conflicts, then:\ngit commit\ngit push origin {s}",
-        s = mr.source_branch,
-        t = mr.target_branch
+        "git fetch origin\ngit checkout {s}\ngit merge {t}\n# resolve the conflicts, then:\ngit commit\ngit push origin {s}",
+        s = quote(&mr.source_branch),
+        t = quote(&format!("origin/{}", mr.target_branch))
     );
     Ok(Json(json!({
         "conflicts": !st.merge.clean, "resolvable": reason.is_none() && !st.merge.clean, "reason": reason,

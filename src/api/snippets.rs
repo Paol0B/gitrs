@@ -112,12 +112,13 @@ fn personal_visible(s: &SnippetRow, user: Option<&User>) -> bool {
     }
 }
 
-/// Can the caller see a snippet of a project they can see? Private ones need a member.
+/// Can the caller see a snippet of a project they can see? Private ones need a member, also for
+/// their author: what is in a project stays with it.
 fn project_visible(s: &SnippetRow, ctx: &ProjectCtx) -> bool {
     match s.visibility.as_str() {
         "public" => true,
         "internal" => ctx.user.is_some(),
-        _ => ctx.member_level.is_some() || ctx.user.as_ref().is_some_and(|u| u.id == s.author_id),
+        _ => ctx.member_level.is_some(),
     }
 }
 
@@ -524,11 +525,11 @@ async fn file(app: &App, s: &SnippetRow, path: &str) -> ApiResult<Response> {
 fn project_filter(ctx: &ProjectCtx) -> String {
     let mut f = format!("project_id = {}", ctx.id());
     if ctx.member_level.is_none() && !ctx.user.as_ref().is_some_and(|u| u.is_admin) {
-        let me = ctx.user.as_ref().map_or(0, |u| u.id);
-        f.push_str(&if ctx.user.is_some() {
-            format!(" AND (visibility != 'private' OR author_id = {me})")
+        // Members only, also for a former member's own (as `load_snippet`).
+        f.push_str(if ctx.user.is_some() {
+            " AND visibility != 'private'"
         } else {
-            " AND visibility = 'public'".to_string()
+            " AND visibility = 'public'"
         });
     }
     f
@@ -582,10 +583,11 @@ async fn project_snippet(
     Ok((ctx, s))
 }
 
-/// The author or a Maintainer edits and deletes a project snippet.
+/// The author (while they may still create snippets there) or a Maintainer edits and deletes a
+/// project snippet.
 fn may_edit(ctx: &ProjectCtx, s: &SnippetRow) -> ApiResult<()> {
     let u = ctx.user()?;
-    if u.id == s.author_id || ctx.access >= MAINTAINER {
+    if (u.id == s.author_id && ctx.access >= REPORTER) || ctx.access >= MAINTAINER {
         Ok(())
     } else {
         Err(ApiError::forbidden())

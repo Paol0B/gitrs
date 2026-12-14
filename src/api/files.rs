@@ -15,6 +15,7 @@ use super::repository::{commit_detail, last_commit_for, valid_ref_name};
 use super::{created, no_content};
 use crate::auth::Auth;
 use crate::error::{ApiError, ApiResult};
+use crate::events::Ci;
 use crate::git::cmd::{self, ZERO_SHA};
 use crate::git::hooks::RefUpdate;
 use crate::git::repo;
@@ -86,6 +87,7 @@ pub(super) async fn create_commit(
         &message,
         author(&p)?,
         actions,
+        Ci::Pusher,
     )
     .await?;
     Ok(created(commit_detail(&app, &ctx, sha).await?))
@@ -142,6 +144,7 @@ async fn single(
         &message,
         author(&p)?,
         vec![act],
+        Ci::Pusher,
     )
     .await?;
     Ok(match kind {
@@ -232,6 +235,7 @@ async fn write(
     message: &str,
     author: Option<(String, String)>,
     actions: Vec<Action>,
+    ci: Ci,
 ) -> ApiResult<gix::ObjectId> {
     ctx.require(DEVELOPER)?;
     let user = auth.user()?;
@@ -309,7 +313,7 @@ async fn write(
             "The branch {branch} was changed by someone else while committing; try again"
         )));
     }
-    crate::events::on_push(
+    crate::events::on_push_opts(
         app,
         ctx.id(),
         Some(user.id),
@@ -319,6 +323,7 @@ async fn write(
             refname,
             force: false,
         }],
+        ci,
     )
     .await?;
     gix::ObjectId::from_hex(new.as_bytes()).map_err(|e| ApiError::internal(e.to_string()))
@@ -333,6 +338,7 @@ pub(super) async fn update_files(
     branch: &str,
     message: &str,
     files: Vec<(String, Vec<u8>)>,
+    ci: Ci,
 ) -> ApiResult<gix::ObjectId> {
     let actions = files
         .into_iter()
@@ -345,7 +351,7 @@ pub(super) async fn update_files(
             last_commit_id: None,
         })
         .collect();
-    write(app, ctx, auth, branch, None, message, None, actions).await
+    write(app, ctx, auth, branch, None, message, None, actions, ci).await
 }
 
 /// Builds the new tree in a temporary index and returns its id.

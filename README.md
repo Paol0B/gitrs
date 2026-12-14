@@ -125,7 +125,8 @@ with `__` (for example `GITRS_LIMITS__MAX_PUSH_SIZE=2GiB`).
 | `limits.max_push_size` | `1GiB` | Largest push |
 | `limits.max_lfs_object_size`, `max_package_size`, `max_registry_blob_size` | `2GiB`, `512MiB`, `2GiB` | Largest LFS object, package file, image layer |
 | `limits.max_artifact_size`, `max_upload_size`, `max_job_log_size`, `max_junit_size` | `100MiB`, `100MiB`, `16MiB`, `10MiB` | Job artifacts, attachments and release files, job log, compressed JUnit report |
-| `limits.max_git_processes` | `4` | Concurrent git processes |
+| `limits.max_registry_project_size` | `50GiB` | Container images of a project, uploads in progress included |
+| `limits.max_git_processes` | `4` | Concurrent git processes; one client (user or address) gets all but one |
 | `limits.max_blob_render_size` | `1MiB` | Larger files are download-only in the UI |
 | `limits.max_diff_files`, `max_diff_lines`, `max_diff_file_size` | `300`, `5000`, `500KiB` | Diff limits |
 | `ci.default_job_timeout`, `ci.default_artifact_expiry` | `1h`, `30d` | Defaults for `timeout:` and `expire_in:` |
@@ -144,6 +145,10 @@ twice the limit (at least 64 MiB), so a proxy shows the real error instead of a 
   (the rest of `data_dir` can be copied live).
 - **Runners**: create one in Admin → Runners, a group's or a project's CI/CD settings, or with
   `POST /api/v4/user/runners`, then `gitlab-runner register --url https://git.example.com --token glrt-…`.
+  A group or project runner works while whoever registered it (and, for a project, whoever enabled it
+  there) is an Owner of the group or a Maintainer of the project; another one takes it over by resetting
+  its token there. Mirrors likewise stop with the role of the Maintainer who set them up, until another
+  one saves them again.
 - **Packages**: under `/api/v4/projects/<id>/packages/` (`generic`, `npm`, `nuget`, `cargo`); each
   package page shows the client setup. Cargo uses the sparse index
   `sparse+https://<host>/api/v4/projects/<id>/packages/cargo/` with `credential-provider = ["cargo:token"]`.
@@ -154,6 +159,13 @@ twice the limit (at least 64 MiB), so a proxy shows the real error instead of a 
   level (`read`, `write`, `destructive`), toolsets, projects and branch patterns (default `llm/*`), and
   never exceeds your own permissions. Example:
   `claude mcp add --transport http gitrs https://git.example.com/mcp --header "Authorization: Bearer gmcp-…"`.
+- **Accounts**: changing credentials (password, second factors, passkeys, connected accounts, tokens)
+  and administering users ask for a proof of identity if you signed in more than 15 minutes ago. A
+  reset link also revokes the user's access tokens; a password change does so if you ask for it.
+- **Upgrading from 2.0**: public emails carried over from 1.0 stop counting as confirmed (except those
+  of administrators or verified by an OIDC provider) until an administrator confirms them in Admin →
+  Users; CI caches start empty, because protected branches now have their own; a project runner that
+  someone else enabled on a further project must be enabled there again.
 
 ## Build and test
 

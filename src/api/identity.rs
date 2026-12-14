@@ -1,6 +1,8 @@
 //! Identity (SPEC-EVOLUTIVA §7): commit emails, SSH and GPG signing keys, commit signatures,
 //! user status.
 
+use std::sync::atomic::Ordering;
+
 use axum::extract::{Path, State};
 use axum::response::Response;
 use axum::routing::{get, post};
@@ -54,8 +56,10 @@ pub fn router() -> Router<AppState> {
         .route("/-/projects/{id}/commit_signatures", get(signatures))
 }
 
-/// Verification results depend on keys and emails: any change drops the whole cache.
-async fn drop_signature_cache(app: &App) -> ApiResult<()> {
+/// Verification results depend on keys and emails: any change drops the whole cache. The epoch tells
+/// a verification already running not to store what it read before the change.
+pub async fn drop_signature_cache(app: &App) -> ApiResult<()> {
+    app.signature_epoch.fetch_add(1, Ordering::SeqCst);
     sqlx::query("DELETE FROM commit_signatures")
         .execute(&app.db)
         .await?;
@@ -109,17 +113,31 @@ async fn get_email(
     Ok(Json(email_json(&e)))
 }
 
-/// Confirms the user's emails that match a verified email claim of one of their OIDC identities.
-pub async fn confirm_from_oidc(app: &App, uid: i64) -> ApiResult<()> {
-    let n = sqlx::query(
-        "UPDATE user_emails SET confirmed_at = ? WHERE user_id = ?1 AND confirmed_at IS NULL \
-         AND email IN (SELECT email FROM oidc_identities WHERE user_id = ?1 AND email IS NOT NULL)",
+/// Once a user confirmed an address, nobody else can still claim it.
+async fn drop_rival_claims(app: &App, uid: i64) -> ApiResult<()> {
+    sqlx::query(
+        "DELETE FROM user_emails WHERE user_id != ?1 AND confirmed_at IS NULL \
+         AND email IN (SELECT email FROM user_emails WHERE user_id = ?1 AND confirmed_at IS NOT NULL)",
     )
-    .bind(db::now())
     .bind(uid)
     .execute(&app.db)
     .await?;
+    Ok(())
+}
+
+/// Confirms the user's emails that match a verified email claim of one of their OIDC identities,
+/// unless another user already confirmed them.
+pub async fn confirm_from_oidc(app: &App, uid: i64) -> ApiResult<()> {
+    let n = sqlx::query(
+        "UPDATE OR IGNORE user_emails SET confirmed_at = ?2 WHERE user_id = ?1 AND confirmed_at IS NULL \
+         AND email IN (SELECT email FROM oidc_identities WHERE user_id = ?1 AND email IS NOT NULL)",
+    )
+    .bind(uid)
+    .bind(db::now())
+    .execute(&app.db)
+    .await?;
     if n.rows_affected() > 0 {
+        drop_rival_claims(app, uid).await?;
         drop_signature_cache(app).await?;
     }
     Ok(())
@@ -132,8 +150,12 @@ async fn add_email(State(app): State<AppState>, auth: Auth, p: Params) -> ApiRes
         return Err(ApiError::validation("email", "is invalid"));
     }
     let confirmed = app.cfg.auto_confirm_emails.then(db::now);
+    // Only a confirmed address is taken: anyone may claim one, whoever confirms it has it. Adding an
+    // unconfirmed address again confirms it where addresses need no confirmation.
     let id: Option<i64> = sqlx::query_scalar(
-        "INSERT INTO user_emails (user_id, email, confirmed_at, created_at) VALUES (?,?,?,?) ON CONFLICT DO NOTHING RETURNING id",
+        "INSERT INTO user_emails (user_id, email, confirmed_at, created_at) SELECT ?1, ?2, ?3, ?4 \
+         WHERE NOT EXISTS (SELECT 1 FROM user_emails WHERE email = ?2 AND confirmed_at IS NOT NULL) \
+         ON CONFLICT (user_id, email) DO UPDATE SET confirmed_at = excluded.confirmed_at WHERE excluded.confirmed_at IS NOT NULL RETURNING id",
     )
     .bind(u.id)
     .bind(&email)
@@ -143,6 +165,7 @@ async fn add_email(State(app): State<AppState>, auth: Auth, p: Params) -> ApiRes
     .await?;
     let id = id.ok_or_else(|| ApiError::validation("email", "has already been taken"))?;
     confirm_from_oidc(&app, u.id).await?;
+    drop_rival_claims(&app, u.id).await?;
     drop_signature_cache(&app).await?;
     let e = emails_of(&app, u.id)
         .await?
@@ -209,10 +232,17 @@ async fn admin_confirm(
         .bind(eid)
         .bind(uid)
         .execute(&app.db)
-        .await?;
+        .await
+        .map_err(|e| match ApiError::from(e) {
+            e if e.status == axum::http::StatusCode::CONFLICT => {
+                ApiError::validation("email", "is confirmed by another user")
+            }
+            e => e,
+        })?;
     if n.rows_affected() == 0 {
         return Err(ApiError::not_found("Email"));
     }
+    drop_rival_claims(&app, uid).await?;
     drop_signature_cache(&app).await?;
     let e = emails_of(&app, uid)
         .await?
@@ -513,8 +543,15 @@ struct SigRow {
     valid_until: Option<String>,
 }
 
+/// `ORDER BY` for the keys (`k`) that could have made a signature: several users may have registered
+/// the same public key, so the one whose email the commit carries comes first. Binds ?1 (the
+/// committer's email) and ?2 (the noreply suffix).
+const OWNER_FIRST: &str = "(EXISTS (SELECT 1 FROM user_emails e WHERE e.user_id = k.user_id AND e.confirmed_at IS NOT NULL AND e.email = ?1) \
+    OR EXISTS (SELECT 1 FROM users u WHERE u.id = k.user_id AND lower(u.username) || ?2 = ?1)) DESC, k.id";
+
 /// The verification result of a commit (None: unsigned), cached in `commit_signatures`.
 async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRow>> {
+    let epoch = app.signature_epoch.load(Ordering::SeqCst);
     let cached: Option<SigRow> = sqlx::query_as(
         "SELECT signature_type, verification_status, user_id, ssh_key_id, gpg_key_id, key_id, valid_until FROM commit_signatures WHERE project_id = ? AND sha = ?",
     )
@@ -530,20 +567,22 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
         return Ok(Some(c));
     }
     let oid = gix::ObjectId::from_hex(sha.as_bytes()).map_err(|_| ApiError::not_found("Commit"))?;
-    let raw = app
+    // The committer is the one every page shows, so that the badge vouches for that name.
+    let (raw, committer) = app
         .repos
         .with(app.cfg.repo_path(project_id), move |r| {
             let o = r
                 .find_object(oid)
                 .map_err(|_| ApiError::not_found("Commit"))?;
-            Ok(o.data.clone())
+            let shown = crate::git::repo::commit_info(r, oid)?.committer.email;
+            Ok((o.data.clone(), shown.to_lowercase()))
         })
         .await?;
     let Some(parsed) = crate::git::signature::parse_commit(&raw) else {
         return Ok(None);
     };
     let now = db::now();
-    let committer = parsed.committer_email.to_lowercase();
+    let noreply = format!("@users.noreply.{}", app.cfg.host.to_lowercase());
     let mut row = SigRow {
         signature_type: parsed.kind().into(),
         verification_status: "unverified".into(),
@@ -560,8 +599,10 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
             let fp = crate::git::signature::ssh_fingerprint(sig);
             row.key_id = Some(fp.clone());
             let k: Option<SshKeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-                "SELECT {SSH_COLS} FROM user_ssh_keys WHERE fingerprint = ? AND (expires_at IS NULL OR expires_at > ?)"
+                "SELECT {SSH_COLS} FROM user_ssh_keys k WHERE fingerprint = ?3 AND (expires_at IS NULL OR expires_at > ?4) ORDER BY {OWNER_FIRST} LIMIT 1"
             )))
+            .bind(&committer)
+            .bind(&noreply)
             .bind(&fp)
             .bind(&now)
             .fetch_optional(&app.db)
@@ -590,10 +631,12 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
             row.key_id = issuers.first().cloned();
             let mut found = None;
             for kid in &issuers {
-                let k: Option<GpgKeyRow> = sqlx::query_as(
-                    "SELECT g.id, g.user_id, g.key, g.primary_keyid, g.emails, g.created_at FROM user_gpg_keys g \
-                     JOIN gpg_key_ids i ON i.gpg_key_id = g.id WHERE i.key_id = ? LIMIT 1",
-                )
+                let k: Option<GpgKeyRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+                    "SELECT k.id, k.user_id, k.key, k.primary_keyid, k.emails, k.created_at FROM user_gpg_keys k \
+                     JOIN gpg_key_ids i ON i.gpg_key_id = k.id WHERE i.key_id = ?3 ORDER BY {OWNER_FIRST} LIMIT 1"
+                )))
+                .bind(&committer)
+                .bind(&noreply)
                 .bind(kid)
                 .fetch_optional(&app.db)
                 .await?;
@@ -637,6 +680,9 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
         }
         .into();
     }
+    if app.signature_epoch.load(Ordering::SeqCst) != epoch {
+        return Ok(Some(row));
+    }
     sqlx::query(
         "INSERT OR REPLACE INTO commit_signatures (project_id, sha, signature_type, verification_status, user_id, ssh_key_id, gpg_key_id, key_id, valid_until, created_at) \
          VALUES (?,?,?,?,?,?,?,?,?,?)",
@@ -653,6 +699,14 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
     .bind(&now)
     .execute(&app.db)
     .await?;
+    // Keys or emails changed while the row was being written: the drop may have come first.
+    if app.signature_epoch.load(Ordering::SeqCst) != epoch {
+        sqlx::query("DELETE FROM commit_signatures WHERE project_id = ? AND sha = ?")
+            .bind(project_id)
+            .bind(sha)
+            .execute(&app.db)
+            .await?;
+    }
     Ok(Some(row))
 }
 

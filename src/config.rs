@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow_lite::{Context, Result, bail};
 
@@ -44,6 +44,8 @@ pub struct Config {
     pub host: String,
     pub listen: SocketAddr,
     pub data_dir: PathBuf,
+    /// The hook socket (see `socket_for`).
+    pub socket: PathBuf,
     pub trusted_proxies: Vec<(IpAddr, u8)>,
     pub registration_open: bool,
     pub oidc: Vec<OidcProvider>,
@@ -77,6 +79,8 @@ pub struct Config {
     pub registry_enabled: bool,
     pub max_package_size: u64,
     pub max_registry_blob_size: u64,
+    /// `limits.max_registry_project_size`: images of a project, uploads in progress included.
+    pub max_registry_project_size: u64,
     pub mcp_max_calls_per_minute: u32,
     pub mcp_audit_retention: u64,
 }
@@ -156,11 +160,13 @@ impl Config {
                 });
             }
         }
+        let data_dir = PathBuf::from(r.str("data_dir").unwrap_or_else(|| "/data".into()));
         Ok(Config {
             external_url,
             host,
             listen,
-            data_dir: PathBuf::from(r.str("data_dir").unwrap_or_else(|| "/data".into())),
+            socket: socket_for(&data_dir),
+            data_dir,
             trusted_proxies,
             registration_open: r.bool("registration.open")?.unwrap_or(false),
             oidc,
@@ -199,6 +205,9 @@ impl Config {
             registry_enabled: r.bool("registry.enabled")?.unwrap_or(true),
             max_package_size: r.size("limits.max_package_size")?.unwrap_or(512 << 20),
             max_registry_blob_size: r.size("limits.max_registry_blob_size")?.unwrap_or(2 << 30),
+            max_registry_project_size: r
+                .size("limits.max_registry_project_size")?
+                .unwrap_or(50 << 30),
             mcp_max_calls_per_minute: r.num("mcp.max_calls_per_minute")?.unwrap_or(120).max(1)
                 as u32,
             mcp_audit_retention: r.duration("mcp.audit_retention")?.unwrap_or(90 * 86400),
@@ -214,23 +223,9 @@ impl Config {
     pub fn wiki_path(&self, project_id: i64) -> PathBuf {
         self.repos_dir().join(format!("{project_id}.wiki.git"))
     }
-    /// Hook socket. Unix socket paths are limited to ~107 bytes, so a long `data_dir` falls back
-    /// to a private (0700) directory under the system temp dir, keyed by the data dir.
-    pub fn socket_path(&self) -> PathBuf {
-        let p = self.data_dir.join("gitrs.sock");
-        if p.as_os_str().len() < 100 {
-            return p;
-        }
-        let key = crate::crypto::sha256_hex(self.data_dir.to_string_lossy().as_bytes());
-        let dir = std::env::temp_dir().join(format!("gitrs-{}", &key[..12]));
-        if std::fs::create_dir_all(&dir).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
-            }
-        }
-        dir.join("gitrs.sock")
+    /// The directory made for the socket when it is not in `data_dir`.
+    pub fn socket_dir(&self) -> Option<&Path> {
+        self.socket.parent().filter(|d| *d != self.data_dir)
     }
     pub fn hooks_dir(&self) -> PathBuf {
         self.data_dir.join("hooks")
@@ -243,6 +238,19 @@ impl Config {
             .iter()
             .any(|(net, bits)| ip_in(ip, *net, *bits))
     }
+}
+
+/// Unix socket paths are limited to ~107 bytes, so with a long `data_dir` the hook socket goes to a
+/// directory of its own under the system temp dir. Its name is random and `git::hooks::serve`
+/// creates it (0700), so no other local user can have made it first.
+fn socket_for(data_dir: &Path) -> PathBuf {
+    let p = data_dir.join("gitrs.sock");
+    if p.as_os_str().len() < 100 {
+        return p;
+    }
+    std::env::temp_dir()
+        .join(format!("gitrs-{}", crate::crypto::random_alnum(16)))
+        .join("gitrs.sock")
 }
 
 fn insert_path(t: &mut toml::Table, parts: &[String], v: toml::Value) {

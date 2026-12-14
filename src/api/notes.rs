@@ -519,6 +519,7 @@ async fn edit_note(
     p: &Params,
 ) -> ApiResult<Json<Value>> {
     let (ctx, nid) = target(app, auth, id, iid, kind).await?;
+    ctx.require_participate()?;
     let user = ctx.user()?.clone();
     let n = load_note(app, nid, kind, note_id).await?;
     if n.system || n.author_id != user.id {
@@ -563,6 +564,7 @@ async fn delete_note(
     note_id: i64,
 ) -> ApiResult<Response> {
     let (ctx, nid) = target(app, auth, id, iid, kind).await?;
+    ctx.require_participate()?;
     let user = ctx.user()?.clone();
     let n = load_note(app, nid, kind, note_id).await?;
     if n.system || (n.author_id != user.id && ctx.access < MAINTAINER) {

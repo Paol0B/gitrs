@@ -317,7 +317,13 @@ fn mode_str(mode: gix::object::tree::EntryMode) -> String {
     format!("{:06o}", mode.value())
 }
 
-/// Lists a directory (optionally recursive) at `commit:path`. None if the path is not a tree.
+/// Bytes of path strings a recursive listing may build: each level repeats the path above it.
+const MAX_TREE_BYTES: usize = 32 << 20;
+/// The longest path followed (Linux' PATH_MAX): no checkout could hold a longer one.
+const MAX_TREE_PATH: usize = 4096;
+
+/// Lists a directory (optionally recursive) at `commit:path`. None if the path is not a tree. A
+/// recursive listing stops after 100,000 entries or `MAX_TREE_BYTES`.
 pub fn tree(
     repo: &gix::Repository,
     commit: ObjectId,
@@ -336,18 +342,23 @@ pub fn tree(
         }
     };
     let mut out = vec![];
+    let mut bytes = 0;
     let mut stack = vec![(tree.id, path.to_string())];
-    while let Some((tid, prefix)) = stack.pop() {
+    'walk: while let Some((tid, prefix)) = stack.pop() {
         let t = repo.find_tree(tid).map_err(err)?;
         let decoded = t.decode().map_err(err)?;
         for e in decoded.entries.iter() {
+            bytes += prefix.len() + 2 * e.filename.len();
+            if recursive && (bytes > MAX_TREE_BYTES || out.len() >= 100_000) {
+                break 'walk;
+            }
             let name = e.filename.to_str_lossy().to_string();
             let full = if prefix.is_empty() {
                 name.clone()
             } else {
                 format!("{prefix}/{name}")
             };
-            if recursive && e.mode.is_tree() {
+            if recursive && e.mode.is_tree() && full.len() <= MAX_TREE_PATH {
                 stack.push((e.oid.to_owned(), full.clone()));
             }
             out.push(TreeEntry {
@@ -357,9 +368,6 @@ pub fn tree(
                 kind: kind_of(e.mode),
                 mode: mode_str(e.mode),
             });
-        }
-        if out.len() > 100_000 {
-            break;
         }
     }
     // GitLab order: trees first, then by name.
