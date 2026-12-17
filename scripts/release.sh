@@ -1,10 +1,11 @@
 #!/bin/sh
 # Builds and publishes a release locally, without CI minutes:
-#   1. the amd64 and arm64 images (arm64 through QEMU: podman needs qemu-user-static),
+#   1. the amd64 and arm64 images (arm64 through QEMU: podman needs qemu-user-static; or natively,
+#      from HEAD, on the ssh host named by ARM64_HOST, which needs podman),
 #   2. the multi-arch image on GHCR as <version> and latest,
 #   3. a GitHub release with the static binaries and SHA256SUMS.
 # Needs podman and gh, logged in with the `write:packages` scope.
-#   scripts/release.sh v1.0.2 [notes.md]        (run from the repository root, on main)
+#   [ARM64_HOST=host] scripts/release.sh v1.0.2 [notes.md]        (run from the repository root, on main)
 set -eu
 tag=$1
 notes=${2:-}
@@ -16,7 +17,13 @@ image=ghcr.io/$(echo "$repo" | tr '[:upper:]' '[:lower:]')
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 for arch in amd64 arm64; do
-  podman build --platform "linux/$arch" -t "$image:$version-$arch" .
+  if [ "$arch" = arm64 ] && [ -n "${ARM64_HOST:-}" ]; then
+    # The build log goes to stderr: stdout carries the image back. Host network: bridged build
+    # containers may not reach the builder's DNS servers.
+    git archive HEAD | ssh "$ARM64_HOST" "d=\$(mktemp -d) && trap 'rm -rf \$d' EXIT && tar -x -C \$d && podman build --network host -t $image:$version-arm64 \$d >&2 && podman save $image:$version-arm64" | podman load
+  else
+    podman build --platform "linux/$arch" -t "$image:$version-$arch" .
+  fi
   id=$(podman create --platform "linux/$arch" "$image:$version-$arch")
   podman cp "$id:/usr/local/bin/gitrs" "$out/gitrs-$version-linux-$arch"
   podman rm "$id" > /dev/null
