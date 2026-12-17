@@ -82,9 +82,9 @@ const routes = [
     meta: { project: true },
     children: [
       P('', 'Overview'),
-      P('-/tree/:refpath(.*)', 'Tree', repo),
-      P('-/blob/:refpath(.*)', 'Blob', repo),
-      P('-/blame/:refpath(.*)', 'Blame', repo),
+      P('-/tree/:refpath(.*)', 'Tree', { ...repo, fileTree: true }),
+      P('-/blob/:refpath(.*)', 'Blob', { ...repo, fileTree: true }),
+      P('-/blame/:refpath(.*)', 'Blame', { ...repo, fileTree: true }),
       P('-/new/:refpath(.*)', 'FileEditor', { ...repo, access: 30, detail: () => 'New file' }),
       P('-/edit/:refpath(.*)', 'FileEditor', { ...repo, access: 30, detail: () => 'Edit file' }),
       P('-/commits/:refpath(.*)?', 'Commits', { crumb: 'Commits' }),

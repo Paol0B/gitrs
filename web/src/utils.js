@@ -195,3 +195,23 @@ export function avatarSrc(url) {
   }
   return null;
 }
+
+// True while the user types in a field: single-key shortcuts must not fire.
+export const typing = (el) => Boolean(el) && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+
+// Per-browser UI state (sidebar, file tree) in localStorage; losing it is harmless.
+export function readLocal(key, fallback) {
+  try {
+    const v = JSON.parse(localStorage.getItem(key));
+    return v === null ? fallback : v;
+  } catch {
+    return fallback;
+  }
+}
+export function writeLocal(key, v) {
+  try {
+    localStorage.setItem(key, JSON.stringify(v));
+  } catch {
+    // per-browser convenience only
+  }
+}

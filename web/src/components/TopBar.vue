@@ -37,9 +37,12 @@
             </button>
           </template>
           <template #header>
-            <div class="gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-3">
-              <div class="gl-font-bold">{{ session.user.name }} <status-emoji :user="session.user" /></div>
-              <div class="gl-text-subtle">@{{ session.user.username }}</div>
+            <div class="gl-flex gl-items-center gl-gap-3 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-3">
+              <gl-avatar :size="32" :src="avatarSrc(session.user.avatar_url)" :entity-name="session.user.name || session.user.username" :entity-id="session.user.id" />
+              <div class="gl-min-w-0">
+                <div class="gl-truncate gl-font-bold">{{ session.user.name }} <status-emoji :user="session.user" /></div>
+                <div class="gl-truncate gl-text-subtle">@{{ session.user.username }}</div>
+              </div>
             </div>
           </template>
         </gl-disclosure-dropdown>
@@ -110,20 +113,20 @@ export default {
     menu() {
       const u = session.user;
       const s = statusOf(u.id);
-      const groups = [
+      // One entry per destination: everything under /-/user_settings is "Settings".
+      const settings = [{ text: 'Settings', icon: 'settings', to: '/-/user_settings/profile' }];
+      if (u.is_admin) settings.push({ text: 'Admin area', icon: 'admin', to: '/admin/users' });
+      return [
         {
           items: [
-            { text: s && (s.emoji || s.message || s.availability === 'busy') ? 'Edit status' : 'Set status', action: () => (this.statusOpen = true) },
-            { text: 'Your profile', to: `/${u.username}` },
-            { text: 'Your groups', to: '/dashboard/groups' },
-            { text: 'Edit profile', to: '/-/user_settings/profile' },
-            { text: 'Preferences', to: '/-/user_settings/preferences' },
+            { text: s && (s.emoji || s.message || s.availability === 'busy') ? 'Edit status' : 'Set status', icon: 'slight-smile', action: () => (this.statusOpen = true) },
+            { text: 'Your profile', icon: 'profile', to: `/${u.username}` },
+            { text: 'Your groups', icon: 'group', to: '/dashboard/groups' },
           ],
         },
+        { bordered: true, items: settings },
+        { bordered: true, items: [{ text: 'Sign out', icon: 'leave', action: this.signOut }] },
       ];
-      if (u.is_admin) groups.push({ bordered: true, items: [{ text: 'Admin area', to: '/admin/users' }] });
-      groups.push({ bordered: true, items: [{ text: 'Sign out', action: this.signOut }] });
-      return groups;
     },
   },
   watch: {

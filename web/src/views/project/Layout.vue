@@ -4,11 +4,14 @@
     <gl-alert variant="danger" :dismissible="false">{{ error }}</gl-alert>
   </div>
   <not-found v-else-if="!project || hidden" />
-  <div v-else class="page">
+  <div v-else class="page" :class="{ 'has-file-tree': fileTree }">
     <gl-alert v-if="denied" variant="warning" :dismissible="false">
       You don't have permission to access this page.
     </gl-alert>
-    <router-view v-else :key="$route.params.iid" :project="project" @project-updated="updated" />
+    <template v-else>
+      <file-tree v-if="fileTree" :project="project" />
+      <router-view :key="$route.params.iid" class="gl-min-w-0 gl-grow" :project="project" @project-updated="updated" />
+    </template>
   </div>
 </template>
 
@@ -20,13 +23,14 @@ import { groupUrl } from '../../paths';
 import { signInRoute } from '../../router';
 import { session } from '../../session';
 import { accessLevel, canParticipate } from '../../utils';
+import FileTree from '../../components/FileTree.vue';
 import NotFound from '../NotFound.vue';
 
 // Loads the project from /:namespace/:project (the namespace may have several segments: acme/tools),
 // publishes it to the shell (sidebar, breadcrumb) and passes it to child routes as a prop.
 export default {
   name: 'ProjectLayout',
-  components: { GlAlert, GlLoadingIcon, NotFound },
+  components: { FileTree, GlAlert, GlLoadingIcon, NotFound },
   data: () => ({ project: null, loading: true, error: '' }),
   computed: {
     fullPath() {
@@ -39,6 +43,10 @@ export default {
     hidden() {
       const off = { issues: 'issues_enabled', mrs: 'merge_requests_enabled', packages: 'packages_enabled', registry: 'container_registry_enabled' }[this.meta.feature];
       return Boolean(off) && this.project[off] === false;
+    },
+    // The file tree stays mounted across tree, blob and blame pages (it lives here, not in them).
+    fileTree() {
+      return Boolean(this.meta.fileTree) && !this.denied && !this.project.empty_repo;
     },
     denied() {
       if (!this.project) return false;

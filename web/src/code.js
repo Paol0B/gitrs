@@ -95,3 +95,61 @@ export function parseLfsPointer(text) {
   const size = /^size (\d+)$/m.exec(text);
   return oid && size ? { oid: oid[1], size: Number(size[1]) } : null;
 }
+
+// Subsequence match; consecutive characters and matches after a separator score higher.
+export function fuzzyScore(query, path) {
+  const s = path.toLowerCase();
+  let qi = 0;
+  let score = 0;
+  let last = -2;
+  for (let i = 0; i < s.length && qi < query.length; i += 1) {
+    if (s[i] === query[qi]) {
+      score += (i === last + 1 ? 5 : 1) + (i === 0 || '/._-'.includes(s[i - 1]) ? 3 : 0);
+      last = i;
+      qi += 1;
+    }
+  }
+  return qi === query.length ? score - s.length / 100 : -1;
+}
+
+// The best `n` fuzzy matches of `query` among `paths` (the first `n` for an empty query).
+export function fuzzyFind(paths, query, n = 50) {
+  const q = query.trim().toLowerCase().replace(/\s+/g, '');
+  if (!q) return paths.slice(0, n);
+  return paths
+    .map((f) => [f, fuzzyScore(q, f)])
+    .filter(([, score]) => score >= 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, n)
+    .map(([f]) => f);
+}
+
+// File paths as nested nodes {name, path, children: [nodes], or null for a file}: folders first,
+// then by name, like the directory listing.
+export function fileTree(paths) {
+  const root = new Map();
+  for (const path of paths) {
+    const parts = path.split('/');
+    let level = root;
+    parts.forEach((name, i) => {
+      if (!level.has(name)) level.set(name, { name, path: parts.slice(0, i + 1).join('/'), children: i < parts.length - 1 ? new Map() : null });
+      level = level.get(name).children;
+    });
+  }
+  const sorted = (level) =>
+    [...level.values()]
+      .map((n) => ({ ...n, children: n.children && sorted(n.children) }))
+      .sort((a, b) => Boolean(b.children) - Boolean(a.children) || a.name.localeCompare(b.name));
+  return sorted(root);
+}
+
+// The visible rows of fileTree() nodes in display order: [{depth, name, path, dir, open}].
+// `open` maps the paths of the expanded folders to true.
+export function treeRows(nodes, open, depth = 0, rows = []) {
+  for (const n of nodes) {
+    const isOpen = Boolean(n.children && open[n.path]);
+    rows.push({ depth, name: n.name, path: n.path, dir: Boolean(n.children), open: isOpen });
+    if (isOpen) treeRows(n.children, open, depth + 1, rows);
+  }
+  return rows;
+}

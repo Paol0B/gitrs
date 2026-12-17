@@ -2,10 +2,10 @@
   <nav ref="nav" class="app-sidebar" :class="{ collapsed: mini, open: page.sidebarOpen }" aria-label="Main navigation">
     <div class="sb-scroll">
       <div class="sb-context">
-        <div v-if="!mini" class="sb-label">{{ ctx.label }}</div>
+        <div class="sb-label">{{ ctx.label }}</div>
         <router-link v-if="ctx.header" :to="ctx.header.to" class="sb-item sb-header" :title="ctx.header.text">
           <gl-avatar :size="24" shape="rect" :src="ctx.header.src" :entity-name="ctx.header.text" :entity-id="ctx.header.entityId" />
-          <span v-if="!mini" class="gl-truncate">{{ ctx.header.text }}</span>
+          <span class="sb-text">{{ ctx.header.text }}</span>
         </router-link>
       </div>
 
@@ -15,8 +15,8 @@
         <li v-for="item in ctx.items" :key="item.id">
           <router-link :to="item.to" class="sb-item" :class="{ active: item.id === activeId }" :title="mini ? item.text : null">
             <gl-icon :name="item.icon" />
-            <span v-if="!mini" class="gl-grow gl-truncate">{{ item.text }}</span>
-            <span v-if="!mini && item.counter && counts[item.counter]" class="app-top-count">{{ counts[item.counter] }}</span>
+            <span class="sb-text gl-grow">{{ item.text }}</span>
+            <span v-if="item.counter && counts[item.counter]" class="app-top-count">{{ counts[item.counter] }}</span>
           </router-link>
         </li>
       </ul>
@@ -34,22 +34,22 @@
             @mouseleave="leave"
           >
             <gl-icon name="thumbtack" />
-            <template v-if="!mini">
-              <span class="gl-grow">Pinned</span>
-              <gl-icon :name="isOpen(pinnedGroup) ? 'chevron-down' : 'chevron-right'" :size="16" class="sb-chevron" />
-            </template>
+            <span class="sb-text gl-grow">Pinned</span>
+            <gl-icon name="chevron-right" :size="16" class="sb-chevron" />
           </button>
-          <ul v-if="isOpen(pinnedGroup) && !mini" class="sb-list">
-            <li v-for="item in pinned" :key="item.id" class="sb-row">
-              <router-link :to="item.to" class="sb-item sb-sub" :class="{ active: item.id === activeId }">
-                <span class="gl-grow gl-truncate">{{ item.pinText || item.text }}</span>
-              </router-link>
-              <button type="button" class="sb-pin" :aria-label="`Unpin ${item.pinText || item.text}`" title="Unpin item" @click="togglePin(item)">
-                <gl-icon name="thumbtack-solid" :size="12" />
-              </button>
-            </li>
-            <li v-if="!pinned.length" class="sb-empty">Pin frequently used pages here.</li>
-          </ul>
+          <div class="sb-fold" :class="{ open: isOpen(pinnedGroup) && !mini }">
+            <ul class="sb-list">
+              <li v-for="item in pinned" :key="item.id" class="sb-row">
+                <router-link :to="item.to" class="sb-item sb-sub" :class="{ active: item.id === activeId }">
+                  <span class="gl-grow gl-truncate">{{ item.pinText || item.text }}</span>
+                </router-link>
+                <button type="button" class="sb-pin" :aria-label="`Unpin ${item.pinText || item.text}`" title="Unpin item" @click="togglePin(item)">
+                  <gl-icon name="thumbtack-solid" :size="12" />
+                </button>
+              </li>
+              <li v-if="!pinned.length" class="sb-empty">Pin frequently used pages here.</li>
+            </ul>
+          </div>
         </section>
         <hr class="sb-sep" />
         <section v-for="g in ctx.groups" :key="g.id" class="sb-section">
@@ -64,27 +64,27 @@
             @mouseleave="leave"
           >
             <gl-icon :name="g.icon" />
-            <template v-if="!mini">
-              <span class="gl-grow">{{ g.text }}</span>
-              <gl-icon :name="isOpen(g) ? 'chevron-down' : 'chevron-right'" :size="16" class="sb-chevron" />
-            </template>
+            <span class="sb-text gl-grow">{{ g.text }}</span>
+            <gl-icon name="chevron-right" :size="16" class="sb-chevron" />
           </button>
-          <ul v-if="isOpen(g) && !mini" class="sb-list">
-            <li v-for="item in g.items" :key="item.id" class="sb-row">
-              <router-link :to="item.to" class="sb-item sb-sub" :class="{ active: item.id === activeId && !pinnedActive }">
-                <span class="gl-grow gl-truncate">{{ item.text }}</span>
-              </router-link>
-              <button
-                type="button"
-                class="sb-pin"
-                :aria-label="`${pins.includes(item.id) ? 'Unpin' : 'Pin'} ${item.text}`"
-                :title="pins.includes(item.id) ? 'Unpin item' : 'Pin item'"
-                @click="togglePin(item)"
-              >
-                <gl-icon :name="pins.includes(item.id) ? 'thumbtack-solid' : 'thumbtack'" :size="12" />
-              </button>
-            </li>
-          </ul>
+          <div class="sb-fold" :class="{ open: isOpen(g) && !mini }">
+            <ul class="sb-list">
+              <li v-for="item in g.items" :key="item.id" class="sb-row">
+                <router-link :to="item.to" class="sb-item sb-sub" :class="{ active: item.id === activeId && !pinnedActive }">
+                  <span class="gl-grow gl-truncate">{{ item.text }}</span>
+                </router-link>
+                <button
+                  type="button"
+                  class="sb-pin"
+                  :aria-label="`${pins.includes(item.id) ? 'Unpin' : 'Pin'} ${item.text}`"
+                  :title="pins.includes(item.id) ? 'Unpin item' : 'Pin item'"
+                  @click="togglePin(item)"
+                >
+                  <gl-icon :name="pins.includes(item.id) ? 'thumbtack-solid' : 'thumbtack'" :size="12" />
+                </button>
+              </li>
+            </ul>
+          </div>
         </section>
       </template>
     </div>
@@ -92,11 +92,11 @@
     <div class="sb-footer">
       <button type="button" class="sb-item" :title="mini ? 'Help' : null" @click="page.help = true">
         <gl-icon name="question-o" />
-        <span v-if="!mini">Help</span>
+        <span class="sb-text">Help</span>
       </button>
       <button type="button" class="sb-item sb-collapse" :title="mini ? 'Expand sidebar' : null" @click="toggleCollapsed">
         <gl-icon :name="mini ? 'expand-right' : 'collapse-left'" />
-        <span v-if="!mini">Collapse sidebar</span>
+        <span class="sb-text">Collapse sidebar</span>
       </button>
     </div>
 
@@ -121,26 +121,12 @@ import { GlAvatar, GlIcon, GlLoadingIcon } from '@gitlab/ui';
 import { DEFAULT_PINS } from '../nav';
 import { page } from '../page';
 import { counts } from '../session';
+import { readLocal as read, writeLocal as write } from '../utils';
 
 const PINS_KEY = 'gitrs:sidebar:pins';
 const COLLAPSED_KEY = 'gitrs:sidebar:collapsed';
 const SECTIONS_KEY = 'gitrs:sidebar:sections';
 const narrowQuery = window.matchMedia('(max-width: 767px)');
-const read = (key, fallback) => {
-  try {
-    const v = JSON.parse(localStorage.getItem(key));
-    return v === null ? fallback : v;
-  } catch {
-    return fallback;
-  }
-};
-const write = (key, v) => {
-  try {
-    localStorage.setItem(key, JSON.stringify(v));
-  } catch {
-    // per-browser convenience only
-  }
-};
 
 // Left navigation like GitLab's super sidebar: context header, pinned items (project), sections
 // that open only for the current page unless the user toggled them (remembered), hover flyouts for

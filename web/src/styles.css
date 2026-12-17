@@ -24,7 +24,13 @@
   --app-sidebar-width: 16rem;
   --app-tab-size: 8;
   --app-font-scale: 1;
+  --app-motion: 0.18s cubic-bezier(0.2, 0, 0, 1);
   font-size: calc(100% * var(--app-font-scale));
+}
+@media (prefers-reduced-motion: reduce) {
+  :root {
+    --app-motion: 0s;
+  }
 }
 @media (prefers-color-scheme: dark) {
   html:not(.ui-neutral) body {
@@ -170,6 +176,24 @@ kbd {
 }
 .app-top .gl-new-dropdown-toggle.btn-default-tertiary:hover {
   background: var(--app-topbar-hover);
+}
+.app-top .gl-new-dropdown-panel {
+  transform-origin: top right;
+  animation: app-pop var(--app-motion);
+}
+@keyframes app-pop {
+  from {
+    opacity: 0;
+    transform: translateY(-0.25rem) scale(0.98);
+  }
+}
+.app-fade-enter-active,
+.app-fade-leave-active {
+  transition: opacity var(--app-motion);
+}
+.app-fade-enter,
+.app-fade-leave-to {
+  opacity: 0;
 }
 .app-top-count {
   margin-left: 0.25rem;
@@ -317,6 +341,7 @@ kbd {
   padding-bottom: 0.5rem;
   background: var(--app-sidebar-bg);
   color: var(--app-sidebar-text);
+  transition: width var(--app-motion);
 }
 .app-sidebar.collapsed {
   width: 3.5rem;
@@ -328,10 +353,14 @@ kbd {
   padding: 0 0.5rem;
 }
 .sb-label {
+  max-height: 2.5rem;
+  overflow: hidden;
   padding: 0.75rem 0.5rem 0.25rem;
   color: var(--app-sidebar-text);
   font-size: 0.875rem;
   font-weight: 600;
+  white-space: nowrap;
+  transition: max-height var(--app-motion), padding var(--app-motion), opacity var(--app-motion);
 }
 .sb-context {
   margin-bottom: 0.5rem;
@@ -360,10 +389,23 @@ kbd {
   font-weight: 400;
   line-height: 1.25rem;
   text-align: left;
+  transition: padding var(--app-motion), background-color var(--app-motion);
 }
 .sb-item .gl-icon {
+  flex-shrink: 0;
   color: inherit;
   fill: currentColor;
+}
+.sb-item .gl-avatar {
+  flex-shrink: 0;
+}
+/* Labels stay in the DOM when the sidebar is collapsed: they are clipped by its width and fade. */
+.sb-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  transition: opacity var(--app-motion);
 }
 .sb-item:hover,
 .sb-item:focus-visible {
@@ -404,6 +446,28 @@ kbd {
 }
 .sb-chevron {
   margin-left: auto;
+  transition: transform var(--app-motion), opacity var(--app-motion);
+}
+.sb-group[aria-expanded='true'] .sb-chevron {
+  transform: rotate(90deg);
+}
+/* A section's items fold with their height (0fr -> 1fr); hidden ones leave the tab order. */
+.sb-fold {
+  display: grid;
+  grid-template-rows: 0fr;
+  visibility: hidden;
+  transition: grid-template-rows var(--app-motion), visibility var(--app-motion);
+}
+.sb-fold.open {
+  grid-template-rows: 1fr;
+  visibility: visible;
+}
+/* The negative margin keeps the active indicator (left of the pill) inside the clipped box. */
+.sb-fold > .sb-list {
+  min-height: 0;
+  overflow: hidden;
+  margin-left: -0.5rem;
+  padding-left: 0.5rem;
 }
 .collapsed .sb-group.has-active {
   background: var(--app-sidebar-active);
@@ -455,13 +519,28 @@ kbd {
   padding: 0.5rem 0.5rem 0;
 }
 .collapsed .sb-item {
-  justify-content: center;
-  padding: 0.25rem;
+  padding-left: 0.75rem;
+}
+.collapsed .sb-header {
+  padding-left: 0.5rem;
+}
+.sb-item .app-top-count {
+  transition: opacity var(--app-motion);
+}
+.collapsed .sb-text,
+.collapsed .sb-chevron,
+.collapsed .sb-item .app-top-count {
+  opacity: 0;
 }
 .collapsed .sb-label {
-  display: none;
+  max-height: 0;
+  padding-top: 0;
+  padding-bottom: 0;
+  opacity: 0;
 }
 .sb-flyout {
+  animation: app-pop var(--app-motion);
+  transform-origin: top left;
   position: fixed;
   z-index: 300;
   min-width: 12rem;
@@ -480,6 +559,7 @@ kbd {
   font-weight: 600;
 }
 .sb-flyout .sb-item {
+  padding-left: 0.5rem;
   color: var(--gl-text-color-default);
 }
 .sb-flyout .sb-item:hover {
@@ -535,6 +615,7 @@ kbd {
     z-index: 250;
     transform: translateX(-100%);
     width: var(--app-sidebar-width);
+    transition: transform var(--app-motion);
   }
   .app-sidebar.open {
     transform: none;
@@ -559,6 +640,138 @@ kbd {
   }
   .page {
     padding: 0.75rem 1rem 1.5rem;
+  }
+}
+
+/* ---------- Repository file tree (beside the tree, blob and blame pages) ---------- */
+.page.has-file-tree {
+  display: flex;
+  align-items: flex-start;
+  gap: 1rem;
+}
+/* The tree is extra width: the page beside it stays as wide as it was. */
+:where(html:not(.app-fluid)) .page.has-file-tree {
+  max-width: calc(1280px + 19rem);
+}
+.file-tree {
+  position: sticky;
+  top: calc(var(--app-top-height) + 0.5rem);
+  display: flex;
+  flex-direction: column;
+  flex-shrink: 0;
+  width: 18rem;
+  max-height: calc(100vh - var(--app-top-height) - 1.5rem);
+  overflow: hidden;
+  transition: width var(--app-motion);
+}
+/* Closed: only the toggle remains, in line with the branch selector. */
+.file-tree.closed {
+  width: 2rem;
+}
+.ft-head {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.ft-toggle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2rem;
+  height: 2rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.5rem;
+  background: transparent;
+  color: var(--gl-text-color-default);
+}
+.ft-toggle:hover,
+.ft-chevron:is(button):hover {
+  background: var(--gl-background-color-strong);
+}
+/* Fixed width: the content is clipped while the panel opens, it does not reflow. */
+.ft-body {
+  display: flex;
+  flex-direction: column;
+  width: 18rem;
+  min-height: 0;
+  padding: 2px;
+}
+.ft-body,
+.ft-title {
+  transition: opacity var(--app-motion), visibility var(--app-motion);
+}
+.closed .ft-body,
+.closed .ft-title {
+  opacity: 0;
+  visibility: hidden;
+}
+.ft-list {
+  flex: 1;
+  min-height: 0;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  overflow-y: auto;
+  list-style: none;
+}
+.ft-row {
+  display: flex;
+  align-items: center;
+  min-height: 1.75rem;
+  border-radius: 0.375rem;
+}
+.ft-row:hover,
+.ft-row.active {
+  background: var(--gl-background-color-strong);
+}
+.ft-row.active {
+  font-weight: 600;
+}
+.ft-chevron {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: 0;
+  border-radius: 0.25rem;
+  background: transparent;
+  color: var(--gl-text-color-subtle);
+}
+.ft-chevron .gl-icon {
+  transition: transform var(--app-motion);
+}
+.ft-chevron.open .gl-icon {
+  transform: rotate(90deg);
+}
+.ft-link {
+  display: flex;
+  align-items: center;
+  flex: 1;
+  gap: 0.375rem;
+  min-width: 0;
+  padding: 0.125rem 0.375rem 0.125rem 0.125rem;
+  color: var(--gl-text-color-default);
+}
+.ft-link:hover {
+  color: var(--gl-text-color-heading);
+  text-decoration: none;
+}
+.ft-note {
+  margin: 0;
+  padding: 0.5rem;
+  color: var(--gl-text-color-subtle);
+  font-size: 0.75rem;
+}
+@media (max-width: 991px) {
+  .file-tree {
+    display: none;
   }
 }
 

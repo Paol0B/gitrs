@@ -30,6 +30,7 @@ export default {
       { key: '/', text: 'Focus the search bar' },
       { key: '?', text: 'Show this help' },
       { key: 't', text: 'Find a file (repository pages)' },
+      { key: 'f', text: 'Filter the file tree (repository pages)' },
       { key: 'Esc', text: 'Close menus and dialogs' },
     ],
   }),

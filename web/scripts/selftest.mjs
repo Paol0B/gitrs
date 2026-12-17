@@ -454,6 +454,16 @@ console.log('review ok');
   assert.equal(parseLfsPointer(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\n`), null);
   assert.equal(parseLfsPointer('hello\n'), null);
   assert.equal(parseLfsPointer(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize 1\n${'x'.repeat(1024)}`), null);
+
+  const { fuzzyFind, fileTree, treeRows } = await import('../src/code.js');
+  assert.deepEqual(fuzzyFind(['src/main.rs', 'docs/main.md', 'x.txt'], ' M rs '), ['src/main.rs']);
+  assert.deepEqual(fuzzyFind(['a', 'b', 'c'], '', 2), ['a', 'b']);
+  const nodes = fileTree(['src/b.rs', 'README.md', 'src/api/mod.rs', 'src/a.rs']);
+  assert.deepEqual(treeRows(nodes, {}).map((r) => r.path), ['src', 'README.md']);
+  assert.deepEqual(
+    treeRows(nodes, { src: true, 'src/a.rs': true }).map((r) => `${r.depth}:${r.path}:${r.dir}:${r.open}`),
+    ['0:src:true:true', '1:src/api:true:false', '1:src/a.rs:false:false', '1:src/b.rs:false:false', '0:README.md:false:false'],
+  );
 }
 console.log('code ok');
 

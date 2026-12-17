@@ -34,28 +34,9 @@
 
 <script>
 import { GlFormInput, GlIcon, GlLoadingIcon, GlModal } from '@gitlab/ui';
-import { api } from '../api';
-import { projectApi, refUrl } from '../utils';
-
-// shortcut: loads at most MAX paths of the recursive tree (paged API); enough for homelab repos.
-const MAX = 10000;
-const cache = new Map();
-
-// Subsequence match; consecutive characters and matches after a separator score higher.
-export function fuzzyScore(query, path) {
-  const s = path.toLowerCase();
-  let qi = 0;
-  let score = 0;
-  let last = -2;
-  for (let i = 0; i < s.length && qi < query.length; i += 1) {
-    if (s[i] === query[qi]) {
-      score += (i === last + 1 ? 5 : 1) + (i === 0 || '/._-'.includes(s[i - 1]) ? 3 : 0);
-      last = i;
-      qi += 1;
-    }
-  }
-  return qi === query.length ? score - s.length / 100 : -1;
-}
+import { fuzzyFind } from '../code';
+import { MAX_FILES, repoFiles } from '../repo';
+import { refUrl } from '../utils';
 
 export default {
   name: 'FindFile',
@@ -65,18 +46,10 @@ export default {
     project: { type: Object, required: true },
     refName: { type: String, required: true },
   },
-  data: () => ({ files: null, truncated: false, query: '', active: 0, loading: false, error: '', max: MAX }),
+  data: () => ({ files: null, truncated: false, query: '', active: 0, loading: false, error: '', max: MAX_FILES }),
   computed: {
     results() {
-      if (!this.files) return [];
-      const q = this.query.trim().toLowerCase().replace(/\s+/g, '');
-      if (!q) return this.files.slice(0, 50);
-      return this.files
-        .map((f) => [f, fuzzyScore(q, f)])
-        .filter(([, s]) => s >= 0)
-        .sort((a, b) => b[1] - a[1])
-        .slice(0, 50)
-        .map(([f]) => f);
+      return this.files ? fuzzyFind(this.files, this.query) : [];
     },
   },
   watch: {
@@ -93,18 +66,12 @@ export default {
     },
     async open() {
       this.$refs.input.$el.focus();
-      const key = `${this.project.id}\u0000${this.refName}`;
-      if (cache.has(key)) {
-        [this.files, this.truncated] = cache.get(key);
-        return;
-      }
       this.loading = true;
       this.error = '';
       try {
-        const tree = await api.all(projectApi(this.project, '/repository/tree'), { ref: this.refName, recursive: true }, MAX);
-        this.files = Object.freeze(tree.filter((e) => e.type === 'blob').map((e) => e.path));
-        this.truncated = tree.length >= MAX;
-        cache.set(key, [this.files, this.truncated]);
+        const r = await repoFiles(this.project, this.refName);
+        this.files = r.files;
+        this.truncated = r.truncated;
       } catch (e) {
         this.error = e.message;
       } finally {

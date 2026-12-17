@@ -7,7 +7,9 @@
     <top-bar ref="top" :has-sidebar="Boolean(ctx)" />
     <div class="app-body">
       <app-sidebar v-if="ctx" :ctx="ctx" />
-      <div v-if="ctx && page.sidebarOpen" class="app-sidebar-backdrop" @click="page.sidebarOpen = false"></div>
+      <transition name="app-fade">
+        <div v-if="ctx && page.sidebarOpen" class="app-sidebar-backdrop" @click="page.sidebarOpen = false"></div>
+      </transition>
       <main id="content" class="app-panel" tabindex="-1">
         <gl-alert v-if="session.error" variant="danger" :dismissible="false" class="gl-m-4">{{ session.error }}</gl-alert>
         <breadcrumbs v-if="ctx" :ctx="ctx" />
@@ -27,8 +29,7 @@ import TopBar from './components/TopBar.vue';
 import { navContext } from './nav';
 import { page } from './page';
 import { session } from './session';
-
-const typing = (el) => el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
+import { typing } from './utils';
 
 export default {
   name: 'App',

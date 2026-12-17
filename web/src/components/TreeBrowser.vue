@@ -109,7 +109,7 @@ import {
 } from '@gitlab/ui';
 import { api } from '../api';
 import {
-  accessLevel, ACCESS, archiveUrl, base64Bytes, ciStatus, cloneUrl, fileApi, isBinary, isMarkdown, MAX_RENDER, projectApi, projectUrl, refUrl, utf8,
+  accessLevel, ACCESS, archiveUrl, base64Bytes, ciStatus, cloneUrl, fileApi, isBinary, isMarkdown, MAX_RENDER, projectApi, projectUrl, refUrl, typing, utf8,
 } from '../utils';
 import { refNames } from '../refs';
 import CommitAuthor from './CommitAuthor.vue';
@@ -120,8 +120,6 @@ import PathBreadcrumb from './PathBreadcrumb.vue';
 import RefSelector from './RefSelector.vue';
 import RepoActionModal from './RepoActionModal.vue';
 import TimeAgo from './TimeAgo.vue';
-
-const typing = (el) => el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName));
 
 // Directory listing of `path` at `refName`, with last commit, README, "Find file" (also on "t")
 // and the Code dropdown. Emits "entries" with the listing.

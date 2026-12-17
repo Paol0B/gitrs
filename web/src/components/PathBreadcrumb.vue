@@ -6,14 +6,17 @@
       <router-link v-if="i < crumbs.length - 1 || linkLast" :key="`c${i}`" :to="treeUrl(crumb.path)">{{ crumb.name }}</router-link>
       <span v-else :key="`c${i}`">{{ crumb.name }}</span>
     </template>
+    <gl-clipboard-button v-if="path" :text="path" title="Copy path" size="small" category="tertiary" />
   </nav>
 </template>
 
 <script>
+import { GlClipboardButton } from '@gitlab/ui';
 import { refUrl } from '../utils';
 
 export default {
   name: 'PathBreadcrumb',
+  components: { GlClipboardButton },
   props: {
     project: { type: Object, required: true },
     refName: { type: String, required: true },
