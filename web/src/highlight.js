@@ -86,6 +86,7 @@ export const LANGS = {
   thrift: () => import('highlight.js/lib/languages/thrift'),
   twig: () => import('highlight.js/lib/languages/twig'),
   typescript: () => import('highlight.js/lib/languages/typescript'),
+  uci: async () => ({ default: uci }),
   vala: () => import('highlight.js/lib/languages/vala'),
   vbnet: () => import('highlight.js/lib/languages/vbnet'),
   vbscript: () => import('highlight.js/lib/languages/vbscript'),
@@ -98,6 +99,22 @@ export const LANGS = {
   xquery: () => import('highlight.js/lib/languages/xquery'),
   yaml: () => import('highlight.js/lib/languages/yaml'),
 };
+
+// OpenWrt's UCI configuration (/etc/config/*), which highlight.js has no grammar for:
+// `config <type> ['name']`, then `option <name> <value>` and `list <name> <value>` lines.
+function uci(hljs) {
+  return {
+    name: 'UCI',
+    contains: [
+      hljs.HASH_COMMENT_MODE,
+      { scope: 'string', begin: /'/, end: /'/ },
+      { scope: 'string', begin: /"/, end: /"/, contains: [hljs.BACKSLASH_ESCAPE] },
+      { match: [/^\s*/, /config|package/, /[ \t]+/, /[\w-]+/], scope: { 2: 'keyword', 4: 'section' } },
+      { match: [/^\s*/, /option|list/, /[ \t]+/, /[\w-]+/], scope: { 2: 'keyword', 4: 'attr' } },
+      { scope: 'number', match: /\b\d+\b/ },
+    ],
+  };
+}
 
 // highlight.js' INI literals lack a group (`\bon|off|…|no\b`): `on` matched inside `online`.
 function fixLiterals(mode, seen = new Set()) {
@@ -179,6 +196,7 @@ function sniff(code) {
   const sections = lines.some((l) => /^\[.+\]$/.test(l));
   if (share(/^(\[.+\]|[\w.-]+\s*=.*)$/) >= (sections ? 0.6 : 0.9)) return 'ini';
   if (share(/^(---|-( .*)?|[\w."'/-]+:(\s.*)?)$/) >= 0.8) return 'yaml';
+  if (lines.some((l) => /^config\s+\S/.test(l)) && share(/^((config|package)\s+\S|(option|list)\s+\S+\s+\S)/) >= 0.8) return 'uci';
   return null;
 }
 

@@ -4,11 +4,11 @@
       <ref-selector v-if="ref" :value="ref" :project="project" @input="switchRef" />
       <path-breadcrumb v-if="ref" :project="project" :ref-name="ref" :path="path" class="gl-grow" />
     </div>
-    <div v-if="lastCommit && !error" class="app-card gl-mb-4 gl-flex gl-flex-wrap gl-items-center gl-gap-2 gl-px-4 gl-py-3 gl-text-sm">
+    <div v-if="lastCommit && !error" class="app-card gl-mb-4 gl-flex gl-flex-wrap gl-items-center gl-gap-2 gl-px-4 gl-py-3 gl-text-sm md:gl-flex-nowrap">
       <commit-author :commit="lastCommit" :size="24" />
-      <span class="gl-text-subtle">authored <time-ago :date="lastCommit.authored_date" /></span>
+      <span class="gl-shrink-0 gl-text-subtle">authored <time-ago :date="lastCommit.authored_date" /></span>
       <router-link :to="commitUrl" class="gl-min-w-0 gl-grow gl-truncate gl-text-default">{{ lastCommit.title }}</router-link>
-      <router-link :to="commitUrl" class="gl-font-monospace">{{ lastCommit.short_id }}</router-link>
+      <router-link :to="commitUrl" class="gl-shrink-0 gl-font-monospace">{{ lastCommit.short_id }}</router-link>
     </div>
     <gl-alert v-if="error" variant="danger" :dismissible="false">{{ error }}</gl-alert>
     <gl-loading-icon v-else-if="!file" size="md" class="gl-my-5" />

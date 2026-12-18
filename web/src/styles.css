@@ -342,6 +342,9 @@ kbd {
   background: var(--app-sidebar-bg);
   color: var(--app-sidebar-text);
   transition: width var(--app-motion);
+  /* Above the page: a sticky element is a stacking context, so without this the sticky file tree,
+     later in the document, paints over the project switcher and the flyouts that reach past the sidebar. */
+  z-index: 100;
 }
 .app-sidebar.collapsed {
   width: 3.5rem;

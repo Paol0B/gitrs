@@ -55,5 +55,6 @@ export const FILE_ICONS = new Set([...Object.values(NAMES), ...PATTERNS.map((p) 
 export function fileIcon(path) {
   const name = path.split('/').pop().toLowerCase();
   const pattern = PATTERNS.find(([re]) => re.test(name));
-  return NAMES[name] || (pattern && pattern[1]) || EXT[name.split('.').pop()] || 'file';
+  // A name without a dot has no extension: `c` or `network` are not a C source or a unit file.
+  return NAMES[name] || (pattern && pattern[1]) || (name.includes('.') && EXT[name.split('.').pop()]) || 'file';
 }

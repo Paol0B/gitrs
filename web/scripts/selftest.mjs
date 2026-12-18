@@ -94,9 +94,15 @@ assert.equal(languageFor('page', '<!DOCTYPE html>\n<html></html>\n'), 'xml');
 assert.equal(languageFor('x.rej', '--- a\n+++ b\n'), 'diff');
 assert.equal(languageFor('notes.txt', 'Just some prose.\nx = 1 is mentioned once.\nNothing else: really.\n'), null);
 assert.equal(languageFor('LICENSE', ''), null);
+assert.equal(languageFor('etc/config/dropbear', "config dropbear 'main'\n\toption enable '1'\n\tlist dns '1.1.1.1'\n"), 'uci');
+assert.equal(languageFor('notes', 'config is easy\noption one\n'), null);
 {
   const html = await highlight('Wants=network-online.target\nReadOnly=true\n', 'x.container');
   assert.ok(!html.includes('>on<') && html.includes('<span class="hljs-literal">true</span>'), html);
+  const uci = await highlight("# ssh\nconfig dropbear 'main'\n\toption Port '22'\n\tlist dns 1.1.1.1\n", 'etc/config/dropbear');
+  for (const part of ['<span class="hljs-comment"># ssh</span>', '<span class="hljs-keyword">config</span> <span class="hljs-section">dropbear</span>', '<span class="hljs-keyword">option</span> <span class="hljs-attr">Port</span>', "<span class=\"hljs-string\">&#x27;22&#x27;</span>"]) {
+    assert.ok(uci.includes(part), `${part} in ${uci}`);
+  }
 }
 console.log('language detection ok');
 
@@ -106,6 +112,7 @@ console.log('language detection ok');
   for (const icon of FILE_ICONS) assert.ok(sprite.includes(icon), icon);
   const icons = (...names) => names.map(fileIcon);
   assert.deepEqual(icons('src/main.rs', 'a/gitrs.container', 'x/Containerfile', 'cloudflare.env', '.gitignore', '.bashrc'), ['rust', 'settings', 'docker', 'tune', 'git', 'file']);
+  assert.deepEqual(icons('etc/config/network', 'c', 'x/dropbear'), ['file', 'file', 'file']);
   assert.deepEqual(icons('README.md', 'LICENSE', 'Dockerfile.dev', 'a.test.js', 'types.d.ts', 'Cargo.lock', 'notes'), ['readme', 'certificate', 'docker', 'test-js', 'typescript-def', 'lock', 'file']);
 }
 console.log('file icons ok');
