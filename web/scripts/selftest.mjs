@@ -2,7 +2,7 @@
 import assert from 'node:assert/strict';
 import { parseDiff, rowLines, rowMatches } from '../src/diff.js';
 import { capSegments, parseLog } from '../src/joblog.js';
-import { htmlToLines } from '../src/highlight.js';
+import { EXT, INTERP, LANGS, NAMES, htmlToLines, languageFor } from '../src/highlight.js';
 import { hashId } from '../src/palette.js';
 import { createRequire } from 'node:module';
 
@@ -75,6 +75,25 @@ assert.deepEqual(
   [[{ t: '/* a', c: 'hljs-comment' }], [{ t: 'b */', c: 'hljs-comment' }, { t: ' x < ', c: '' }, { t: '"y"', c: 'hljs-string' }], []],
 );
 console.log('highlight lines ok');
+
+// Language from the name, else from what the text looks like.
+for (const lang of new Set([EXT, NAMES, INTERP].flatMap(Object.values))) assert.ok(LANGS[lang], lang);
+await Promise.all(Object.values(LANGS).map((load) => load()));
+assert.equal(languageFor('src/main.rs', '[a]\nb=1\n'), 'rust');
+assert.equal(languageFor('.config/x.container', '[Unit]\nDescription=PaperMC\nAfter=network-online.target\n\n[Container]\nImage=a:b\nPodmanArgs=--tty --stop-signal SIGTERM\n'), 'ini');
+assert.equal(languageFor('Cargo.lock', '# generated\nversion = 4\n\n[[package]]\nname = "a"\ndependencies = [\n "b",\n]\n'), 'ini');
+assert.equal(languageFor('x.container', 'HealthCmd=mc-health\nHealthRetries=20\n'), 'ini');
+assert.equal(languageFor('bin/run', '#!/usr/bin/env -S python3.12 -u\nprint(1)\n'), 'python');
+assert.equal(languageFor('hook', '#!/bin/sh\nexit 0\n'), 'bash');
+assert.equal(languageFor('data', '{\n  "a": 1\n}\n'), 'json');
+assert.equal(languageFor('.clang-format', '---\nBasedOnStyle: LLVM\nIndentWidth: 4\n'), 'yaml');
+assert.equal(languageFor('Dockerfile.dev', '# dev\nFROM alpine\nRUN true\n'), 'dockerfile');
+assert.equal(languageFor('Makefile.inc', 'all: a.o\n\tcc -o a a.o\n'), 'makefile');
+assert.equal(languageFor('page', '<!DOCTYPE html>\n<html></html>\n'), 'xml');
+assert.equal(languageFor('x.rej', '--- a\n+++ b\n'), 'diff');
+assert.equal(languageFor('notes.txt', 'Just some prose.\nx = 1 is mentioned once.\nNothing else: really.\n'), null);
+assert.equal(languageFor('LICENSE', ''), null);
+console.log('language detection ok');
 
 // Identicon seed (GlAvatar entity-id) for commit authors without an account: stable, case-insensitive,
 // a non-negative 32-bit integer (a negative id would pick no background class).
