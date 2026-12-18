@@ -60,6 +60,10 @@ The design, its decisions and its limits are in [SPEC.md](SPEC.md) (Italian); th
 
 | | |
 |---|---|
+| ![Files](docs/screenshots/files-dark.webp) | ![Blame](docs/screenshots/blame-dark.webp) |
+| A source file next to the repository's file tree | Blame, commit by commit |
+| ![Web editor](docs/screenshots/editor-dark.webp) | ![Project switcher](docs/screenshots/switcher-dark.webp) |
+| The web editor | Jumping to another project from the sidebar (`p`) |
 | ![Issue](docs/screenshots/issue-dark.webp) | ![Issue board](docs/screenshots/board-light.webp) |
 | Issue with tasks, reactions, scoped labels and a blocking link | Kanban board on scoped labels |
 | ![Suggestion](docs/screenshots/suggestion-dark.webp) | ![Conflicts](docs/screenshots/conflicts-dark.webp) |
@@ -70,10 +74,12 @@ The design, its decisions and its limits are in [SPEC.md](SPEC.md) (Italian); th
 | A group with a subgroup and its projects | Commit graph of all branches and tags |
 | ![Wiki](docs/screenshots/wiki-light.webp) | ![Packages](docs/screenshots/packages-light.webp) |
 | Project wiki, also a git repository | Package registry with npm and generic packages |
-| ![Container registry](docs/screenshots/registry-dark.webp) | ![Web editor](docs/screenshots/editor-dark.webp) |
-| Image tags in the container registry | The web editor |
-| ![Themes](docs/screenshots/themes-dark.webp) | ![MCP](docs/screenshots/mcp-dark.webp) |
-| Themes and appearance | MCP tokens and their activity |
+| ![Container registry](docs/screenshots/registry-dark.webp) | ![Profile](docs/screenshots/profile-dark.webp) |
+| Image tags in the container registry | A profile with its contribution calendar |
+| ![Project settings](docs/screenshots/settings-dark.webp) | ![Themes](docs/screenshots/themes-dark.webp) |
+| Project settings, one collapsible block per topic | Themes and appearance |
+| ![MCP](docs/screenshots/mcp-dark.webp) | |
+| MCP tokens and their activity | |
 
 ## Quick start
 
@@ -176,8 +182,8 @@ cargo build --release                         # or: podman build -t gitrs .
 
 - `cargo test`; `cd web && npm test && npm run check-licenses`; `cargo deny check`.
 - `tests/e2e/` (against a running instance behind TLS, `npm ci` there first): OPAQUE, MFA, OIDC,
-  webhooks, a proxy check that no request carries the password, and `screenshots.mjs`, which captures
-  the images above.
+  webhooks, a proxy check that no request carries the password, and `seed-demo.mjs` with
+  `screenshots.mjs`, which fill an empty instance with demo data and capture the images above.
 - `tests/openapi/validate.py` calls every API endpoint and checks the answers against GitLab 19.6's OpenAPI.
 - `scripts/release.sh v1.2.3 [notes.md]` builds and pushes the multi-arch image and creates the GitHub
   release with static binaries and `SHA256SUMS` (needs `podman` and `gh` with `write:packages`).

@@ -2,9 +2,10 @@
 // headless Chromium that listens for DevTools on port 9222:
 //   chromium --headless=new --remote-debugging-port=9222 --user-data-dir=/tmp/gitrs-shots &
 //   GITRS_URL=http://localhost:8080 node screenshots.mjs <user> <password> <out-dir>
-// GITRS_SHOTS=name,name… captures only those. The 1.1–2.0 shots need the data of their GITRS_SHOT_*
-// variables: a group with a project in a subgroup, a CI project with a JUnit pipeline, an MR with a
-// suggestion, one with conflicts, a wiki home page, packages and container images.
+// GITRS_SHOTS=name,name… captures only those. The shots need the demo data that seed-demo.mjs puts
+// on an empty instance (`node seed-demo.mjs <user> <password>`, with the same GITRS_URL and the
+// administrator as the user); the GITRS_SHOT_* variables point them at other data. The MCP page
+// only exists on a server with mcp.enabled.
 // Each entry is a path plus the color scheme to emulate; `prefs` sets the user's appearance first,
 // `scroll` brings the section with that heading to the top, `click` presses the first element
 // matching a selector (and, if given, with that text) once the page has loaded.
@@ -25,12 +26,17 @@ const registryRepo = process.env.GITRS_SHOT_REGISTRY_REPO || "1";
 const only = process.env.GITRS_SHOTS?.split(",");
 const SHOTS = [
   { name: "project-dark", path: `/${project}`, scheme: "dark" },
-  { name: "editor-dark", path: `/${project}/-/edit/main/.gitlab-ci.yml`, scheme: "dark", prefs: { color_scheme_id: 2 } },
+  { name: "files-dark", path: `/${project}/-/blob/main/src/git/languages.rs`, scheme: "dark", prefs: { color_scheme_id: 2 } },
+  { name: "blame-dark", path: `/${demo}/-/blame/main/shortener/store.py`, scheme: "dark", prefs: { color_scheme_id: 2 } },
+  { name: "editor-dark", path: `/${project}/-/edit/main/src/queue.rs`, scheme: "dark", prefs: { color_scheme_id: 2 } },
+  { name: "switcher-dark", path: `/${demo}`, scheme: "dark", click: [".ctx-toggle"] },
+  { name: "settings-dark", path: `/${demo}/-/settings/general#merge-requests`, scheme: "dark", scroll: "Merge requests" },
+  { name: "profile-dark", path: `/${user}`, scheme: "dark" },
   { name: "themes-dark", path: "/-/user_settings/preferences", scheme: "dark" },
-  { name: "mcp-dark", path: "/-/user_settings/mcp", scheme: "dark", scroll: "Tokens" },
+  { name: "mcp-dark", path: "/-/user_settings/mcp#activity", scheme: "dark", scroll: "Tokens" },
   { name: "issue-dark", path: `/${demo}/-/issues/1`, scheme: "dark" },
   { name: "board-light", path: `/${demo}/-/boards`, scheme: "light" },
-  { name: "suggestion-dark", path: `/${demo}/-/merge_requests/${suggestionMr}/diffs`, scheme: "dark" },
+  { name: "suggestion-dark", path: `/${demo}/-/merge_requests/${suggestionMr}/diffs`, scheme: "dark", prefs: { color_scheme_id: 2 } },
   { name: "conflicts-dark", path: `/${demo}/-/merge_requests/${conflictMr}/conflicts`, scheme: "dark" },
   { name: "graph-dark", path: `/${demo}/-/network/main`, scheme: "dark" },
   { name: "tests-dark", path: `/${ci}/-/pipelines/${ciPipeline}/test_report`, scheme: "dark", click: ["table a, table button", "unit"] },
