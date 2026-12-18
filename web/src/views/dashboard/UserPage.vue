@@ -26,6 +26,8 @@
         </div>
       </div>
 
+      <contribution-calendar :user-id="user.id" />
+
       <div class="gl-mb-6 gl-grid gl-gap-x-6 lg:gl-grid-cols-2">
         <section v-for="s in recent" :key="s.title">
           <h2 class="gl-heading-3">{{ s.title }}</h2>
@@ -70,6 +72,7 @@
 <script>
 import { GlAlert, GlAvatar, GlBadge, GlClipboardButton, GlIcon, GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../../api';
+import ContributionCalendar from '../../components/ContributionCalendar.vue';
 import NavTabs from '../../components/NavTabs.vue';
 import Pager from '../../components/Pager.vue';
 import ProjectRows from '../../components/ProjectRows.vue';
@@ -83,7 +86,7 @@ import NotFound from '../NotFound.vue';
 
 export default {
   name: 'UserPage',
-  components: { GlAlert, GlAvatar, GlBadge, GlClipboardButton, GlIcon, GlLoadingIcon, NavTabs, NotFound, Pager, ProjectRows, StatusEmoji, TimeAgo },
+  components: { ContributionCalendar, GlAlert, GlAvatar, GlBadge, GlClipboardButton, GlIcon, GlLoadingIcon, NavTabs, NotFound, Pager, ProjectRows, StatusEmoji, TimeAgo },
   data: () => ({
     user: null, issues: [], mrs: [], sshKeys: [], gpgKeys: [],
     projects: [], pageInfo: null, loading: false, notFound: false, error: '',

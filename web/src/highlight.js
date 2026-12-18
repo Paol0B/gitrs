@@ -42,7 +42,7 @@ export const LANGS = {
   haskell: () => import('highlight.js/lib/languages/haskell'),
   haxe: () => import('highlight.js/lib/languages/haxe'),
   http: () => import('highlight.js/lib/languages/http'),
-  ini: () => import('highlight.js/lib/languages/ini'),
+  ini: () => import('highlight.js/lib/languages/ini').then((m) => ({ default: (h) => fixLiterals(m.default(h)) })),
   java: () => import('highlight.js/lib/languages/java'),
   javascript: () => import('highlight.js/lib/languages/javascript'),
   json: () => import('highlight.js/lib/languages/json'),
@@ -98,6 +98,15 @@ export const LANGS = {
   xquery: () => import('highlight.js/lib/languages/xquery'),
   yaml: () => import('highlight.js/lib/languages/yaml'),
 };
+
+// highlight.js' INI literals lack a group (`\bon|off|…|no\b`): `on` matched inside `online`.
+function fixLiterals(mode, seen = new Set()) {
+  if (!mode || typeof mode !== 'object' || seen.has(mode)) return mode;
+  seen.add(mode);
+  if (mode.className === 'literal') mode.begin = /\b(on|off|true|false|yes|no)\b/;
+  Object.values(mode).forEach((m) => fixLiterals(m, seen));
+  return mode;
+}
 
 export const EXT = {
   sh: 'bash', bash: 'bash', zsh: 'bash', ksh: 'bash', fish: 'bash', bats: 'bash', ebuild: 'bash',

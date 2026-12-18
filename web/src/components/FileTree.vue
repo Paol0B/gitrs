@@ -11,13 +11,14 @@
       <gl-loading-icon v-if="!files && !error" size="sm" class="gl-my-4" />
       <p v-else-if="error" class="ft-note gl-text-danger">{{ error }}</p>
       <ul v-else class="ft-list">
-        <li v-for="r in rows" :key="r.path" class="ft-row" :class="{ active: r.path === path }" :style="{ paddingLeft: `${r.depth * 0.75}rem` }">
+        <li v-for="r in rows" :key="r.path" class="ft-row" :class="{ active: r.path === path }">
+          <span v-for="d in r.depth" :key="d" class="ft-indent"></span>
           <button v-if="r.dir" type="button" class="ft-chevron" :class="{ open: r.open }" :aria-expanded="String(r.open)" :aria-label="`${r.open ? 'Collapse' : 'Expand'} ${r.name}`" @click="toggleDir(r.path)">
             <gl-icon name="chevron-right" :size="12" />
           </button>
           <span v-else class="ft-chevron"></span>
           <router-link :to="url(r)" class="ft-link" :title="r.path">
-            <gl-icon :name="r.dir ? (r.open ? 'folder-open' : 'folder') : 'document'" variant="subtle" :size="14" />
+            <file-icon :name="r.name" :folder="r.dir" :open="r.open" />
             <span class="gl-truncate">{{ r.name }}<span v-if="r.hint" class="gl-ml-2 gl-font-normal gl-text-subtle">{{ r.hint }}</span></span>
           </router-link>
         </li>
@@ -30,6 +31,7 @@
 
 <script>
 import { GlFormInput, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import FileIcon from './FileIcon.vue';
 import { fileTree, fuzzyFind, treeRows } from '../code';
 import { splitRefPath } from '../refs';
 import { MAX_FILES, repoFiles } from '../repo';
@@ -42,7 +44,7 @@ const OPEN_KEY = 'gitrs:filetree:open';
 // mounted by the project layout, so it keeps its state while the page beside it changes.
 export default {
   name: 'FileTree',
-  components: { GlFormInput, GlIcon, GlLoadingIcon },
+  components: { FileIcon, GlFormInput, GlIcon, GlLoadingIcon },
   props: { project: { type: Object, required: true } },
   data: () => ({
     open: readLocal(OPEN_KEY, true), refName: '', path: '', files: null, truncated: false, error: '', query: '', expanded: {}, max: MAX_FILES,
@@ -64,9 +66,12 @@ export default {
   },
   mounted() {
     document.addEventListener('keydown', this.shortcut);
+    window.addEventListener('scroll', this.onScroll, { passive: true });
+    this.onScroll();
   },
   beforeDestroy() {
     document.removeEventListener('keydown', this.shortcut);
+    window.removeEventListener('scroll', this.onScroll);
   },
   methods: {
     url(row) {
@@ -76,6 +81,13 @@ export default {
       this.open = v;
       writeLocal(OPEN_KEY, v);
       if (v) this.load();
+    },
+    // The tree ends at the bottom of the window: it grows by what has scrolled away above it.
+    onScroll() {
+      const y = Math.min(window.scrollY, 64);
+      if (y === this.scrolled) return;
+      this.scrolled = y;
+      this.$el.style.setProperty('--ft-scroll', `${y}px`);
     },
     toggleDir(path) {
       this.expanded = { ...this.expanded, [path]: !this.expanded[path] };

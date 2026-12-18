@@ -4,93 +4,101 @@
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
     <gl-alert v-if="saved" variant="success" class="gl-mb-4" @dismiss="saved = false">Settings saved.</gl-alert>
 
-    <section class="settings-section gl-mb-5 gl-pt-0">
-      <div>
-        <h2>Project avatar</h2>
-        <p class="settings-help">Shown in project lists, the sidebar and the breadcrumb. Maximum 200 KB.</p>
+    <settings-block title="Naming and visibility" description="Name, avatar, description, visibility and default branch of the project." expanded>
+      <gl-form-group label="Project avatar" description="Shown in project lists, the sidebar and the breadcrumb. Maximum 200 KB.">
+        <avatar-picker
+          :src="project.avatar_url"
+          :entity-name="project.name"
+          :entity-id="project.id"
+          shape="rect"
+          :upload-path="`/-/projects/${project.id}/avatar`"
+          :remove-path="`/-/projects/${project.id}/avatar`"
+          @changed="$emit('project-updated', { avatar_url: $event })"
+        />
+      </gl-form-group>
+      <gl-form @submit.prevent="save">
+        <gl-form-group label="Project name" label-for="p-name">
+          <gl-form-input id="p-name" v-model="form.name" required />
+        </gl-form-group>
+        <gl-form-group label="Project description (optional)" label-for="p-desc">
+          <gl-form-textarea id="p-desc" v-model="form.description" rows="3" />
+        </gl-form-group>
+        <gl-form-group label="Visibility" :description="isOwner ? '' : 'Only the owner can change the visibility.'">
+          <gl-form-radio-group v-model="form.visibility" :options="visibilities" :disabled="!isOwner" />
+        </gl-form-group>
+        <gl-form-group label="Default branch">
+          <ref-selector v-model="form.default_branch" :project="project" :tags="false" header-text="Default branch" />
+        </gl-form-group>
+        <gl-form-group label="Git Large File Storage (LFS)" description="Stores large files such as audio, video and graphics outside the Git repository.">
+          <gl-form-checkbox v-model="form.lfs_enabled">Enable Git LFS</gl-form-checkbox>
+        </gl-form-group>
+        <gl-button type="submit" variant="confirm" :loading="saving">Save changes</gl-button>
+      </gl-form>
+    </settings-block>
+
+    <settings-block title="Merge requests" description="How merge requests are merged, and what must hold before they can be.">
+      <gl-form @submit.prevent="save">
+        <gl-form-group label="Merge method">
+          <gl-form-radio-group v-model="form.merge_method" :options="mergeMethods" />
+        </gl-form-group>
+        <gl-form-group label="Squash commits when merging">
+          <gl-form-radio-group v-model="form.squash_option" :options="squashOptions" />
+        </gl-form-group>
+        <gl-form-group label="Merge checks">
+          <gl-form-checkbox v-model="form.only_allow_merge_if_pipeline_succeeds">Pipelines must succeed</gl-form-checkbox>
+          <gl-form-checkbox v-model="form.only_allow_merge_if_all_discussions_are_resolved">All threads must be resolved</gl-form-checkbox>
+          <gl-form-checkbox v-model="form.remove_source_branch_after_merge">Enable "Delete source branch" option by default</gl-form-checkbox>
+        </gl-form-group>
+        <gl-button type="submit" variant="confirm" :loading="saving">Save changes</gl-button>
+      </gl-form>
+    </settings-block>
+
+    <settings-block title="Merge request approvals" description="Who must approve a merge request before it can be merged.">
+      <gl-form @submit.prevent="save">
+        <gl-form-group label="Required approvals" label-for="p-approvals" description="Number of approvals required before a merge request can be merged (0 = optional).">
+          <gl-form-input id="p-approvals" v-model.number="form.approvals_before_merge" type="number" min="0" max="10" class="gl-w-15" />
+        </gl-form-group>
+        <gl-form-group label="Approval settings">
+          <gl-form-checkbox v-model="form.merge_requests_author_approval">Allow the merge request author to approve it</gl-form-checkbox>
+          <gl-form-checkbox v-model="form.reset_approvals_on_push">Remove all approvals when commits are added to the source branch</gl-form-checkbox>
+        </gl-form-group>
+        <gl-button type="submit" variant="confirm" :loading="saving">Save changes</gl-button>
+      </gl-form>
+      <h3 class="gl-mb-1 gl-mt-6 gl-text-base">Approval rules</h3>
+      <p class="gl-text-subtle">Each rule names who can approve and how many approvals it needs; all rules must be satisfied before merging.</p>
+      <approval-rules ref="rules" :project="project" />
+    </settings-block>
+
+    <settings-block v-if="isOwner" title="Advanced" description="Change the path, transfer the project to another namespace, or delete it." danger>
+      <div class="settings-row">
+        <h3>Change path</h3>
+        <p class="gl-text-subtle">Changing the path changes the URL and the Git remote. Clones must update their remote URL.</p>
+        <gl-form class="gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="rename">
+          <gl-form-group label="Path" label-for="p-path" class="gl-mb-0">
+            <gl-form-input-group id="p-path" v-model="path">
+              <template #prepend>
+                <gl-input-group-text>{{ session.externalUrl }}/{{ project.namespace ? project.namespace.full_path : '' }}/</gl-input-group-text>
+              </template>
+            </gl-form-input-group>
+          </gl-form-group>
+          <gl-button type="submit" variant="danger" :loading="renaming" :disabled="!path.trim() || path === project.path">Change path</gl-button>
+        </gl-form>
       </div>
-      <avatar-picker
-        :src="project.avatar_url"
-        :entity-name="project.name"
-        :entity-id="project.id"
-        shape="rect"
-        :upload-path="`/-/projects/${project.id}/avatar`"
-        :remove-path="`/-/projects/${project.id}/avatar`"
-        @changed="$emit('project-updated', { avatar_url: $event })"
-      />
-    </section>
-    <gl-form @submit.prevent="save">
-      <h2 class="gl-heading-3">Naming and visibility</h2>
-      <gl-form-group label="Project name" label-for="p-name">
-        <gl-form-input id="p-name" v-model="form.name" required />
-      </gl-form-group>
-      <gl-form-group label="Project description (optional)" label-for="p-desc">
-        <gl-form-textarea id="p-desc" v-model="form.description" rows="3" />
-      </gl-form-group>
-      <gl-form-group label="Visibility" :description="isOwner ? '' : 'Only the owner can change the visibility.'">
-        <gl-form-radio-group v-model="form.visibility" :options="visibilities" :disabled="!isOwner" />
-      </gl-form-group>
-      <gl-form-group label="Default branch">
-        <ref-selector v-model="form.default_branch" :project="project" :tags="false" header-text="Default branch" />
-      </gl-form-group>
-      <gl-form-group label="Git Large File Storage (LFS)" description="Stores large files such as audio, video and graphics outside the Git repository.">
-        <gl-form-checkbox v-model="form.lfs_enabled">Enable Git LFS</gl-form-checkbox>
-      </gl-form-group>
-
-      <h2 class="gl-mt-6 gl-heading-3">Merge requests</h2>
-      <gl-form-group label="Merge method">
-        <gl-form-radio-group v-model="form.merge_method" :options="mergeMethods" />
-      </gl-form-group>
-      <gl-form-group label="Squash commits when merging">
-        <gl-form-radio-group v-model="form.squash_option" :options="squashOptions" />
-      </gl-form-group>
-      <gl-form-group label="Merge checks">
-        <gl-form-checkbox v-model="form.only_allow_merge_if_pipeline_succeeds">Pipelines must succeed</gl-form-checkbox>
-        <gl-form-checkbox v-model="form.only_allow_merge_if_all_discussions_are_resolved">All threads must be resolved</gl-form-checkbox>
-        <gl-form-checkbox v-model="form.remove_source_branch_after_merge">Enable "Delete source branch" option by default</gl-form-checkbox>
-      </gl-form-group>
-      <gl-form-group label="Required approvals" label-for="p-approvals" description="Number of approvals required before a merge request can be merged (0 = optional).">
-        <gl-form-input id="p-approvals" v-model.number="form.approvals_before_merge" type="number" min="0" max="10" class="gl-w-15" />
-      </gl-form-group>
-      <gl-form-group label="Approval settings">
-        <gl-form-checkbox v-model="form.merge_requests_author_approval">Allow the merge request author to approve it</gl-form-checkbox>
-        <gl-form-checkbox v-model="form.reset_approvals_on_push">Remove all approvals when commits are added to the source branch</gl-form-checkbox>
-      </gl-form-group>
-      <gl-button type="submit" variant="confirm" :loading="saving">Save changes</gl-button>
-    </gl-form>
-
-    <h2 class="gl-mt-6 gl-heading-3">Approval rules</h2>
-    <p class="gl-text-subtle">Each rule names who can approve and how many approvals it needs; all rules must be satisfied before merging.</p>
-    <approval-rules ref="rules" :project="project" />
-
-    <template v-if="isOwner">
-      <h2 class="gl-mt-8 gl-heading-3">Change path</h2>
-      <p class="gl-text-subtle">
-        Changing the path changes the URL and the Git remote. Clones must update their remote URL.
-      </p>
-      <gl-form class="gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="rename">
-        <gl-form-group label="Path" label-for="p-path" class="gl-mb-0">
-          <gl-form-input-group id="p-path" v-model="path">
-            <template #prepend>
-              <gl-input-group-text>{{ session.externalUrl }}/{{ project.namespace ? project.namespace.full_path : '' }}/</gl-input-group-text>
-            </template>
-          </gl-form-input-group>
-        </gl-form-group>
-        <gl-button type="submit" variant="danger" :loading="renaming" :disabled="!path.trim() || path === project.path">Change path</gl-button>
-      </gl-form>
-
-      <h2 class="gl-mt-8 gl-heading-3">Transfer project</h2>
-      <p class="gl-text-subtle">Move the project to another namespace where you can create projects. Its URL and Git remote change; clones must update their remote URL.</p>
-      <gl-form class="gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="transfer">
-        <gl-form-group label="New namespace" label-for="p-transfer" class="gl-mb-0">
-          <namespace-select id="p-transfer" v-model="transferTo" :exclude="project.namespace ? project.namespace.id : null" placeholder="Select a namespace" @selected="transferNs = $event" />
-        </gl-form-group>
-        <gl-button type="submit" variant="danger" :loading="transferring" :disabled="!transferTo">Transfer project</gl-button>
-      </gl-form>
-
-      <h2 class="gl-mt-8 gl-heading-3 gl-text-danger">Delete project</h2>
-      <p>This action deletes the repository, issues, merge requests, pipelines and all related resources. It cannot be undone.</p>
-      <gl-button variant="danger" @click="showDelete = true">Delete project</gl-button>
+      <div class="settings-row">
+        <h3>Transfer project</h3>
+        <p class="gl-text-subtle">Move the project to another namespace where you can create projects. Its URL and Git remote change; clones must update their remote URL.</p>
+        <gl-form class="gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="transfer">
+          <gl-form-group label="New namespace" label-for="p-transfer" class="gl-mb-0">
+            <namespace-select id="p-transfer" v-model="transferTo" :exclude="project.namespace ? project.namespace.id : null" placeholder="Select a namespace" @selected="transferNs = $event" />
+          </gl-form-group>
+          <gl-button type="submit" variant="danger" :loading="transferring" :disabled="!transferTo">Transfer project</gl-button>
+        </gl-form>
+      </div>
+      <div class="settings-row">
+        <h3>Delete project</h3>
+        <p>This action deletes the repository, issues, merge requests, pipelines and all related resources. It cannot be undone.</p>
+        <gl-button variant="danger" @click="showDelete = true">Delete project</gl-button>
+      </div>
       <gl-modal
         v-model="showDelete"
         modal-id="delete-project"
@@ -103,7 +111,7 @@
         <gl-form-input v-model="confirmText" aria-label="Project path confirmation" />
         <p v-if="deleteError" class="gl-mt-3 gl-text-danger">{{ deleteError }}</p>
       </gl-modal>
-    </template>
+    </settings-block>
   </div>
 </template>
 
@@ -116,6 +124,7 @@ import ApprovalRules from '../../../components/ApprovalRules.vue';
 import AvatarPicker from '../../../components/AvatarPicker.vue';
 import NamespaceSelect from '../../../components/NamespaceSelect.vue';
 import RefSelector from '../../../components/RefSelector.vue';
+import SettingsBlock from '../../../components/SettingsBlock.vue';
 import { confirmAction } from '../../../confirm';
 import { session } from '../../../session';
 import { accessLevel, ACCESS, projectApi } from '../../../utils';
@@ -129,7 +138,7 @@ const FIELDS = [
 export default {
   name: 'ProjectSettingsGeneral',
   components: {
-    ApprovalRules, AvatarPicker, GlAlert, GlButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlFormTextarea, GlInputGroupText, GlModal, NamespaceSelect, RefSelector,
+    ApprovalRules, AvatarPicker, GlAlert, GlButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormInputGroup, GlFormRadioGroup, GlFormTextarea, GlInputGroupText, GlModal, NamespaceSelect, RefSelector, SettingsBlock,
   },
   props: { project: { type: Object, required: true } },
   data() {

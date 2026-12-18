@@ -2,7 +2,8 @@
 import assert from 'node:assert/strict';
 import { parseDiff, rowLines, rowMatches } from '../src/diff.js';
 import { capSegments, parseLog } from '../src/joblog.js';
-import { EXT, INTERP, LANGS, NAMES, htmlToLines, languageFor } from '../src/highlight.js';
+import { EXT, INTERP, LANGS, NAMES, highlight, htmlToLines, languageFor } from '../src/highlight.js';
+import { FILE_ICONS, fileIcon } from '../src/fileIcons.js';
 import { hashId } from '../src/palette.js';
 import { createRequire } from 'node:module';
 
@@ -93,7 +94,35 @@ assert.equal(languageFor('page', '<!DOCTYPE html>\n<html></html>\n'), 'xml');
 assert.equal(languageFor('x.rej', '--- a\n+++ b\n'), 'diff');
 assert.equal(languageFor('notes.txt', 'Just some prose.\nx = 1 is mentioned once.\nNothing else: really.\n'), null);
 assert.equal(languageFor('LICENSE', ''), null);
+{
+  const html = await highlight('Wants=network-online.target\nReadOnly=true\n', 'x.container');
+  assert.ok(!html.includes('>on<') && html.includes('<span class="hljs-literal">true</span>'), html);
+}
 console.log('language detection ok');
+
+// File icons: every symbol the tables name is in the sprite.
+{
+  const sprite = createRequire(import.meta.url)('@gitlab/svgs/dist/file_icons/file_icons.json').icons;
+  for (const icon of FILE_ICONS) assert.ok(sprite.includes(icon), icon);
+  const icons = (...names) => names.map(fileIcon);
+  assert.deepEqual(icons('src/main.rs', 'a/gitrs.container', 'x/Containerfile', 'cloudflare.env', '.gitignore', '.bashrc'), ['rust', 'settings', 'docker', 'tune', 'git', 'file']);
+  assert.deepEqual(icons('README.md', 'LICENSE', 'Dockerfile.dev', 'a.test.js', 'types.d.ts', 'Cargo.lock', 'notes'), ['readme', 'certificate', 'docker', 'test-js', 'typescript-def', 'lock', 'file']);
+}
+console.log('file icons ok');
+
+// Code editor: every mapped name is a viewer language, every loader yields a CodeMirror language.
+{
+  const { MODES, indentOf } = await import('../src/codemirror.js');
+  for (const [name, load] of Object.entries(MODES)) {
+    assert.ok(LANGS[name], name);
+    for (const path of ['a', 'a.toml', 'a.html', 'a.tsx', 'a.sass']) assert.ok((await load(path)).extension, `${name} ${path}`);
+  }
+  assert.equal(indentOf('a:\n\tb\n', 8), '\t');
+  assert.equal(indentOf('def f():\n    return 1\n', 8), '    ');
+  assert.equal(indentOf('/**\n * doc\n */\nfn a() {\n  b();\n}\n', 8), '  ');
+  assert.equal(indentOf('plain\ntext\n', 3), '   ');
+}
+console.log('code editor ok');
 
 // Identicon seed (GlAvatar entity-id) for commit authors without an account: stable, case-insensitive,
 // a non-negative 32-bit integer (a negative id would pick no background class).
@@ -374,6 +403,20 @@ console.log('board ok');
   assert.equal(statusEmoji(null), '');
   assert.ok(isBusy({ availability: 'busy' }) && !isBusy({ availability: 'not_set' }) && !isBusy(null));
 }
+{
+  const { calendarWeeks } = await import('../src/identity.js');
+  // Friday 18 Dec 2026: 52 full weeks and one of six days.
+  const cal = calendarWeeks({ '2026-12-18': 8, '2026-12-17': 1, '2025-12-14': 4, '2025-12-13': 9 }, new Date(2026, 11, 18, 15, 30));
+  assert.equal(cal.weeks.length, 53);
+  assert.equal(cal.weeks[0][0].day, '2025-12-14');
+  assert.deepEqual(cal.weeks[52].map((d) => `${d.day}:${d.count}:${d.level}`).slice(-2), ['2026-12-17:1:1', '2026-12-18:8:4']);
+  assert.equal(cal.weeks[52].length, 6);
+  assert.equal(cal.weeks[0][0].level, 2);
+  assert.equal(cal.total, 13); // 13 Dec 2025 is before the first week
+  assert.deepEqual(cal.months.slice(0, 2), [{ col: 0, label: 'Dec' }, { col: 3, label: 'Jan' }]);
+  assert.equal(cal.months.length, 13);
+  assert.equal(calendarWeeks({}, new Date(2026, 11, 18)).weeks[10][3].level, 0);
+}
 console.log('identity ok');
 
 {
@@ -474,7 +517,9 @@ console.log('review ok');
   assert.equal(parseLfsPointer('hello\n'), null);
   assert.equal(parseLfsPointer(`version https://git-lfs.github.com/spec/v1\noid sha256:${oid}\nsize 1\n${'x'.repeat(1024)}`), null);
 
-  const { fuzzyFind, fileTree, treeRows } = await import('../src/code.js');
+  const { blameAges, fuzzyFind, fileTree, treeRows } = await import('../src/code.js');
+  assert.deepEqual(blameAges(['2026-01-01T00:00:00Z', '2026-01-11T00:00:00Z', '2026-01-06T00:00:00Z']), [15, 100, 58]);
+  assert.deepEqual(blameAges(['2026-01-01T00:00:00Z']), [100]);
   assert.deepEqual(fuzzyFind(['src/main.rs', 'docs/main.md', 'x.txt'], ' M rs '), ['src/main.rs']);
   assert.deepEqual(fuzzyFind(['a', 'b', 'c'], '', 2), ['a', 'b']);
   const nodes = fileTree(['src/b.rs', 'README.md', 'src/api/mod.rs', 'src/a.rs']);

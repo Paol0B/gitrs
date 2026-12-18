@@ -23,7 +23,7 @@
           class="app-search-option gl-font-monospace"
           :class="{ active: i === active }"
         >
-          <gl-icon name="document" variant="subtle" class="gl-shrink-0" />
+          <file-icon :name="f" class="gl-shrink-0" />
           <span class="gl-min-w-0 gl-truncate">{{ f }}</span>
         </router-link>
       </li>
@@ -33,14 +33,15 @@
 </template>
 
 <script>
-import { GlFormInput, GlIcon, GlLoadingIcon, GlModal } from '@gitlab/ui';
+import { GlFormInput, GlLoadingIcon, GlModal } from '@gitlab/ui';
+import FileIcon from './FileIcon.vue';
 import { fuzzyFind } from '../code';
 import { MAX_FILES, repoFiles } from '../repo';
 import { refUrl } from '../utils';
 
 export default {
   name: 'FindFile',
-  components: { GlFormInput, GlIcon, GlLoadingIcon, GlModal },
+  components: { FileIcon, GlFormInput, GlLoadingIcon, GlModal },
   props: {
     value: { type: Boolean, default: false },
     project: { type: Object, required: true },

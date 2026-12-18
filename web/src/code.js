@@ -126,6 +126,15 @@ export function fuzzyFind(paths, query, n = 50) {
 
 // File paths as nested nodes {name, path, children: [nodes], or null for a file}: folders first,
 // then by name, like the directory listing.
+// How recent each date is among the others, as a percentage (100 = the newest; 15 = the oldest,
+// which still shows).
+export function blameAges(dates) {
+  const times = dates.map((d) => Date.parse(d) || 0);
+  const min = Math.min(...times);
+  const span = Math.max(...times) - min;
+  return times.map((t) => (span ? Math.round(15 + (85 * (t - min)) / span) : 100));
+}
+
 export function fileTree(paths) {
   const root = new Map();
   for (const path of paths) {

@@ -5,11 +5,7 @@
     <gl-alert v-if="saved" variant="success" class="gl-mb-4" @dismiss="saved = false">Profile updated.</gl-alert>
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
     <template v-else>
-      <section class="settings-section">
-        <div>
-          <h2>Public avatar</h2>
-          <p class="settings-help">Shown next to your name everywhere: issues, merge requests, comments and members lists. Maximum 200 KB.</p>
-        </div>
+      <settings-block title="Public avatar" description="Shown next to your name everywhere: issues, merge requests, comments and members lists. Maximum 200 KB." expanded>
         <avatar-picker
           :src="session.user.avatar_url"
           :entity-name="session.user.name || session.user.username"
@@ -19,12 +15,8 @@
           remove-path="/-/profile/avatar"
           @changed="session.user.avatar_url = $event"
         />
-      </section>
-      <section class="settings-section">
-        <div>
-          <h2>Main settings</h2>
-          <p class="settings-help">Your name and contact details. The username is your namespace and cannot be changed.</p>
-        </div>
+      </settings-block>
+      <settings-block title="Main settings" description="Your name and contact details. The username is your namespace and cannot be changed." expanded>
         <gl-form @submit.prevent="save">
           <div class="gl-grid gl-gap-x-5 md:gl-grid-cols-2">
             <gl-form-group label="Username" label-for="username">
@@ -63,7 +55,7 @@
           </gl-form-group>
           <gl-button type="submit" variant="confirm" :loading="saving">Update profile settings</gl-button>
         </gl-form>
-      </section>
+      </settings-block>
     </template>
   </div>
 </template>
@@ -74,11 +66,12 @@ import { api } from '../../api';
 import { commitEmailOptions, commitEmailSelection, publicEmailOptions } from '../../identity';
 import AvatarPicker from '../../components/AvatarPicker.vue';
 import PageHeader from '../../components/PageHeader.vue';
+import SettingsBlock from '../../components/SettingsBlock.vue';
 import { loadSession, session } from '../../session';
 
 export default {
   name: 'ProfileSettings',
-  components: { AvatarPicker, PageHeader, GlAlert, GlButton, GlForm, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon },
+  components: { AvatarPicker, PageHeader, SettingsBlock, GlAlert, GlButton, GlForm, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon },
   data: () => ({ session, form: {}, initial: {}, emails: [], loading: true, saving: false, saved: false, error: '' }),
   computed: {
     host() {

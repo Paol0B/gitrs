@@ -1,5 +1,5 @@
 <template>
-  <div>
+  <div class="file-page">
     <div class="gl-mb-4 gl-flex gl-flex-wrap gl-items-center gl-gap-3">
       <ref-selector v-if="ref" :value="ref" :project="project" @input="switchRef" />
       <path-breadcrumb v-if="ref" :project="project" :ref-name="ref" :path="path" class="gl-grow" />
@@ -12,27 +12,15 @@
     </div>
     <gl-alert v-if="error" variant="danger" :dismissible="false">{{ error }}</gl-alert>
     <gl-loading-icon v-else-if="!file" size="md" class="gl-my-5" />
-    <div v-else class="app-card">
-      <div class="app-card-header gl-flex-wrap gl-font-normal">
-        <gl-icon name="document" />
-        <span class="gl-font-bold">{{ file.file_name }}</span>
-        <span class="gl-text-sm gl-text-subtle">{{ size }}</span>
+    <div v-else class="app-card file-card">
+      <file-header :name="file.file_name" :size="size" :items="actions">
         <gl-badge v-if="lfs" variant="neutral" title="Stored with Git LFS">LFS</gl-badge>
         <div class="gl-grow"></div>
         <gl-button v-if="markdown && text !== null" size="small" @click="showSource = !showSource">
           {{ showSource ? 'Display rendered file' : 'Display source' }}
         </gl-button>
-        <template v-if="canWrite">
-          <gl-button v-if="text !== null && !tooLarge" size="small" icon="pencil" :to="url('edit')">Edit</gl-button>
-          <gl-button size="small" @click="replaceOpen = true">Replace</gl-button>
-          <gl-button size="small" variant="danger" category="secondary" @click="deleteOpen = true">Delete</gl-button>
-        </template>
-        <gl-button size="small" :to="url('blame')">Blame</gl-button>
-        <gl-button size="small" :to="url('commits')">History</gl-button>
-        <gl-button size="small" :to="permalink">Permalink</gl-button>
-        <gl-button size="small" :href="rawUrl" target="_blank" rel="noopener">Open raw</gl-button>
-        <gl-button size="small" icon="download" :href="downloadUrl" :download="file.file_name" aria-label="Download" title="Download" />
-      </div>
+        <gl-button v-if="canWrite && text !== null && !tooLarge" size="small" icon="pencil" :to="url('edit')">Edit</gl-button>
+      </file-header>
       <div v-if="codeOwners.length" class="gl-flex gl-flex-wrap gl-items-center gl-gap-2 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-2 gl-text-sm">
         <gl-icon name="users" :size="14" />
         <span class="gl-text-subtle">Code owners:</span>
@@ -45,30 +33,32 @@
         </template>
       </div>
 
-      <div v-if="lfs" class="gl-p-6 gl-text-center">
-        <p>Stored with Git LFS ({{ size }}).</p>
-        <gl-button :href="downloadUrl" :download="file.file_name" icon="download">Download</gl-button>
-      </div>
-      <div v-else-if="tooLarge" class="gl-p-6 gl-text-center">
-        <p>The file is too large to display ({{ size }}).</p>
-        <gl-button :href="rawUrl" :download="file.file_name" icon="download">Download</gl-button>
-      </div>
-      <div v-else-if="image" class="gl-p-5 gl-text-center">
-        <img :src="image" :alt="file.file_name" class="gl-max-w-full" />
-      </div>
-      <div v-else-if="text === null" class="gl-p-6 gl-text-center">
-        <p>This file is binary and cannot be displayed.</p>
-        <gl-button :href="rawUrl" :download="file.file_name" icon="download">Download</gl-button>
-      </div>
-      <div v-else-if="markdown && !showSource" class="gl-p-5">
-        <markdown-view :text="text" :project-path="project.path_with_namespace" />
-      </div>
-      <div v-else class="code-view hljs">
-        <div class="line-numbers">
-          <a v-for="n in lineCount" :id="`L${n}`" :key="n" :href="`#L${n}`" :class="{ hl: $route.hash === `#L${n}` }" @click.prevent="selectLine(n)">{{ n }}</a>
+      <div ref="body" class="file-body" tabindex="0">
+        <div v-if="lfs" class="gl-p-6 gl-text-center">
+          <p>Stored with Git LFS ({{ size }}).</p>
+          <gl-button :href="downloadUrl" :download="file.file_name" icon="download">Download</gl-button>
         </div>
-        <safe-html v-if="highlighted !== null" tag="pre" :html="highlighted" />
-        <pre v-else>{{ text }}</pre>
+        <div v-else-if="tooLarge" class="gl-p-6 gl-text-center">
+          <p>The file is too large to display ({{ size }}).</p>
+          <gl-button :href="rawUrl" :download="file.file_name" icon="download">Download</gl-button>
+        </div>
+        <div v-else-if="image" class="gl-p-5 gl-text-center">
+          <img :src="image" :alt="file.file_name" class="gl-max-w-full" />
+        </div>
+        <div v-else-if="text === null" class="gl-p-6 gl-text-center">
+          <p>This file is binary and cannot be displayed.</p>
+          <gl-button :href="rawUrl" :download="file.file_name" icon="download">Download</gl-button>
+        </div>
+        <div v-else-if="markdown && !showSource" class="gl-p-5">
+          <markdown-view :text="text" :project-path="project.path_with_namespace" />
+        </div>
+        <div v-else class="code-view hljs">
+          <div class="line-numbers">
+            <a v-for="n in lineCount" :id="`L${n}`" :key="n" :href="`#L${n}`" :class="{ hl: $route.hash === `#L${n}` }" @click.prevent="selectLine(n)">{{ n }}</a>
+          </div>
+          <safe-html v-if="highlighted !== null" tag="pre" :html="highlighted" />
+          <pre v-else>{{ text }}</pre>
+        </div>
       </div>
     </div>
     <template v-if="canWrite && file">
@@ -83,6 +73,7 @@ import { GlAlert, GlBadge, GlButton, GlIcon, GlLoadingIcon } from '@gitlab/ui';
 import { api, apiUrl } from '../../api';
 import { parseLfsPointer } from '../../code';
 import CommitAuthor from '../../components/CommitAuthor.vue';
+import FileHeader from '../../components/FileHeader.vue';
 import MarkdownView from '../../components/MarkdownView.vue';
 import PathBreadcrumb from '../../components/PathBreadcrumb.vue';
 import RefSelector from '../../components/RefSelector.vue';
@@ -96,7 +87,7 @@ import { accessLevel, ACCESS, base64Bytes, fileApi, formatSize, imageType, isBin
 
 export default {
   name: 'ProjectBlob',
-  components: { CommitAuthor, GlAlert, GlBadge, GlButton, GlIcon, GlLoadingIcon, MarkdownView, PathBreadcrumb, RefSelector, RepoActionModal, SafeHtml, TimeAgo },
+  components: { CommitAuthor, FileHeader, GlAlert, GlBadge, GlButton, GlIcon, GlLoadingIcon, MarkdownView, PathBreadcrumb, RefSelector, RepoActionModal, SafeHtml, TimeAgo },
   props: { project: { type: Object, required: true } },
   data: () => ({
     ref: '', path: '', file: null, lfs: null, lastCommit: null, text: null, image: null, highlighted: null, showSource: false, error: '',
@@ -132,6 +123,26 @@ export default {
     },
     permalink() {
       return refUrl(this.project, 'blob', this.file.commit_id || this.ref, this.path);
+    },
+    actions() {
+      const groups = [
+        { items: [
+          { text: 'Blame', icon: 'doc-versions', to: this.url('blame') },
+          { text: 'History', icon: 'history', to: this.url('commits') },
+          { text: 'Permalink', icon: 'link', to: this.permalink },
+        ] },
+        { bordered: true, items: [
+          { text: 'Open raw', icon: 'doc-code', href: this.rawUrl, extraAttrs: { target: '_blank', rel: 'noopener' } },
+          { text: 'Download', icon: 'download', href: this.downloadUrl, extraAttrs: { download: this.file.file_name } },
+        ] },
+      ];
+      if (this.canWrite) {
+        groups.push({ bordered: true, items: [
+          { text: 'Replace', icon: 'upload', action: () => { this.replaceOpen = true; } },
+          { text: 'Delete', icon: 'remove', variant: 'danger', action: () => { this.deleteOpen = true; } },
+        ] });
+      }
+      return groups;
     },
   },
   watch: {
@@ -206,9 +217,12 @@ export default {
         this.highlighted = null;
       }
     },
+    // The file scrolls inside its card: focus it, so the keyboard scrolls the file and not the page.
     scrollToLine() {
-      if (!this.$route.hash) return;
-      this.$nextTick(() => document.getElementById(this.$route.hash.slice(1))?.scrollIntoView({ block: 'center' }));
+      this.$nextTick(() => {
+        this.$refs.body?.focus({ preventScroll: true });
+        if (this.$route.hash) document.getElementById(this.$route.hash.slice(1))?.scrollIntoView({ block: 'center' });
+      });
     },
   },
 };

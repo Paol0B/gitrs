@@ -3,10 +3,7 @@
     <div class="sb-scroll">
       <div class="sb-context">
         <div class="sb-label">{{ ctx.label }}</div>
-        <router-link v-if="ctx.header" :to="ctx.header.to" class="sb-item sb-header" :title="ctx.header.text">
-          <gl-avatar :size="24" shape="rect" :src="ctx.header.src" :entity-name="ctx.header.text" :entity-id="ctx.header.entityId" />
-          <span class="sb-text">{{ ctx.header.text }}</span>
-        </router-link>
+        <context-switcher v-if="ctx.header" :header="ctx.header" />
       </div>
 
       <gl-loading-icon v-if="ctx.loading" size="sm" class="gl-my-4" />
@@ -117,7 +114,8 @@
 </template>
 
 <script>
-import { GlAvatar, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import { GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import ContextSwitcher from './ContextSwitcher.vue';
 import { DEFAULT_PINS } from '../nav';
 import { page } from '../page';
 import { counts } from '../session';
@@ -133,7 +131,7 @@ const narrowQuery = window.matchMedia('(max-width: 767px)');
 // closed sections, help and collapse buttons. `ctx` comes from navContext() in nav.js.
 export default {
   name: 'AppSidebar',
-  components: { GlAvatar, GlIcon, GlLoadingIcon },
+  components: { ContextSwitcher, GlIcon, GlLoadingIcon },
   props: { ctx: { type: Object, required: true } },
   data: () => ({
     page,

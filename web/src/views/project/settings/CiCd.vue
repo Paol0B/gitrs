@@ -1,39 +1,39 @@
 <template>
   <div>
-    <div class="gl-mb-2 gl-flex gl-items-center gl-gap-3">
-      <h1 class="gl-m-0 gl-grow gl-text-size-h1">CI/CD variables</h1>
-      <gl-button variant="confirm" @click="openForm(null)">Add variable</gl-button>
-    </div>
-    <p class="gl-text-subtle">
-      <template v-if="group">Variables are passed to every job of the projects in this group and its subgroups; a project's own variable with the same key wins.</template>
-      <template v-else>Variables are passed to every job, with those of the groups above the project.</template>
-      Protected variables are only exposed to pipelines on protected branches and tags;
-      masked variables are hidden in job logs.
-    </p>
+    <h1 class="gl-mb-5 gl-mt-0 gl-text-size-h1">CI/CD settings</h1>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
-    <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
-    <gl-table v-else :items="variables" :fields="fields" show-empty empty-text="No variables." stacked="md">
-      <template #cell(key)="{ item }"><code>{{ item.key }}</code></template>
-      <template #cell(value)="{ item }">
-        <span class="gl-font-monospace">{{ revealed[item.key] ? item.value : '*****' }}</span>
-        <gl-button
-          size="small"
-          category="tertiary"
-          :icon="revealed[item.key] ? 'eye-slash' : 'eye'"
-          :aria-label="revealed[item.key] ? 'Hide value' : 'Reveal value'"
-          @click="revealed = { ...revealed, [item.key]: !revealed[item.key] }"
-        />
+    <settings-block title="Variables" expanded>
+      <template #description>
+        <template v-if="group">Variables are passed to every job of the projects in this group and its subgroups; a project's own variable with the same key wins.</template>
+        <template v-else>Variables are passed to every job, with those of the groups above the project.</template>
+        Protected variables are only exposed to pipelines on protected branches and tags;
+        masked variables are hidden in job logs.
       </template>
-      <template #cell(type)="{ item }">{{ item.variable_type === 'file' ? 'File' : 'Variable' }}</template>
-      <template #cell(flags)="{ item }">
-        <gl-badge v-if="item.protected" variant="info">Protected</gl-badge>
-        <gl-badge v-if="item.masked" variant="neutral">Masked</gl-badge>
-      </template>
-      <template #cell(actions)="{ item }">
-        <gl-button size="small" icon="pencil" :aria-label="`Edit ${item.key}`" title="Edit" @click="openForm(item)" />
-        <gl-button size="small" icon="remove" variant="danger" category="secondary" :aria-label="`Delete ${item.key}`" title="Delete" @click="remove(item)" />
-      </template>
-    </gl-table>
+      <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
+      <gl-table v-else :items="variables" :fields="fields" show-empty empty-text="No variables." stacked="md">
+        <template #cell(key)="{ item }"><code>{{ item.key }}</code></template>
+        <template #cell(value)="{ item }">
+          <span class="gl-font-monospace">{{ revealed[item.key] ? item.value : '*****' }}</span>
+          <gl-button
+            size="small"
+            category="tertiary"
+            :icon="revealed[item.key] ? 'eye-slash' : 'eye'"
+            :aria-label="revealed[item.key] ? 'Hide value' : 'Reveal value'"
+            @click="revealed = { ...revealed, [item.key]: !revealed[item.key] }"
+          />
+        </template>
+        <template #cell(type)="{ item }">{{ item.variable_type === 'file' ? 'File' : 'Variable' }}</template>
+        <template #cell(flags)="{ item }">
+          <gl-badge v-if="item.protected" variant="info">Protected</gl-badge>
+          <gl-badge v-if="item.masked" variant="neutral">Masked</gl-badge>
+        </template>
+        <template #cell(actions)="{ item }">
+          <gl-button size="small" icon="pencil" :aria-label="`Edit ${item.key}`" title="Edit" @click="openForm(item)" />
+          <gl-button size="small" icon="remove" variant="danger" category="secondary" :aria-label="`Delete ${item.key}`" title="Delete" @click="remove(item)" />
+        </template>
+      </gl-table>
+      <gl-button class="gl-mt-4" icon="plus" @click="openForm(null)">Add variable</gl-button>
+    </settings-block>
 
     <project-runners :project="project" :group="group" @project-updated="$emit('project-updated', $event)" />
 
@@ -58,13 +58,14 @@
 import { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon, GlModal, GlTable } from '@gitlab/ui';
 import { api } from '../../../api';
 import ProjectRunners from '../../../components/ProjectRunners.vue';
+import SettingsBlock from '../../../components/SettingsBlock.vue';
 import { confirmAction } from '../../../confirm';
 import { scopeOf } from '../../../utils';
 
 // Also the group page (/groups/<path>/-/settings/ci_cd).
 export default {
   name: 'ProjectSettingsCiCd',
-  components: { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon, GlModal, GlTable, ProjectRunners },
+  components: { GlAlert, GlBadge, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlFormTextarea, GlLoadingIcon, GlModal, GlTable, ProjectRunners, SettingsBlock },
   props: { project: { type: Object, default: null }, group: { type: Object, default: null } },
   data: () => ({
     variables: [], loading: true, error: '', revealed: {}, showForm: false, editing: null, form: {}, saving: false, formError: '',

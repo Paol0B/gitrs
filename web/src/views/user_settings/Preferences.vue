@@ -8,9 +8,7 @@
     </page-header>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
 
-    <section class="pref-section">
-      <h2 class="pref-title">Color mode</h2>
-      <p class="pref-description">Choose between light and dark, or follow your system setting.</p>
+    <settings-block title="Color mode" description="Choose between light and dark, or follow your system setting." expanded>
       <div class="choice-grid" role="radiogroup" aria-label="Color mode">
         <label v-for="m in COLOR_MODES" :key="m.id" class="choice-card" :class="{ selected: appearance.color_mode_id === m.id }">
           <span class="choice-preview gl-flex gl-gap-1 gl-p-1" aria-hidden="true">
@@ -23,11 +21,9 @@
           <span v-if="m.help" class="choice-help">{{ m.help }}</span>
         </label>
       </div>
-    </section>
+    </settings-block>
 
-    <section class="pref-section">
-      <h2 class="pref-title">Navigation theme</h2>
-      <p class="pref-description">Changes the sidebar, top bar and accent colors. Previews use the current color mode.</p>
+    <settings-block title="Navigation theme" description="Changes the sidebar, top bar and accent colors. Previews use the current color mode." expanded>
       <template v-for="group in themeGroups">
         <h3 :key="`h-${group.title}`" class="pref-group">{{ group.title }}</h3>
         <div :key="`g-${group.title}`" class="choice-grid" role="radiogroup" :aria-label="group.title">
@@ -81,11 +77,9 @@
           </tbody>
         </table>
       </div>
-    </section>
+    </settings-block>
 
-    <section class="pref-section">
-      <h2 class="pref-title">Syntax highlighting theme</h2>
-      <p class="pref-description">Used for files, blame, diffs and the file editor.</p>
+    <settings-block title="Syntax highlighting theme" description="Used for files, blame, diffs and the file editor.">
       <div class="choice-grid" role="radiogroup" aria-label="Syntax highlighting theme">
         <label v-for="t in SYNTAX_THEMES" :key="t.id" class="choice-card" :class="{ selected: appearance.color_scheme_id === t.id }">
           <span class="choice-preview choice-code" aria-hidden="true" :style="t.preview ? { background: t.preview.bg, color: t.preview.fg } : null">
@@ -99,10 +93,9 @@
           </span>
         </label>
       </div>
-    </section>
+    </settings-block>
 
-    <section class="pref-section">
-      <h2 class="pref-title">Layout and text</h2>
+    <settings-block title="Layout and text" description="Layout width, density, tab width and font size.">
       <div class="gl-flex gl-flex-wrap gl-gap-7">
         <gl-form-group label="Layout width">
           <gl-form-radio-group :checked="uiPref('layout')" :options="layouts" @input="setUi('layout', $event)" />
@@ -117,7 +110,7 @@
           <gl-form-select id="font-size" :value="uiPref('font_size')" :options="fontSizes" class="gl-w-20" @change="setUi('font_size', Number($event))" />
         </gl-form-group>
       </div>
-    </section>
+    </settings-block>
   </div>
 </template>
 
@@ -125,6 +118,7 @@
 import { GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlFormRadioGroup, GlFormSelect } from '@gitlab/ui';
 import { api } from '../../api';
 import PageHeader from '../../components/PageHeader.vue';
+import SettingsBlock from '../../components/SettingsBlock.vue';
 import ThemeMini from '../../components/ThemeMini.vue';
 import { contrast, derive, textPairs } from '../../palette';
 import { session } from '../../session';
@@ -145,7 +139,7 @@ const CUSTOM_FIELDS = [
 // GitLab-style appearance preferences, saved with PUT /-/profile.
 export default {
   name: 'Preferences',
-  components: { GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlFormRadioGroup, GlFormSelect, PageHeader, ThemeMini },
+  components: { GlAlert, GlBadge, GlButton, GlFormGroup, GlFormInput, GlFormRadioGroup, GlFormSelect, PageHeader, SettingsBlock, ThemeMini },
   data: () => ({
     appearance, COLOR_MODES, SYNTAX_THEMES, CUSTOM_FIELDS,
     saving: false, saved: false, error: '', queue: Promise.resolve(), timer: null,

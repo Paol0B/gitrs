@@ -17,7 +17,7 @@
       <markdown-view v-if="snippet.description" :text="snippet.description" :project-path="projectPath" class="gl-mb-5" />
       <div v-for="f in files" :key="f.path" class="app-card gl-mb-4">
         <div class="app-card-header gl-flex-wrap gl-font-normal">
-          <gl-icon name="document" />
+          <file-icon :name="f.path" />
           <span class="gl-break-all gl-font-bold">{{ f.path }}</span>
           <div class="gl-grow"></div>
           <gl-button v-if="f.markdown && f.text !== null" size="small" @click="toggleSource(f)">{{ f.source ? 'Display rendered file' : 'Display source' }}</gl-button>
@@ -43,6 +43,7 @@
 
 <script>
 import { GlAlert, GlButton, GlClipboardButton, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import FileIcon from '../../components/FileIcon.vue';
 import { api, apiUrl } from '../../api';
 import { confirmAction } from '../../confirm';
 import MarkdownView from '../../components/MarkdownView.vue';
@@ -58,7 +59,7 @@ import { accessLevel, ACCESS, isMarkdown, visibilityOf } from '../../utils';
 // A snippet (personal, or of `project`): each file highlighted, Markdown files rendered.
 export default {
   name: 'SnippetShow',
-  components: { GlAlert, GlButton, GlClipboardButton, GlIcon, GlLoadingIcon, MarkdownView, PageHeader, SafeHtml, TimeAgo, UserLink },
+  components: { FileIcon, GlAlert, GlButton, GlClipboardButton, GlIcon, GlLoadingIcon, MarkdownView, PageHeader, SafeHtml, TimeAgo, UserLink },
   props: { project: { type: Object, default: null } },
   data: () => ({ snippet: null, files: [], error: '', deleting: false }),
   computed: {

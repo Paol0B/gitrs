@@ -1,24 +1,18 @@
 <template>
-  <div>
-    <h2 class="gl-mt-7 gl-heading-3">Runners</h2>
-    <p v-if="group" class="gl-text-subtle">
-      Runners run the jobs of the projects in this group and its subgroups. Group runners serve every project below the group that registered them; instance runners serve every project and are managed by an administrator.
-    </p>
-    <p v-else class="gl-text-subtle">
-      Runners run this project's jobs. Project runners serve only the projects they are enabled for; instance runners serve every project and are managed by an administrator.
-    </p>
+  <settings-block title="Runners">
+    <template #description>
+      <template v-if="group">Runners run the jobs of the projects in this group and its subgroups. Group runners serve every project below the group that registered them; instance runners serve every project and are managed by an administrator.</template>
+      <template v-else>Runners run this project's jobs. Project runners serve only the projects they are enabled for; instance runners serve every project and are managed by an administrator.</template>
+    </template>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
     <runner-token v-if="token" :token="token" :title="tokenTitle" @dismiss="token = ''" />
-    <div class="gl-mb-3 gl-flex gl-items-center gl-gap-3">
-      <h3 class="gl-m-0 gl-grow gl-heading-4">{{ kindName }} runners</h3>
-      <gl-button v-if="canCreate" @click="openForm">New {{ kindName.toLowerCase() }} runner</gl-button>
-    </div>
-    <p class="gl-text-subtle">
-      A runner takes jobs as long as whoever registered it is {{ group ? 'an Owner of its group' : 'a Maintainer of the project' }}. To keep the runner of someone who left, reset its token and register it again.
-    </p>
-    <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
-    <template v-else>
-      <gl-table :items="ownRunners" :fields="canCreate ? fields : fields.slice(0, 2)" show-empty :empty-text="`No ${kindName.toLowerCase()} runners yet.`" stacked="md">
+    <div class="settings-row">
+      <h3>{{ kindName }} runners</h3>
+      <p class="gl-text-subtle">
+        A runner takes jobs as long as whoever registered it is {{ group ? 'an Owner of its group' : 'a Maintainer of the project' }}. To keep the runner of someone who left, reset its token and register it again.
+      </p>
+      <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
+      <gl-table v-else :items="ownRunners" :fields="canCreate ? fields : fields.slice(0, 2)" show-empty :empty-text="`No ${kindName.toLowerCase()} runners yet.`" stacked="md">
         <template #cell(runner)="{ item }">
           <span class="gl-inline-flex gl-items-center gl-gap-2">
             <gl-icon name="status-active" :size="12" :variant="dot(item)" />
@@ -33,9 +27,11 @@
           <gl-button size="small" variant="danger" category="secondary" @click="remove(item)">Delete</gl-button>
         </template>
       </gl-table>
-
-      <template v-if="project && groupRunners.length">
-        <h3 class="gl-mt-5 gl-heading-4">Group runners</h3>
+      <gl-button v-if="canCreate" class="gl-mt-4" icon="plus" @click="openForm">New {{ kindName.toLowerCase() }} runner</gl-button>
+    </div>
+    <template v-if="!loading">
+      <div v-if="project && groupRunners.length" class="settings-row">
+        <h3>Group runners</h3>
         <p class="gl-text-subtle">Registered on the groups above this project; managed in their CI/CD settings.</p>
         <gl-table :items="groupRunners" :fields="fields.slice(0, 2)" stacked="md">
           <template #cell(runner)="{ item }">
@@ -46,19 +42,20 @@
           </template>
           <template #cell(status)="{ item }">{{ statusText(item) }}</template>
         </gl-table>
-      </template>
-
-      <h3 class="gl-mt-5 gl-heading-4">Instance runners</h3>
-      <gl-toggle v-if="project" :value="project.shared_runners_enabled" :is-loading="toggling" label="Enable instance runners for this project" @change="toggleShared" />
-      <gl-table v-if="group || project.shared_runners_enabled" :items="instanceRunners" :fields="fields.slice(0, 2)" show-empty empty-text="No instance runners." stacked="md" class="gl-mt-3">
-        <template #cell(runner)="{ item }">
-          <span class="gl-inline-flex gl-items-center gl-gap-2">
-            <gl-icon name="status-active" :size="12" :variant="dot(item)" />
-            <span class="gl-font-bold">#{{ item.id }}</span> {{ item.description }}
-          </span>
-        </template>
-        <template #cell(status)="{ item }">{{ statusText(item) }}</template>
-      </gl-table>
+      </div>
+      <div class="settings-row">
+        <h3>Instance runners</h3>
+        <gl-toggle v-if="project" :value="project.shared_runners_enabled" :is-loading="toggling" label="Enable instance runners for this project" @change="toggleShared" />
+        <gl-table v-if="group || project.shared_runners_enabled" :items="instanceRunners" :fields="fields.slice(0, 2)" show-empty empty-text="No instance runners." stacked="md" class="gl-mt-3">
+          <template #cell(runner)="{ item }">
+            <span class="gl-inline-flex gl-items-center gl-gap-2">
+              <gl-icon name="status-active" :size="12" :variant="dot(item)" />
+              <span class="gl-font-bold">#{{ item.id }}</span> {{ item.description }}
+            </span>
+          </template>
+          <template #cell(status)="{ item }">{{ statusText(item) }}</template>
+        </gl-table>
+      </div>
     </template>
 
     <gl-modal v-model="showForm" modal-id="project-runner-form" :title="`New ${kindName.toLowerCase()} runner`" :action-primary="{ text: 'Create runner', attributes: { variant: 'confirm', loading: saving } }" :action-cancel="{ text: 'Cancel' }" @primary.prevent="create">
@@ -71,7 +68,7 @@
       <gl-form-checkbox v-model="form.run_untagged">Run untagged jobs</gl-form-checkbox>
       <p v-if="formError" class="gl-mt-3 gl-text-danger">{{ formError }}</p>
     </gl-modal>
-  </div>
+  </settings-block>
 </template>
 
 <script>
@@ -80,13 +77,14 @@ import { api } from '../api';
 import { confirmAction } from '../confirm';
 import { ACCESS, groupApi, groupLevel, projectApi } from '../utils';
 import RunnerToken from './RunnerToken.vue';
+import SettingsBlock from './SettingsBlock.vue';
 
 // Runners section of Settings > CI/CD (Maintainer): project runners and the instance runners
 // toggle. Emits "project-updated" with the PUT /projects/:id response. With `group`: the group
 // runners of the group and the groups above, and the instance runners; Owners create group runners.
 export default {
   name: 'ProjectRunners',
-  components: { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, GlModal, GlTable, GlToggle, RunnerToken },
+  components: { GlAlert, GlButton, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, GlModal, GlTable, GlToggle, RunnerToken, SettingsBlock },
   props: { project: { type: Object, default: null }, group: { type: Object, default: null } },
   data: () => ({
     runners: [], loading: true, error: '', token: '', tokenTitle: undefined, toggling: false, showForm: false, form: {}, saving: false, formError: '',

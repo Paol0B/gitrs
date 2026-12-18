@@ -2,32 +2,6 @@
   <div>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
     <gl-alert v-if="info" variant="info" class="gl-mb-4" @dismiss="info = ''">{{ info }}</gl-alert>
-    <gl-form class="gl-mb-5 gl-rounded-base gl-border-1 gl-border-solid gl-border-default gl-p-4" @submit.prevent="add">
-      <gl-form-group label="Git repository URL" label-for="mirror-url" description="HTTPS only, for example https://gitlab.example.com/group/project.git">
-        <gl-form-input id="mirror-url" v-model="form.url" type="url" placeholder="https://" autocomplete="off" required />
-      </gl-form-group>
-      <gl-form-group label="Mirror direction" label-for="mirror-direction">
-        <gl-form-select id="mirror-direction" v-model="form.direction" :options="directions" width="sm" />
-      </gl-form-group>
-      <div class="gl-flex gl-flex-wrap gl-gap-5">
-        <gl-form-group label="Username (optional)" label-for="mirror-user">
-          <gl-form-input id="mirror-user" v-model="form.username" autocomplete="off" />
-        </gl-form-group>
-        <gl-form-group label="Password or access token (optional)" label-for="mirror-password">
-          <gl-form-input id="mirror-password" v-model="form.password" type="password" autocomplete="new-password" />
-        </gl-form-group>
-      </div>
-      <gl-form-group v-if="form.direction === 'push'" label="Options">
-        <gl-form-checkbox v-model="form.keep_divergent_refs">Keep divergent refs</gl-form-checkbox>
-        <gl-form-checkbox v-model="form.only_protected_branches">Mirror only protected branches</gl-form-checkbox>
-      </gl-form-group>
-      <gl-form-group v-else label="Options" description="A project has one pull mirror: saving replaces the current one.">
-        <gl-form-checkbox v-model="form.mirror_trigger_builds">Trigger pipelines for mirror updates</gl-form-checkbox>
-        <gl-form-checkbox v-model="form.only_mirror_protected_branches">Mirror only protected branches</gl-form-checkbox>
-      </gl-form-group>
-      <gl-button type="submit" variant="confirm" :loading="saving" :disabled="!form.url.trim()">Mirror repository</gl-button>
-    </gl-form>
-
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
     <gl-table v-else :items="rows" :fields="fields" show-empty empty-text="No mirrors." stacked="md">
       <template #cell(url)="{ item }"><code class="gl-wrap-anywhere">{{ item.url }}</code></template>
@@ -51,6 +25,33 @@
         </div>
       </template>
     </gl-table>
+    <gl-button v-if="!showForm" class="gl-mt-4" icon="plus" @click="showForm = true">Add a mirror</gl-button>
+    <gl-form v-else class="settings-add" @submit.prevent="add">
+      <gl-form-group label="Git repository URL" label-for="mirror-url" description="HTTPS only, for example https://gitlab.example.com/group/project.git">
+        <gl-form-input id="mirror-url" v-model="form.url" type="url" placeholder="https://" autocomplete="off" required />
+      </gl-form-group>
+      <gl-form-group label="Mirror direction" label-for="mirror-direction">
+        <gl-form-select id="mirror-direction" v-model="form.direction" :options="directions" width="sm" />
+      </gl-form-group>
+      <div class="gl-flex gl-flex-wrap gl-gap-5">
+        <gl-form-group label="Username (optional)" label-for="mirror-user">
+          <gl-form-input id="mirror-user" v-model="form.username" autocomplete="off" />
+        </gl-form-group>
+        <gl-form-group label="Password or access token (optional)" label-for="mirror-password">
+          <gl-form-input id="mirror-password" v-model="form.password" type="password" autocomplete="new-password" />
+        </gl-form-group>
+      </div>
+      <gl-form-group v-if="form.direction === 'push'" label="Options">
+        <gl-form-checkbox v-model="form.keep_divergent_refs">Keep divergent refs</gl-form-checkbox>
+        <gl-form-checkbox v-model="form.only_protected_branches">Mirror only protected branches</gl-form-checkbox>
+      </gl-form-group>
+      <gl-form-group v-else label="Options" description="A project has one pull mirror: saving replaces the current one.">
+        <gl-form-checkbox v-model="form.mirror_trigger_builds">Trigger pipelines for mirror updates</gl-form-checkbox>
+        <gl-form-checkbox v-model="form.only_mirror_protected_branches">Mirror only protected branches</gl-form-checkbox>
+      </gl-form-group>
+      <gl-button type="submit" variant="confirm" :loading="saving" :disabled="!form.url.trim()">Mirror repository</gl-button>
+      <gl-button class="gl-ml-2" @click="showForm = false">Cancel</gl-button>
+    </gl-form>
   </div>
 </template>
 
@@ -78,7 +79,7 @@ export default {
   components: { GlAlert, GlBadge, GlButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlFormSelect, GlLoadingIcon, GlTable, TimeAgo },
   props: { project: { type: Object, required: true } },
   data: () => ({
-    push: [], pull: null, loading: true, saving: false, busy: '', error: '', info: '', form: emptyForm(),
+    push: [], pull: null, loading: true, saving: false, busy: '', error: '', info: '', form: emptyForm(), showForm: false,
     directions: [{ value: 'push', text: 'Push' }, { value: 'pull', text: 'Pull' }],
     fields: [
       { key: 'url', label: 'Mirrored repository' },
@@ -132,6 +133,7 @@ export default {
           });
         }
         this.form = emptyForm();
+        this.showForm = false;
         await this.load();
       } catch (e) {
         this.error = e.message;

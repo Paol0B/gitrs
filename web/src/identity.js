@@ -102,3 +102,28 @@ export function statusRequest({ emoji, message, busy, clearAfter }) {
 // Emoji shown for a status: its own, else a speech balloon for a message alone (as GitLab does).
 export const statusEmoji = (s) => (s ? s.emoji || (s.message ? 'speech_balloon' : '') : '');
 export const isBusy = (s) => Boolean(s && s.availability === 'busy');
+
+// Contribution calendar: `weeks` full weeks (Sunday first) ending with today's, oldest first.
+// `counts` maps YYYY-MM-DD to a number; levels 1-4 are quarters of the busiest day shown.
+export function calendarWeeks(counts, today, weeks = 53) {
+  const day = (offset) => new Date(today.getFullYear(), today.getMonth(), today.getDate() - today.getDay() - 7 * (weeks - 1) + offset);
+  const iso = (d) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+  const grid = [];
+  for (let w = 0; w < weeks; w += 1) {
+    const days = [];
+    for (let d = 0; d < 7 && (w < weeks - 1 || d <= today.getDay()); d += 1) {
+      const date = day(w * 7 + d);
+      days.push({ date, day: iso(date), count: counts[iso(date)] || 0 });
+    }
+    grid.push(days);
+  }
+  const all = grid.flat();
+  const max = Math.max(1, ...all.map((d) => d.count));
+  all.forEach((d) => { d.level = Math.ceil((d.count / max) * 4); });
+  // A month is named above the first week that starts in it; the first column only if there is room.
+  const months = grid
+    .map((wk, col) => ({ col, m: wk[0].date.getMonth(), label: wk[0].date.toLocaleDateString('en', { month: 'short' }) }))
+    .filter((x, i, a) => i === 0 || x.m !== a[i - 1].m);
+  if (months.length > 1 && months[1].col < 3) months.shift();
+  return { weeks: grid, months: months.map(({ col, label }) => ({ col, label })), total: all.reduce((n, d) => n + d.count, 0) };
+}

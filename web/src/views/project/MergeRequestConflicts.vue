@@ -25,7 +25,7 @@
       <template v-else>
         <div v-for="(f, fi) in data.files" :key="f.path" class="app-card gl-mb-4">
           <div class="app-card-header gl-flex-wrap gl-font-normal">
-            <gl-icon name="document" />
+            <file-icon :name="f.path" />
             <span class="gl-break-all gl-font-monospace gl-font-bold">{{ f.path }}</span>
             <gl-badge v-if="resolved(fi) !== null" variant="success">Resolved</gl-badge>
             <gl-badge v-else variant="warning">{{ conflictCount(f) }} conflict{{ conflictCount(f) > 1 ? 's' : '' }}</gl-badge>
@@ -72,7 +72,8 @@
 </template>
 
 <script>
-import { GlAlert, GlBadge, GlButton, GlButtonGroup, GlClipboardButton, GlFormGroup, GlFormTextarea, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import { GlAlert, GlBadge, GlButton, GlButtonGroup, GlClipboardButton, GlFormGroup, GlFormTextarea, GlLoadingIcon } from '@gitlab/ui';
+import FileIcon from '../../components/FileIcon.vue';
 import { api } from '../../api';
 import CodeEditor from '../../components/CodeEditor.vue';
 import { hasConflictMarkers, resolveSections } from '../../review';
@@ -82,7 +83,7 @@ import { projectUrl } from '../../utils';
 // / "Use theirs" (target), or the whole file in an editor.
 export default {
   name: 'ProjectMergeRequestConflicts',
-  components: { CodeEditor, GlAlert, GlBadge, GlButton, GlButtonGroup, GlClipboardButton, GlFormGroup, GlFormTextarea, GlIcon, GlLoadingIcon },
+  components: { FileIcon, CodeEditor, GlAlert, GlBadge, GlButton, GlButtonGroup, GlClipboardButton, GlFormGroup, GlFormTextarea, GlLoadingIcon },
   props: { project: { type: Object, required: true } },
   data: () => ({ data: null, state: [], message: '', saving: false, stale: false, error: '' }),
   computed: {

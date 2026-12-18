@@ -58,7 +58,7 @@
         <tr v-if="path">
           <td>
             <router-link :to="url('tree', parentPath)" class="gl-flex gl-items-center gl-gap-2" aria-label="Parent folder">
-              <gl-icon name="folder-open" variant="subtle" />..
+              <file-icon folder open />..
             </router-link>
           </td>
           <td></td>
@@ -67,7 +67,8 @@
         <tr v-for="entry in sorted" :key="entry.id + entry.path">
           <td>
             <component :is="entry.type === 'commit' ? 'span' : 'router-link'" :to="entryUrl(entry)" class="gl-flex gl-items-center gl-gap-2 gl-text-default">
-              <gl-icon :name="icon(entry)" variant="subtle" />
+              <gl-icon v-if="entry.type === 'commit'" name="git" variant="subtle" />
+              <file-icon v-else :name="entry.name" :folder="entry.type === 'tree'" />
               <span>{{ entry.name }}</span>
               <span v-if="entry.type === 'commit'" class="gl-text-sm gl-text-subtle">@ {{ entry.id.slice(0, 8) }}</span>
             </component>
@@ -88,7 +89,7 @@
 
     <div v-if="readme" class="app-card gl-mt-5">
       <div class="app-card-header">
-        <gl-icon name="doc-text" />
+        <file-icon :name="readme.name" />
         <router-link :to="url('blob', readme.path)">{{ readme.name }}</router-link>
       </div>
       <div class="gl-p-5">
@@ -107,6 +108,7 @@
 import {
   GlAlert, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
 } from '@gitlab/ui';
+import FileIcon from './FileIcon.vue';
 import { api } from '../api';
 import {
   accessLevel, ACCESS, archiveUrl, base64Bytes, ciStatus, cloneUrl, fileApi, isBinary, isMarkdown, MAX_RENDER, projectApi, projectUrl, refUrl, typing, utf8,
@@ -126,7 +128,7 @@ import TimeAgo from './TimeAgo.vue';
 export default {
   name: 'TreeBrowser',
   components: {
-    CommitAuthor, FindFile, GlAlert, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
+    FileIcon, CommitAuthor, FindFile, GlAlert, GlButton, GlClipboardButton, GlDisclosureDropdown, GlFormInputGroup, GlIcon, GlLoadingIcon,
     MarkdownView, Pager, PathBreadcrumb, RefSelector, RepoActionModal, TimeAgo,
   },
   props: {
@@ -213,9 +215,6 @@ export default {
     },
     entryUrl(entry) {
       return entry.type === 'commit' ? null : this.url(entry.type === 'tree' ? 'tree' : 'blob', entry.path);
-    },
-    icon(entry) {
-      return { tree: 'folder', blob: 'document', commit: 'git' }[entry.type] || 'document';
     },
     switchRef(ref) {
       this.$router.push(refUrl(this.project, 'tree', ref, this.path)).catch(() => {});

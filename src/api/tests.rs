@@ -2916,6 +2916,51 @@ async fn e4_2_logs_tree_network_contributors() {
 }
 
 #[tokio::test]
+async fn user_contributions_calendar() {
+    let e = env().await;
+    let pid = project(&e, &e.alice, "private", true).await;
+    put_file(&e, &e.alice, pid, "main", "a.txt", "x", None).await;
+    ok(
+        &e.app,
+        &e.alice,
+        Method::POST,
+        &format!("/api/v4/projects/{pid}/issues"),
+        json!({"title": "counted"}),
+    )
+    .await;
+    let c = ok(
+        &e.app,
+        &e.alice,
+        Method::GET,
+        "/-/users/alice/contributions",
+        Value::Null,
+    )
+    .await;
+    assert!(c["commits"].as_i64().unwrap() >= 2, "{c}");
+    assert_eq!(c["issues"], 1);
+    assert_eq!(c["partial"], false);
+    let total: i64 = c["days"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|n| n.as_i64().unwrap())
+        .sum();
+    assert_eq!(total, c["commits"].as_i64().unwrap() + 1);
+    // Bob cannot see the private project: nothing of it shows.
+    let b = ok(
+        &e.app,
+        &e.bob,
+        Method::GET,
+        "/-/users/alice/contributions",
+        Value::Null,
+    )
+    .await;
+    assert_eq!(b["commits"], 0);
+    assert_eq!(b["issues"], 0);
+    assert!(b["days"].as_object().unwrap().is_empty(), "{b}");
+}
+
+#[tokio::test]
 async fn e4_3_fork_and_merge_request_from_fork() {
     let e = env().await;
     let pid = project(&e, &e.alice, "public", true).await;

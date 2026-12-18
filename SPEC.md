@@ -119,6 +119,7 @@ Versioni e licenze lette da crates.io e npm il 2026-12-02.
 | UI | `vue` 2.7, `vue-router` 3, `@gitlab/ui`, `@gitlab/svgs`, Tailwind 3 | 143.1.0, 3.175.0 | MIT |
 | Build UI | `vite` + `@vitejs/plugin-vue2` | 2.3.4 | MIT |
 | Evidenziazione sintassi | `highlight.js`, nel browser | 11.12.0 | BSD-3-Clause |
+| Editor di codice | CodeMirror 6 (`@codemirror/view`, `@codemirror/state`, linguaggi `@codemirror/lang-*` e `@codemirror/legacy-modes`), chunk caricati solo dove c'è l'editor | 6.44.3, 6.7.6 | MIT |
 
 Per i fusi orari delle pianificazioni la specifica evolutiva indicava `chrono-tz`: è stato
 sostituito da `jiff` perché l'advisory RUSTSEC-2026-0555 segnala `chrono-tz` come non più

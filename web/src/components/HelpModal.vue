@@ -8,7 +8,7 @@
     <table class="gl-w-full">
       <tbody>
         <tr v-for="s in shortcuts" :key="s.key">
-          <td class="gl-w-10 gl-py-2"><kbd>{{ s.key }}</kbd></td>
+          <td class="gl-w-10 gl-whitespace-nowrap gl-py-2 gl-pr-3"><kbd>{{ s.key }}</kbd></td>
           <td class="gl-py-2">{{ s.text }}</td>
         </tr>
       </tbody>
@@ -29,9 +29,11 @@ export default {
     shortcuts: [
       { key: '/', text: 'Focus the search bar' },
       { key: '?', text: 'Show this help' },
+      { key: 'p', text: 'Switch project (project and group pages)' },
       { key: 't', text: 'Find a file (repository pages)' },
       { key: 'f', text: 'Filter the file tree (repository pages)' },
       { key: 'Esc', text: 'Close menus and dialogs' },
+      { key: 'Esc Tab', text: 'Leave the code editor (Esc, then Tab); its ? button lists what it can do' },
     ],
   }),
 };

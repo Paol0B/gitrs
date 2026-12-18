@@ -18,7 +18,7 @@
       <template v-else-if="scope === 'blobs' || scope === 'wiki_blobs'">
         <div v-for="f in files" :key="f.path" class="app-card gl-mb-4">
           <div class="app-card-header">
-            <gl-icon name="document" />
+            <file-icon :name="f.path" />
             <router-link :to="blobUrl(f)" class="gl-min-w-0 gl-truncate gl-font-bold">{{ f.path }}</router-link>
           </div>
           <div class="gl-overflow-x-auto">
@@ -48,7 +48,8 @@
 </template>
 
 <script>
-import { GlAlert, GlBadge, GlButton, GlForm, GlFormInput, GlIcon, GlLoadingIcon } from '@gitlab/ui';
+import { GlAlert, GlBadge, GlButton, GlForm, GlFormInput, GlLoadingIcon } from '@gitlab/ui';
+import FileIcon from '../../components/FileIcon.vue';
 import { api } from '../../api';
 import { highlightParts, searchTerm } from '../../code';
 import CommitList from '../../components/CommitList.vue';
@@ -66,7 +67,7 @@ const PROJECT_SCOPES = [['blobs', 'Code'], ['commits', 'Commits'], ['issues', 'I
 
 export default {
   name: 'Search',
-  components: { CommitList, EmptyState, GlAlert, GlBadge, GlButton, GlForm, GlFormInput, GlIcon, GlLoadingIcon, NavTabs, Pager, ProjectRows, TimeAgo, UserLink },
+  components: { FileIcon, CommitList, EmptyState, GlAlert, GlBadge, GlButton, GlForm, GlFormInput, GlLoadingIcon, NavTabs, Pager, ProjectRows, TimeAgo, UserLink },
   data() {
     return { term: this.$route.query.search || '', results: [], pageInfo: null, project: null, loading: false, error: '' };
   },

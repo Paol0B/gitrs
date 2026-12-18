@@ -1,9 +1,13 @@
 <template>
   <div>
-    <page-header v-if="group" title="Group members" description="Who can access this group, its subgroups and their projects, and with which role. Members of parent groups are inherited." />
-    <page-header v-else title="Project members" description="Who can access this project, and with which role. The namespace owner is always Owner; members of the groups above are inherited." />
+    <page-header v-if="group" title="Group members" description="Who can access this group, its subgroups and their projects, and with which role. Members of parent groups are inherited.">
+      <template v-if="canManage" #actions><gl-button variant="confirm" @click="showInvite = !showInvite">Invite member</gl-button></template>
+    </page-header>
+    <page-header v-else title="Project members" description="Who can access this project, and with which role. The namespace owner is always Owner; members of the groups above are inherited.">
+      <template v-if="canManage" #actions><gl-button variant="confirm" @click="showInvite = !showInvite">Invite member</gl-button></template>
+    </page-header>
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
-    <div v-if="canManage" class="app-card gl-mb-5 gl-flex gl-flex-wrap gl-items-end gl-gap-3 gl-p-4">
+    <div v-if="canManage && showInvite" class="settings-add gl-mb-5 gl-flex gl-flex-wrap gl-items-end gl-gap-3">
       <gl-form-group label="Invite member" class="gl-mb-0">
         <user-select v-model="newUser" :multiple="false" header-text="Select user" placeholder="Search for a user" />
       </gl-form-group>
@@ -11,6 +15,7 @@
         <gl-form-select id="new-role" v-model="newLevel" :options="levels" />
       </gl-form-group>
       <gl-button variant="confirm" :disabled="!newUser.length" :loading="adding" @click="add">Invite</gl-button>
+      <gl-button @click="showInvite = false">Cancel</gl-button>
     </div>
     <gl-loading-icon v-if="loading" size="md" class="gl-my-5" />
     <gl-table v-else :items="members" :fields="fields" stacked="md">
@@ -63,7 +68,7 @@ export default {
   props: { project: { type: Object, default: null }, group: { type: Object, default: null } },
   data: () => ({
     ACCESS_NAMES, members: [], direct: new Set(), loading: true, error: '',
-    newUser: [], newLevel: 30, adding: false,
+    newUser: [], newLevel: 30, adding: false, showInvite: false,
     fields: [
       { key: 'user', label: 'Account' },
       { key: 'role', label: 'Role' },
@@ -110,6 +115,7 @@ export default {
       try {
         await api.post(this.scope.api('/members'), { user_id: this.newUser[0].id, access_level: this.newLevel });
         this.newUser = [];
+        this.showInvite = false;
         await this.load();
       } catch (e) {
         this.error = e.message;

@@ -22,10 +22,10 @@
     <gl-table v-else :items="entries" :fields="fields" show-empty empty-text="This folder is empty." stacked="md">
       <template #cell(name)="{ item }">
         <router-link v-if="item.type === 'tree'" :to="browseUrl(item.path)" class="gl-inline-flex gl-items-center gl-gap-2">
-          <gl-icon name="folder" />{{ item.name }}
+          <file-icon folder />{{ item.name }}
         </router-link>
         <a v-else :href="fileUrl(item.path)" download class="gl-inline-flex gl-items-center gl-gap-2">
-          <gl-icon name="doc-text" />{{ item.name }}
+          <file-icon :name="item.name" />{{ item.name }}
         </a>
       </template>
       <template #cell(size)="{ item }">{{ formatSize(item.size) }}</template>
@@ -34,7 +34,8 @@
 </template>
 
 <script>
-import { GlAlert, GlButton, GlIcon, GlLoadingIcon, GlTable } from '@gitlab/ui';
+import { GlAlert, GlButton, GlLoadingIcon, GlTable } from '@gitlab/ui';
+import FileIcon from '../../components/FileIcon.vue';
 import { api, apiUrl } from '../../api';
 import { pathCrumbs } from '../../ci';
 import EmptyState from '../../components/EmptyState.vue';
@@ -44,7 +45,7 @@ import { encSegments, formatSize, projectApi, projectUrl } from '../../utils';
 // Folder listing of a job's artifacts archive; files are always served as downloads.
 export default {
   name: 'ProjectJobArtifacts',
-  components: { EmptyState, GlAlert, GlButton, GlIcon, GlLoadingIcon, GlTable, PageHeader },
+  components: { FileIcon, EmptyState, GlAlert, GlButton, GlLoadingIcon, GlTable, PageHeader },
   props: { project: { type: Object, required: true } },
   data: () => ({
     entries: [], loading: true, missing: false, error: '',

@@ -30,6 +30,10 @@ const LOGS_TREE_COMMITS: usize = 5000;
 const LOGS_TREE_SECS: u64 = 2;
 const NETWORK_PAGE: i64 = 300;
 const CONTRIBUTORS_SECS: u64 = 20;
+/// Contributions calendar: the days it covers (53 weeks), the projects it reads and for how long.
+const CALENDAR_DAYS: i64 = 371;
+const CALENDAR_PROJECTS: i64 = 100;
+const CALENDAR_SECS: u64 = 8;
 
 pub fn router() -> Router<AppState> {
     Router::new()
@@ -41,6 +45,7 @@ pub fn router() -> Router<AppState> {
         .route("/-/projects/{id}/contributors", get(contributors))
         .route("/-/projects/{id}/logs_tree", get(logs_tree))
         .route("/-/projects/{id}/network", get(network))
+        .route("/-/users/{id}/contributions", get(contributions))
 }
 
 async fn code_ctx(app: &App, auth: &Auth, id: &str) -> ApiResult<ProjectCtx> {
@@ -455,6 +460,120 @@ async fn network(
     Ok(Json(
         json!({"commits": commits, "next_page": if more { Some(page + 1) } else { None }}),
     ))
+}
+
+/// `GET /-/users/:id/contributions`: what the user did on each of the last 371 days, among what the
+/// caller can see. Commits count like on GitHub: on the default branch, by one of the user's
+/// confirmed emails, on the day the author wrote them; they are read from the projects the user is
+/// a member of. Issues and merge requests count on the UTC day they were opened. `partial` when
+/// not every project could be read in time.
+async fn contributions(
+    State(app): State<AppState>,
+    auth: Auth,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let u = super::find_user(&app, &id).await?;
+    let viewer = auth.user.as_ref();
+    let mut scope = String::from("1=1");
+    if let crate::auth::Via::Mcp {
+        projects: Some(ids),
+        ..
+    } = &auth.via
+    {
+        let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
+        scope = format!("p.id IN ({})", ids.join(","));
+    }
+    let since = (chrono::Utc::now() - chrono::Duration::days(CALENDAR_DAYS))
+        .format("%Y-%m-%d")
+        .to_string();
+    let mut days: BTreeMap<String, i64> = BTreeMap::new();
+    let mut opened = [0i64; 2];
+    for (n, (table, filter)) in [
+        ("issues", perm::visibility_filter(viewer)),
+        ("merge_requests", perm::code_filter(viewer)),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let rows: Vec<(String, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+            "SELECT substr(t.created_at, 1, 10), COUNT(*) FROM {table} t JOIN projects p ON p.id = t.project_id \
+             WHERE t.author_id = ? AND t.created_at >= ? AND {filter} AND {scope} GROUP BY 1"
+        )))
+        .bind(u.id)
+        .bind(&since)
+        .fetch_all(&app.db)
+        .await?;
+        for (day, count) in rows {
+            *days.entry(day).or_default() += count;
+            opened[n] += count;
+        }
+    }
+
+    let mut emails: Vec<String> = sqlx::query_scalar(
+        "SELECT lower(email) FROM user_emails WHERE user_id = ? AND confirmed_at IS NOT NULL",
+    )
+    .bind(u.id)
+    .fetch_all(&app.db)
+    .await?;
+    emails.push(format!(
+        "{}@users.noreply.{}",
+        u.username.to_lowercase(),
+        app.cfg.host.to_lowercase()
+    ));
+    // shortcut: the 100 most recently active projects, read one after the other on every request;
+    // cache the counts per project and head commit when profiles get slow.
+    let projects: Vec<(i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(&*format!(
+        "SELECT p.id, p.default_branch FROM projects p WHERE p.default_branch IS NOT NULL AND {} AND {} AND {scope} \
+         ORDER BY p.last_activity_at DESC LIMIT {CALENDAR_PROJECTS}",
+        perm::code_filter(viewer),
+        perm::membership_filter(u.id)
+    )))
+    .fetch_all(&app.db)
+    .await?;
+    let mut args = vec![
+        "log".to_string(),
+        "--fixed-strings".into(),
+        "--regexp-ignore-case".into(),
+        format!("--since={since}"),
+        "--format=%ae%x00%ad".into(),
+        "--date=short".into(),
+    ];
+    args.extend(emails.iter().map(|e| format!("--author={e}")));
+    let start = Instant::now();
+    let (mut commits, mut partial) = (0i64, false);
+    for (pid, branch) in projects {
+        let left = Duration::from_secs(CALENDAR_SECS).saturating_sub(start.elapsed());
+        if left.is_zero() {
+            partial = true;
+            break;
+        }
+        let rev = format!("refs/heads/{branch}");
+        let mut argv: Vec<&str> = args.iter().map(String::as_str).collect();
+        argv.extend([rev.as_str(), "--"]);
+        // --author matches a substring of the author line, and --since the committer date.
+        let done = stream_lines(
+            &app,
+            &app.cfg.repo_path(pid),
+            &argv,
+            left.min(Duration::from_secs(LOGS_TREE_SECS)),
+            |l| {
+                if let Some((email, day)) = l.split_once('\0')
+                    && day >= since.as_str()
+                    && emails.contains(&email.to_lowercase())
+                {
+                    *days.entry(day.to_string()).or_default() += 1;
+                    commits += 1;
+                }
+                true
+            },
+        )
+        .await?;
+        partial |= !done;
+    }
+    Ok(Json(json!({
+        "from": since, "days": days, "commits": commits,
+        "issues": opened[0], "merge_requests": opened[1], "partial": partial,
+    })))
 }
 
 /// `GET P/repository/contributors[?ref=&order_by=name|email|commits&sort=asc|desc]`: commits,

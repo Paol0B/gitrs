@@ -8,6 +8,7 @@
         :aria-label="open ? 'Collapse file' : 'Expand file'"
         @click="open = !open"
       />
+      <file-icon :name="file.new_path || file.old_path" />
       <span class="gl-min-w-0 gl-break-all gl-font-monospace gl-text-sm gl-font-bold">
         <template v-if="file.renamed_file">{{ file.old_path }} → </template>{{ file.new_path }}
       </span>
@@ -87,6 +88,7 @@
 
 <script>
 import { GlBadge, GlButton, GlFormCheckbox, GlIcon } from '@gitlab/ui';
+import FileIcon from './FileIcon.vue';
 import { parseDiff, rowLines, rowMatches } from '../diff';
 import { highlightLines } from '../highlight';
 import MarkdownEditor from './MarkdownEditor.vue';
@@ -97,7 +99,7 @@ import MarkdownEditor from './MarkdownEditor.vue';
 // a "Viewed" checkbox (emits "viewed") and a viewed file starts collapsed.
 export default {
   name: 'DiffFile',
-  components: { GlBadge, GlButton, GlFormCheckbox, GlIcon, MarkdownEditor },
+  components: { FileIcon, GlBadge, GlButton, GlFormCheckbox, GlIcon, MarkdownEditor },
   props: {
     file: { type: Object, required: true },
     project: { type: Object, required: true },

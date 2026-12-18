@@ -4,13 +4,13 @@
     <gl-alert v-if="error" variant="danger" class="gl-mb-4" @dismiss="error = ''">{{ error }}</gl-alert>
     <gl-alert v-if="notice" variant="success" class="gl-mb-4" @dismiss="notice = ''">{{ notice }}</gl-alert>
     <gl-loading-icon v-if="!sec" size="md" class="gl-my-5" />
-    <div v-else class="gl-flex gl-max-w-limited gl-flex-col gl-gap-7">
+    <div v-else class="gl-max-w-limited">
       <!-- Password -->
-      <section>
-        <h2 class="gl-text-size-h2">{{ sec.has_password ? 'Change password' : 'Set a password' }}</h2>
-        <p class="gl-text-subtle">
-          Your password is registered with the OPAQUE protocol and never leaves this browser. Changing it signs out your other sessions.
-        </p>
+      <settings-block
+        :title="sec.has_password ? 'Change password' : 'Set a password'"
+        description="Your password is registered with the OPAQUE protocol and never leaves this browser. Changing it signs out your other sessions."
+        expanded
+      >
         <gl-form class="gl-max-w-48" @submit.prevent="changePassword">
           <input type="text" name="username" autocomplete="username" :value="session.user.username" class="gl-hidden" readonly aria-hidden="true" tabindex="-1" />
           <gl-form-group label="New password" label-for="pw" :description="`At least ${min} characters.`">
@@ -27,11 +27,10 @@
             {{ sec.has_password ? 'Change password' : 'Set password' }}
           </gl-button>
         </gl-form>
-      </section>
+      </settings-block>
 
       <!-- TOTP -->
-      <section>
-        <h2 class="gl-text-size-h2">Two-factor authentication (authenticator app)</h2>
+      <settings-block title="Two-factor authentication (authenticator app)" description="Require a code from an authenticator app (or a passkey) after your password." expanded>
         <template v-if="sec.totp_enabled">
           <p>
             <gl-badge variant="success" icon="check-circle">Enabled</gl-badge>
@@ -59,10 +58,7 @@
             <gl-button @click="totpSetup = null">Cancel</gl-button>
           </gl-form>
         </template>
-        <template v-else>
-          <p class="gl-text-subtle">Require a code from an authenticator app (or a passkey) after your password.</p>
-          <gl-button variant="confirm" :loading="totpBusy" @click="setupTotp">Set up authenticator app</gl-button>
-        </template>
+        <gl-button v-else variant="confirm" :loading="totpBusy" @click="setupTotp">Set up authenticator app</gl-button>
         <gl-alert v-if="recoveryCodes" variant="warning" title="Save your recovery codes" class="gl-mt-4" :dismissible="false">
           <p>Each code can be used once to sign in if you lose your device. They are shown only now.</p>
           <pre class="gl-mb-3">{{ recoveryCodes.join('\n') }}</pre>
@@ -72,12 +68,10 @@
             <gl-button @click="recoveryCodes = null">I have saved my codes</gl-button>
           </div>
         </gl-alert>
-      </section>
+      </settings-block>
 
       <!-- Passkeys -->
-      <section>
-        <h2 class="gl-text-size-h2">Passkeys</h2>
-        <p class="gl-text-subtle">Passkeys sign you in without a password, and work as a second factor.</p>
+      <settings-block title="Passkeys" description="Passkeys sign you in without a password, and work as a second factor.">
         <ul class="gl-mb-4 gl-list-none gl-rounded-base gl-border-1 gl-border-solid gl-border-default gl-p-0">
           <li v-if="!sec.passkeys.length" class="gl-p-4 gl-text-subtle">No passkeys registered.</li>
           <li v-for="k in sec.passkeys" :key="k.id" class="gl-flex gl-items-center gl-gap-3 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-3 last:gl-border-b-0">
@@ -92,18 +86,19 @@
             <gl-button size="small" variant="danger" category="secondary" @click="removePasskey(k)">Delete</gl-button>
           </li>
         </ul>
-        <gl-form v-if="webauthn" class="gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="addPasskey">
+        <p v-if="!webauthn" class="gl-text-subtle">This browser does not support passkeys.</p>
+        <gl-button v-else-if="!showPasskeyForm" icon="plus" @click="showPasskeyForm = true">Add passkey</gl-button>
+        <gl-form v-else class="settings-add gl-flex gl-flex-wrap gl-items-end gl-gap-3" @submit.prevent="addPasskey">
           <gl-form-group label="Passkey name" label-for="pk-name" class="gl-mb-0">
             <gl-form-input id="pk-name" v-model="passkeyName" placeholder="e.g. Laptop" />
           </gl-form-group>
           <gl-button type="submit" variant="confirm" :loading="pkBusy" :disabled="!passkeyName.trim()">Add passkey</gl-button>
+          <gl-button @click="showPasskeyForm = false">Cancel</gl-button>
         </gl-form>
-        <p v-else class="gl-text-subtle">This browser does not support passkeys.</p>
-      </section>
+      </settings-block>
 
       <!-- OIDC -->
-      <section v-if="session.oidcProviders.length || sec.oidc_identities.length">
-        <h2 class="gl-text-size-h2">Connected accounts</h2>
+      <settings-block v-if="session.oidcProviders.length || sec.oidc_identities.length" title="Connected accounts" description="Single sign-on accounts you can sign in with.">
         <ul class="gl-mb-4 gl-list-none gl-rounded-base gl-border-1 gl-border-solid gl-border-default gl-p-0">
           <li v-if="!sec.oidc_identities.length" class="gl-p-4 gl-text-subtle">No connected accounts.</li>
           <li v-for="i in sec.oidc_identities" :key="i.id" class="gl-flex gl-items-center gl-gap-3 gl-border-b-1 gl-border-b-solid gl-border-default gl-px-4 gl-py-3 last:gl-border-b-0">
@@ -117,7 +112,7 @@
         <div class="gl-flex gl-flex-wrap gl-gap-2">
           <gl-button v-for="p in linkable" :key="p.name" @click="link(p)">Connect {{ p.label || p.name }}</gl-button>
         </div>
-      </section>
+      </settings-block>
     </div>
   </div>
 </template>
@@ -126,6 +121,7 @@
 import { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon } from '@gitlab/ui';
 import { api } from '../../api';
 import { confirmAction } from '../../confirm';
+import SettingsBlock from '../../components/SettingsBlock.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
 import { MIN_PASSWORD, opaqueRegister } from '../../opaque';
 import { session } from '../../session';
@@ -134,12 +130,12 @@ import { creationOptions, credentialToJSON, webauthnSupported } from '../../weba
 
 export default {
   name: 'SecuritySettings',
-  components: { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, TimeAgo },
+  components: { GlAlert, GlBadge, GlButton, GlClipboardButton, GlForm, GlFormCheckbox, GlFormGroup, GlFormInput, GlIcon, GlLoadingIcon, SettingsBlock, TimeAgo },
   data: () => ({
     session, sec: null, error: '', notice: '', min: MIN_PASSWORD,
     pw: '', pw2: '', pwBusy: false, revokeTokens: false,
     totpSetup: null, qr: '', totpCode: '', totpBusy: false, recoveryCodes: null,
-    webauthn: webauthnSupported(), passkeyName: '', pkBusy: false,
+    webauthn: webauthnSupported(), passkeyName: '', pkBusy: false, showPasskeyForm: false,
   }),
   computed: {
     pwMismatch() {
@@ -246,6 +242,7 @@ export default {
         const cred = await navigator.credentials.create({ publicKey: creationOptions(start.publicKey) });
         await api.post('/-/profile/passkeys/finish', { credential: credentialToJSON(cred) });
         this.passkeyName = '';
+        this.showPasskeyForm = false;
         this.notice = 'Passkey added.';
         await this.load();
       } catch (e) {
