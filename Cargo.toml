@@ -1,6 +1,6 @@
 [package]
 name = "gitrs"
-version = "2.1.0"
+version = "2.1.1"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Self-hosted git provider compatible with the GitLab API, for personal use"
