@@ -110,7 +110,7 @@ mod tests {
             VALUES (5, 1, 1, 'main', 'a', 'push', 'success', '1', '1', 9);
         INSERT INTO jobs (id, project_id, pipeline_id, name, stage, stage_idx, status, when_, definition, timeout, created_at, updated_at, downstream_pipeline_id)
             VALUES (4, 1, 5, 'j', 's', 0, 'success', 'on_success', '{}', 1, '1', '1', 12);
-        INSERT INTO pipeline_variables (pipeline_id, key, value) VALUES (5, 'K', 'clear text');
+        INSERT INTO pipeline_variables (pipeline_id, key, value) VALUES (5, 'K', 'old-variable-value');
         INSERT INTO merge_requests (id, project_id, iid, author_id, title, source_branch, target_branch, created_at, updated_at, source_project_id)
             VALUES (3, 1, 1, 1, 'gone', 'a', 'b', '2', '2', 2), (4, 1, 2, 1, 'live', 'a', 'b', '2', '2', 3), (6, 1, 3, 1, 'own', 'a', 'b', '2', '2', NULL);
         INSERT INTO runners (id, token_hash, created_at, runner_type) VALUES (1, x'00', '1', 'project_type');
@@ -203,8 +203,16 @@ mod tests {
                 .unwrap();
         assert_eq!(
             (clear, key.decrypt_str(&enc)),
-            (None, Some("clear text".into()))
+            (None, Some("old-variable-value".into()))
         );
+        // Nor do the files keep it in unused pages.
+        for f in ["gitrs.db", "gitrs.db-wal"] {
+            let bytes = std::fs::read(dir.join(f)).unwrap_or_default();
+            assert!(
+                !bytes.windows(18).any(|w| w == b"old-variable-value"),
+                "{f}"
+            );
+        }
         db.close().await;
         let _ = std::fs::remove_dir_all(&dir);
     }

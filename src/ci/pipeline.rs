@@ -746,10 +746,13 @@ pub async fn encrypt_variables(db: &db::Db, key: &crate::crypto::MasterKey) -> R
         .map_err(e)?;
     }
     tx.commit().await.map_err(e)?;
-    sqlx::query("PRAGMA secure_delete = OFF")
-        .execute(&mut *conn)
-        .await
-        .map_err(e)?;
+    // The write-ahead log still has the pages as they were.
+    for q in [
+        "PRAGMA secure_delete = OFF",
+        "PRAGMA wal_checkpoint(TRUNCATE)",
+    ] {
+        sqlx::query(q).execute(&mut *conn).await.map_err(e)?;
+    }
     Ok(())
 }
 

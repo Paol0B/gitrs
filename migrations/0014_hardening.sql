@@ -4,6 +4,8 @@
 -- schedule, pipeline, job or merge request is never given out again. Tables are rebuilt with the
 -- same procedure as 0012.
 PRAGMA foreign_keys = OFF;
+-- What this frees held variables in clear: overwrite it.
+PRAGMA secure_delete = ON;
 BEGIN;
 
 CREATE TABLE webhooks_new (
@@ -310,4 +312,5 @@ CREATE TABLE deleted_usernames (
 DELETE FROM commit_signatures WHERE signature_type = 'PGP';
 
 COMMIT;
+PRAGMA secure_delete = OFF;
 PRAGMA foreign_keys = ON;
