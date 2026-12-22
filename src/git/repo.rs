@@ -137,6 +137,16 @@ pub fn resolve_commit(repo: &gix::Repository, rev: &str) -> Option<ObjectId> {
     if rev.is_empty() || rev.starts_with('-') || rev.contains("..") {
         return None;
     }
+    // A full name is exact: never a branch or tag that happens to be called `refs/...`.
+    if rev.starts_with("refs/") {
+        let id = repo
+            .try_find_reference(rev)
+            .ok()??
+            .peel_to_id()
+            .ok()?
+            .detach();
+        return Some(repo.find_object(id).ok()?.peel_to_commit().ok()?.id);
+    }
     for name in [
         format!("refs/heads/{rev}"),
         format!("refs/tags/{rev}"),
@@ -616,6 +626,46 @@ pub fn diff(
         files.push(f);
     }
     Ok((files, overflow))
+}
+
+/// Every path a change touches, both sides of a rename included, whatever the display limits.
+pub fn touched_paths(
+    repo: &gix::Repository,
+    old: ObjectId,
+    new: ObjectId,
+) -> ApiResult<Vec<String>> {
+    let new_tree = repo.find_commit(new).map_err(err)?.tree().map_err(err)?;
+    let old_tree = repo.find_commit(old).map_err(err)?.tree().map_err(err)?;
+    let opts = gix::diff::Options::default().with_rewrites(None);
+    let changes = repo
+        .diff_tree_to_tree(Some(&old_tree), Some(&new_tree), Some(opts))
+        .map_err(err)?;
+    use gix::object::tree::diff::ChangeDetached as C;
+    Ok(changes
+        .into_iter()
+        .filter_map(|ch| match ch {
+            C::Addition {
+                location,
+                entry_mode,
+                ..
+            }
+            | C::Deletion {
+                location,
+                entry_mode,
+                ..
+            }
+            | C::Modification {
+                location,
+                entry_mode,
+                ..
+            }
+            | C::Rewrite {
+                location,
+                entry_mode,
+                ..
+            } => (!entry_mode.is_tree()).then(|| location.to_str_lossy().to_string()),
+        })
+        .collect())
 }
 
 /// Paths that differ between two commits (no rename detection), for `rules:changes`.

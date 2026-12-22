@@ -1,8 +1,10 @@
 //! Persistent background job queue (SQLite) with a single sequential executor,
 //! plus periodic housekeeping.
 
+use std::panic::AssertUnwindSafe;
 use std::time::Duration;
 
+use futures_util::FutureExt;
 use serde_json::Value;
 
 use crate::db;
@@ -10,6 +12,7 @@ use crate::error::ApiResult;
 use crate::state::{App, AppState};
 
 pub async fn enqueue(app: &App, kind: &str, payload: Value, delay_secs: i64) -> ApiResult<()> {
+    let payload = limited(payload);
     sqlx::query("INSERT INTO background_jobs (kind, payload, run_at, created_at) VALUES (?,?,?,?)")
         .bind(kind)
         .bind(payload.to_string())
@@ -21,6 +24,16 @@ pub async fn enqueue(app: &App, kind: &str, payload: Value, delay_secs: i64) -> 
     Ok(())
 }
 
+/// The payload, with the perimeter of the MCP token that causes the job.
+fn limited(mut payload: Value) -> Value {
+    if let Some(p) = crate::mcp::perimeter() {
+        payload[PERIMETER] = serde_json::json!(p);
+    }
+    payload
+}
+
+const PERIMETER: &str = "mcp_projects";
+
 /// Enqueues unless an identical job is already waiting (debounce).
 pub async fn enqueue_unique(
     app: &App,
@@ -28,6 +41,7 @@ pub async fn enqueue_unique(
     payload: Value,
     delay_secs: i64,
 ) -> ApiResult<()> {
+    let payload = limited(payload);
     let exists: Option<(i64,)> =
         sqlx::query_as("SELECT id FROM background_jobs WHERE kind = ? AND payload = ? LIMIT 1")
             .bind(kind)
@@ -111,28 +125,16 @@ async fn next(app: &App) -> ApiResult<Option<Job>> {
 }
 
 async fn run_one(app: &App, job: Job) {
+    // A job that panics is a failed attempt: the worker goes on.
     let payload: Value = serde_json::from_str(&job.payload).unwrap_or(Value::Null);
-    let res = match job.kind.as_str() {
-        "webhook" => crate::webhooks::deliver(app, &payload, job.attempts + 1).await,
-        "maintenance" => maintenance(app, &payload).await,
-        "rebase" => crate::api::mr_ops::rebase_job(app, &payload).await,
-        "auto_merge" => crate::api::mrs::auto_merge_job(app, &payload).await,
-        "fork" => crate::api::forks::fork_job(app, &payload).await,
-        "push_mirror" => crate::api::mirrors::push_job(app, &payload).await,
-        "pull_mirror" => crate::api::mirrors::pull_job(app, &payload).await,
-        "pipeline_schedule" => crate::api::schedules::run_job(app, &payload).await,
-        "bridge" => crate::ci::bridge::run_job(app, &payload).await,
-        "bridge_done" => crate::ci::bridge::done_job(app, &payload).await,
-        "registry_gc" => crate::registry::gc(app)
-            .await
-            .map_err(|e| format!("{:?}", e.body)),
-        "delete_project" => {
-            crate::api::projects::purge(app, payload["project_id"].as_i64().unwrap_or(0))
-                .await
-                .map_err(|e| format!("{:?}", e.body))
-        }
-        other => Err(format!("unknown job kind {other}")),
-    };
+    let perimeter = payload
+        .get(PERIMETER)
+        .map(|p| serde_json::from_value::<Vec<i64>>(p.clone()).unwrap_or_default());
+    let work = crate::mcp::within(perimeter.map(Into::into), dispatch(app, &job, &payload));
+    let res = AssertUnwindSafe(work)
+        .catch_unwind()
+        .await
+        .unwrap_or_else(|_| Err("the job panicked".into()));
     let done = match res {
         Ok(()) => true,
         Err(e) => {
@@ -157,6 +159,30 @@ async fn run_one(app: &App, job: Job) {
             .bind(job.id)
             .execute(&app.db)
             .await;
+    }
+}
+
+async fn dispatch(app: &App, job: &Job, payload: &Value) -> Result<(), String> {
+    match job.kind.as_str() {
+        "webhook" => crate::webhooks::deliver(app, payload, job.attempts + 1).await,
+        "maintenance" => maintenance(app, payload).await,
+        "rebase" => crate::api::mr_ops::rebase_job(app, payload).await,
+        "auto_merge" => crate::api::mrs::auto_merge_job(app, payload).await,
+        "fork" => crate::api::forks::fork_job(app, payload).await,
+        "push_mirror" => crate::api::mirrors::push_job(app, payload).await,
+        "pull_mirror" => crate::api::mirrors::pull_job(app, payload).await,
+        "pipeline_schedule" => crate::api::schedules::run_job(app, payload).await,
+        "bridge" => crate::ci::bridge::run_job(app, payload).await,
+        "bridge_done" => crate::ci::bridge::done_job(app, payload).await,
+        "registry_gc" => crate::registry::gc(app)
+            .await
+            .map_err(|e| format!("{:?}", e.body)),
+        "delete_project" => {
+            crate::api::projects::purge(app, payload["project_id"].as_i64().unwrap_or(0))
+                .await
+                .map_err(|e| format!("{:?}", e.body))
+        }
+        other => Err(format!("unknown job kind {other}")),
     }
 }
 
@@ -204,6 +230,7 @@ async fn housekeeping(app: &App) -> ApiResult<()> {
     crate::ci::pipeline::expire_artifacts(app).await?;
     crate::ci::pipeline::fail_stuck_jobs(app).await?;
     crate::ci::pipeline::cancel_revoked_jobs(app).await?;
+    crate::ci::runner::end_revoked(app).await?;
     crate::ci::deploy::auto_stop(app).await?;
     crate::mcp::audit::expire(app).await?;
     // Hourly: waits an hour in the queue, then housekeeping enqueues the next one.

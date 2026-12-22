@@ -258,6 +258,7 @@ pub async fn apply(
     kind: &str,
     iid: i64,
     cmds: &[(String, String)],
+    head: Option<&str>,
 ) -> ApiResult<(Value, Vec<String>)> {
     let api = Api { app, auth };
     let Some(me) = ctx.user.clone() else {
@@ -506,7 +507,7 @@ pub async fn apply(
                 api.call(
                     Method::PUT,
                     &format!("{base}/merge"),
-                    json!({"auto_merge": true}),
+                    json!({"auto_merge": true, "sha": head}),
                 )
                 .await
                 .0,

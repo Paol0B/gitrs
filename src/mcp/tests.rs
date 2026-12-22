@@ -1578,3 +1578,199 @@ async fn write_tokens_do_not_merge_through_text_and_secrets_stay_out_of_the_log(
         "{args}"
     );
 }
+
+async fn new_project(app: &AppState, u: &User, name: &str) -> i64 {
+    let b = json!({"name": name, "visibility": "private", "initialize_with_readme": true});
+    let p = as_user(app, u, Method::POST, "/api/v4/projects", b).await;
+    p["id"].as_i64().unwrap()
+}
+
+async fn commit(app: &AppState, u: &User, pid: i64, path: &str, text: &str) {
+    let b = json!({"branch": "main", "commit_message": "m",
+        "actions": [{"action": "create", "file_path": path, "content": text}]});
+    let uri = format!("/api/v4/projects/{pid}/repository/commits");
+    as_user(app, u, Method::POST, &uri, b).await;
+}
+
+#[tokio::test]
+async fn pipelines_reach_no_further_than_the_token_behind_them() {
+    let e = env("enabled = true").await;
+    let a = new_project(&e.app, &e.alice, "a").await;
+    let b = new_project(&e.app, &e.alice, "b").await;
+    commit(
+        &e.app,
+        &e.alice,
+        b,
+        ".gitlab-ci.yml",
+        "hidden: { script: x }\n",
+    )
+    .await;
+    let count = async |pid: i64| -> i64 {
+        sqlx::query_scalar("SELECT COUNT(*) FROM pipelines WHERE project_id = ?")
+            .bind(pid)
+            .fetch_one(&e.app.db)
+            .await
+            .unwrap()
+    };
+    let before = count(b).await;
+    let limited = token(&e.app, &e.alice, 1, ALL, Some(&[a])).await;
+    let full = token(&e.app, &e.alice, 1, ALL, None).await;
+    let include = "include: [ { project: alice/b, file: [ .gitlab-ci.yml ] } ]\n";
+    let trigger = "t:\n  trigger: { project: alice/b }\n";
+    for (n, (tok, reaches)) in [(&limited, false), (&full, true)].into_iter().enumerate() {
+        for (k, text) in [("i", include), ("t", trigger)] {
+            let branch = format!("llm/{k}{n}");
+            let args = json!({"project": "alice/a", "name": branch, "from": "main"});
+            ok(&e.app, tok, "create_branch", args).await;
+            let args = json!({"project": "alice/a", "branch": branch, "message": "m",
+                "actions": [{"action": "create", "path": ".gitlab-ci.yml", "content": text}]});
+            ok(&e.app, tok, "commit_files", args).await;
+        }
+        crate::queue::drain(&e.app).await;
+        let hidden: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM jobs WHERE project_id = ? AND name = 'hidden'",
+        )
+        .bind(a)
+        .fetch_one(&e.app.db)
+        .await
+        .unwrap();
+        let errors: Option<String> =
+            sqlx::query_scalar("SELECT group_concat(yaml_errors) FROM pipelines")
+                .fetch_one(&e.app.db)
+                .await
+                .unwrap();
+        assert_eq!(
+            (hidden > 0, count(b).await > before),
+            (reaches, reaches),
+            "{errors:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_call_is_logged_when_its_client_goes_away() {
+    let e = env("enabled = true").await;
+    new_project(&e.app, &e.alice, "a").await;
+    let tok = token(&e.app, &e.alice, 1, ALL, None).await;
+    for i in 0..50u64 {
+        let args = json!({"project": "alice/a", "name": format!("llm/{i}"), "from": "main"});
+        // Dropped at some point of its way.
+        let c = call(&e.app, &tok, "create_branch", args);
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(i * 4), c).await;
+    }
+    // Calls whose client left are still on their way for a moment.
+    let mut seen = (0, 0);
+    for _ in 0..200 {
+        let v = as_user(
+            &e.app,
+            &e.alice,
+            Method::GET,
+            "/api/v4/projects/alice%2Fa/repository/branches?per_page=100",
+            json!({}),
+        )
+        .await;
+        let made = v.as_array().unwrap().len() as i64 - 1;
+        let now = (made, calls_count(&e.app).await);
+        if now == seen && now.0 == now.1 && now.0 > 0 {
+            break;
+        }
+        seen = now;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(seen.0, seen.1);
+    assert!(seen.0 > 0);
+}
+
+#[tokio::test]
+async fn blank_arguments_stand_for_nothing() {
+    let e = env("enabled = true").await;
+    let pid = new_project(&e.app, &e.alice, "a").await;
+    let tok = token(&e.app, &e.alice, 2, ALL, None).await;
+    for (tool, args) in [
+        (
+            "set_member",
+            json!({"project": "alice/a", "username": "", "access_level": "maintainer"}),
+        ),
+        (
+            "set_member",
+            json!({"project": "alice/a", "username": " ", "access_level": "maintainer"}),
+        ),
+        (
+            "remove_member",
+            json!({"project": "alice/a", "username": ""}),
+        ),
+        (
+            "delete_branch",
+            json!({"project": "alice/a", "name": "llm/x", "expected_sha": ""}),
+        ),
+        (
+            "create_issue",
+            json!({"project": "alice/a", "title": "t", "assignees": [""]}),
+        ),
+    ] {
+        assert_eq!(
+            call(&e.app, &tok, tool, args).await.code(),
+            "invalid_arguments",
+            "{tool}"
+        );
+    }
+    let members: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM project_members WHERE project_id = ?")
+            .bind(pid)
+            .fetch_one(&e.app.db)
+            .await
+            .unwrap();
+    assert_eq!(members, 0);
+    let args = json!({"project": "alice/a", "key": "K", "value": ""});
+    ok(&e.app, &tok, "set_variable", args).await;
+}
+
+#[tokio::test]
+async fn a_token_names_only_projects_its_user_still_sees() {
+    let e = env("enabled = true").await;
+    let carol = crate::auth::routes::insert_user(&e.app, "carol", "Carol", false, "active")
+        .await
+        .unwrap();
+    let pid = new_project(&e.app, &e.alice, "a").await;
+    let members = format!("/api/v4/projects/{pid}/members");
+    let b = json!({"user_id": carol.id, "access_level": 30});
+    as_user(&e.app, &e.alice, Method::POST, &members, b).await;
+    let tok = token(&e.app, &carol, 0, ALL, Some(&[pid])).await;
+    assert_eq!(
+        ok(&e.app, &tok, "whoami", json!({})).await["projects"],
+        json!(["alice/a"])
+    );
+    ok(&e.app, &tok, "get_project", json!({"project": "alice/a"})).await;
+    sqlx::query("DELETE FROM project_members")
+        .execute(&e.app.db)
+        .await
+        .unwrap();
+    assert_eq!(
+        ok(&e.app, &tok, "whoami", json!({})).await["projects"],
+        json!([])
+    );
+    let v = as_user(
+        &e.app,
+        &carol,
+        Method::GET,
+        "/-/profile/mcp/tokens",
+        json!({}),
+    )
+    .await;
+    assert_eq!(
+        v[0]["projects"],
+        json!([{"id": pid, "path": null, "visibility": null}])
+    );
+    let v = as_user(
+        &e.app,
+        &carol,
+        Method::GET,
+        "/-/profile/mcp/calls",
+        json!({}),
+    )
+    .await;
+    assert!(
+        !v.to_string().contains("\"project_path\":\"alice/a\""),
+        "{v}"
+    );
+}

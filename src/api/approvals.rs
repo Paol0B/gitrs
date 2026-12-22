@@ -758,20 +758,19 @@ pub async fn rules_for(app: &App, p: &Project, mr: &MrRow) -> ApiResult<Vec<Rule
     if let (Some(t), Some((base, _, head))) = (target, super::mrs::refs_of(app, p.id, mr).await?) {
         let sections = read_codeowners(app, p.id, t).await?;
         if !sections.is_empty() {
-            let (files, _) = super::repository::diff(
-                app,
-                p.id,
-                Some(super::repository::oid(&base)?),
+            let (b, h) = (
+                super::repository::oid(&base)?,
                 super::repository::oid(&head)?,
-            )
-            .await?;
+            );
+            let paths = app
+                .repos
+                .with(app.cfg.repo_path(p.id), move |r| {
+                    crate::git::repo::touched_paths(r, b, h)
+                })
+                .await?;
             let rules = crate::git::hooks::protected_branches(app, p.id).await?;
             let enforced = crate::git::hooks::matching_rule(&rules, &mr.target_branch)
                 .is_some_and(|r| r.code_owner_approval_required);
-            let paths = files
-                .iter()
-                .flat_map(|f| [f.new_path.clone(), f.old_path.clone()])
-                .collect();
             for (s, (owners, touched)) in touched(sections, paths).await? {
                 let eligible = owner_users(app, &owners).await?;
                 let approved_by = approvers

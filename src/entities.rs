@@ -269,6 +269,17 @@ pub fn commit(app: &App, p: &Project, c: &CommitInfo) -> Value {
     })
 }
 
+/// What the noreply addresses of this instance end with, in lower case.
+pub fn noreply_suffix(app: &App) -> String {
+    format!("@users.noreply.{}", app.cfg.host.to_lowercase())
+}
+
+/// Is this the noreply address of some account? It belongs to the account it names: nobody can
+/// claim or confirm it.
+pub fn is_noreply(app: &App, email: &str) -> bool {
+    email.trim().to_lowercase().ends_with(&noreply_suffix(app))
+}
+
 /// Users that commit emails belong to: their confirmed emails (E2.1) or the
 /// `<username>@users.noreply.<host>` address gitrs writes in web commits. Keys are lowercased
 /// emails. One query (C07).
@@ -279,7 +290,7 @@ pub async fn users_by_emails(
     if emails.is_empty() {
         return Ok(HashMap::new());
     }
-    let suffix = format!("@users.noreply.{}", app.cfg.host.to_lowercase());
+    let suffix = noreply_suffix(app);
     let names: Vec<&str> = emails
         .iter()
         .filter_map(|e| e.strip_suffix(&suffix))
@@ -305,7 +316,9 @@ pub async fn users_by_emails(
     for row in q.fetch_all(&app.db).await? {
         use sqlx::{FromRow, Row};
         let u = User::from_row(&row)?;
-        if let Some(e) = row.try_get::<Option<String>, _>("matched")? {
+        if let Some(e) = row.try_get::<Option<String>, _>("matched")?
+            && !e.ends_with(&suffix)
+        {
             out.insert(e, u.clone());
         }
         let noreply = format!("{}{suffix}", u.username.to_lowercase());

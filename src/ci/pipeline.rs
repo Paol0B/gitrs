@@ -34,6 +34,7 @@ pub struct PipelineRow {
     pub finished_at: Option<String>,
     pub committed_at: Option<String>,
     pub parent_pipeline_id: Option<i64>,
+    pub mcp_projects: Option<String>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -131,6 +132,11 @@ pub fn def_json(j: &JobDef) -> Value {
     })
 }
 
+/// Merge request refs are not branches: no branch rule covers them.
+fn is_mr_ref(refname: &str) -> bool {
+    refname.starts_with("refs/merge-requests/")
+}
+
 /// Is `refname` (branch or tag) protected? Tags are never protected (no protected tags in v1).
 pub async fn ref_protected(
     app: &App,
@@ -138,7 +144,7 @@ pub async fn ref_protected(
     refname: &str,
     tag: bool,
 ) -> ApiResult<bool> {
-    if tag {
+    if tag || is_mr_ref(refname) {
         return Ok(false);
     }
     let rules = crate::git::hooks::protected_branches(app, project_id).await?;
@@ -154,7 +160,7 @@ pub async fn can_run(
     tag: bool,
     access: i64,
 ) -> ApiResult<bool> {
-    if tag || !(DEVELOPER..MAINTAINER).contains(&access) {
+    if tag || is_mr_ref(refname) || !(DEVELOPER..MAINTAINER).contains(&access) {
         return Ok(access >= DEVELOPER);
     }
     let rules = crate::git::hooks::protected_branches(app, project_id).await?;
@@ -425,6 +431,7 @@ impl config::Env for PassEnv<'_> {
 async fn fetch_include(
     app: &App,
     user: Option<&User>,
+    perimeter: &crate::mcp::Perimeter,
     inc: &config::Include,
 ) -> Result<String, String> {
     match inc {
@@ -435,7 +442,7 @@ async fn fetch_include(
         } => {
             let auth = crate::auth::Auth {
                 user: user.cloned(),
-                via: crate::auth::Via::Session,
+                via: crate::mcp::via(perimeter.clone()),
             };
             let ctx = crate::perm::project_ctx(app, &auth, project)
                 .await
@@ -512,6 +519,14 @@ pub async fn create_inner(
     parent: Option<i64>,
 ) -> ApiResult<Result<i64, CreateError>> {
     let protected = ref_protected(app, p.id, pl_ref, tag).await?;
+    let up = match parent {
+        Some(id) => pipeline(app, id).await?,
+        None => None,
+    };
+    let perimeter = crate::mcp::narrow(
+        crate::mcp::perimeter(),
+        crate::mcp::stored_perimeter(up.as_ref().and_then(|p| p.mcp_projects.as_deref())),
+    );
     let mut vars = predefined(app, p, pl_ref, tag, sha, source, None);
     for (k, v, _, _, _) in project_variables(app, p.id, protected).await? {
         vars.push((k, v));
@@ -573,7 +588,7 @@ pub async fn create_inner(
             break;
         }
         for inc in missing {
-            let r = fetch_include(app, user, &inc).await;
+            let r = fetch_include(app, user, &perimeter, &inc).await;
             fetched.insert(include_key(&inc), r);
         }
     }
@@ -600,8 +615,8 @@ pub async fn create_inner(
         before
     };
     let pid: i64 = sqlx::query_scalar(
-        "INSERT INTO pipelines (project_id, iid, ref, tag, sha, before_sha, source, status, user_id, yaml_errors, protected, created_at, updated_at, finished_at, committed_at, parent_pipeline_id) \
-         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
+        "INSERT INTO pipelines (project_id, iid, ref, tag, sha, before_sha, source, status, user_id, yaml_errors, protected, created_at, updated_at, finished_at, committed_at, parent_pipeline_id, mcp_projects) \
+         VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id",
     )
     .bind(p.id)
     .bind(iid)
@@ -619,13 +634,14 @@ pub async fn create_inner(
     .bind(error.as_ref().map(|_| now.clone()))
     .bind(&committed_at)
     .bind(parent)
+    .bind(perimeter.as_ref().map(|p| json!(p).to_string()))
     .fetch_one(&mut *tx)
     .await?;
     for (k, v, t) in &pipeline_vars {
-        sqlx::query("INSERT OR REPLACE INTO pipeline_variables (pipeline_id, key, value, variable_type) VALUES (?,?,?,?)")
+        sqlx::query("INSERT OR REPLACE INTO pipeline_variables (pipeline_id, key, value_enc, variable_type) VALUES (?,?,?,?)")
             .bind(pid)
             .bind(k)
-            .bind(v)
+            .bind(app.key.encrypt_str(v))
             .bind(t)
             .execute(&mut *tx)
             .await?;
@@ -677,6 +693,64 @@ pub async fn create_inner(
     }
     process(app, pid).await?;
     Ok(Ok(pid))
+}
+
+/// The variables given to a pipeline when it was created: (key, value, type).
+pub async fn variables(app: &App, pipeline_id: i64) -> ApiResult<Vec<(String, String, String)>> {
+    let rows: Vec<(String, Vec<u8>, String)> = sqlx::query_as(
+        "SELECT key, value_enc, variable_type FROM pipeline_variables WHERE pipeline_id = ? AND value_enc IS NOT NULL",
+    )
+    .bind(pipeline_id)
+    .fetch_all(&app.db)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|(k, v, t)| {
+            let v = app.key.decrypt_str(&v).unwrap_or_else(|| {
+                tracing::error!(pipeline_id, key = %k, "a pipeline variable cannot be decrypted");
+                String::new()
+            });
+            (k, v, t)
+        })
+        .collect())
+}
+
+/// Encrypts the values that versions before migration 0014 stored in clear.
+pub async fn encrypt_variables(db: &db::Db, key: &crate::crypto::MasterKey) -> Result<(), String> {
+    let e = |e: sqlx::Error| format!("encrypting pipeline variables: {e}");
+    let rows: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT pipeline_id, key, value FROM pipeline_variables WHERE value IS NOT NULL",
+    )
+    .fetch_all(db)
+    .await
+    .map_err(e)?;
+    if rows.is_empty() {
+        return Ok(());
+    }
+    // Overwrites what it frees, so the clear text does not stay in unused pages.
+    let mut conn = db.acquire().await.map_err(e)?;
+    sqlx::query("PRAGMA secure_delete = ON")
+        .execute(&mut *conn)
+        .await
+        .map_err(e)?;
+    let mut tx = sqlx::Connection::begin(&mut *conn).await.map_err(e)?;
+    for (id, k, v) in rows {
+        sqlx::query(
+            "UPDATE pipeline_variables SET value = NULL, value_enc = ? WHERE pipeline_id = ? AND key = ?",
+        )
+        .bind(key.encrypt_str(&v))
+        .bind(id)
+        .bind(k)
+        .execute(&mut *tx)
+        .await
+        .map_err(e)?;
+    }
+    tx.commit().await.map_err(e)?;
+    sqlx::query("PRAGMA secure_delete = OFF")
+        .execute(&mut *conn)
+        .await
+        .map_err(e)?;
+    Ok(())
 }
 
 /// Push-triggered creation: missing config or filtered pipelines are not errors.
@@ -963,7 +1037,11 @@ pub async fn retry_job(
 pub async fn cancel_job(app: &App, j: &JobRow) -> ApiResult<()> {
     if j.status == "running" && super::bridge::is_bridge(&j.def()) {
         finish_job(app, j, "canceled", None, None).await?;
-        if let Some(d) = j.downstream_pipeline_id {
+        if let Some(d) = j.downstream_pipeline_id
+            && pipeline(app, d)
+                .await?
+                .is_some_and(|p| p.parent_pipeline_id == Some(j.pipeline_id))
+        {
             Box::pin(cancel_pipeline(app, d)).await?;
         }
         return Ok(());
@@ -1369,7 +1447,7 @@ pub async fn job_json(
 }
 
 /// Does the caller of `ctx` read the code of another project? (A job token reads only its own.)
-async fn reads_code(app: &App, ctx: &ProjectCtx, p: &Project) -> ApiResult<bool> {
+pub(crate) async fn reads_code(app: &App, ctx: &ProjectCtx, p: &Project) -> ApiResult<bool> {
     let user = ctx.user.as_ref().filter(|_| ctx.job_id.is_none());
     let level = match user {
         Some(u) => perm::member_level(app, p, u.id).await?,
@@ -1408,8 +1486,9 @@ async fn pipeline_hook(app: &App, pipeline_id: i64) -> ApiResult<()> {
             stages.push(j.stage.clone());
         }
     }
-    let vars: Vec<(String, String)> =
-        sqlx::query_as("SELECT key, value FROM pipeline_variables WHERE pipeline_id = ?")
+    // The keys only: events are stored in clear, in the queue and in the delivery history.
+    let vars: Vec<String> =
+        sqlx::query_scalar("SELECT key FROM pipeline_variables WHERE pipeline_id = ?")
             .bind(pl.id)
             .fetch_all(&app.db)
             .await?;
@@ -1442,7 +1521,7 @@ async fn pipeline_hook(app: &App, pipeline_id: i64) -> ApiResult<()> {
             "stages": stages, "created_at": pl.created_at, "finished_at": pl.finished_at,
             "duration": db::secs_between(pl.started_at.as_deref(), pl.finished_at.as_deref()).map(|d| d as i64),
             "queued_duration": null, "protected_ref": pl.protected, "default_branch": p.default_branch.as_deref() == Some(pl.r#ref.as_str()),
-            "variables": vars.iter().map(|(k, v)| json!({"key": k, "value": v})).collect::<Vec<_>>(),
+            "variables": vars.iter().map(|k| json!({"key": k})).collect::<Vec<_>>(),
             "url": format!("{web}/-/pipelines/{}", pl.id), "root_pipeline_id": null,
         },
         "merge_request": null, "user": crate::webhooks::user_json(app, user.as_ref()), "project": crate::webhooks::project_json(app, &p),

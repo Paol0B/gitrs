@@ -6,7 +6,7 @@
 
 pub mod api;
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
 
 use axum::body::Body;
@@ -24,7 +24,7 @@ use crate::auth::routes::ClientIp;
 use crate::auth::{GitIdentity, git_basic_auth};
 use crate::db;
 use crate::error::{ApiError, ApiResult};
-use crate::models::{DEVELOPER, OWNER, Project, REPORTER};
+use crate::models::{DEVELOPER, MAINTAINER, OWNER, Project, REPORTER};
 use crate::perm;
 use crate::state::{App, AppState};
 
@@ -307,6 +307,10 @@ async fn handle(
         (Op::Upload(Some(uuid)), m) => {
             t.need(true)?;
             let repo = t.repo_id(app, false).await?;
+            let _writer = match m {
+                Method::GET => None,
+                _ => Some(Writer::of(uuid)?),
+            };
             let size = session(app, repo, uuid).await?;
             match m {
                 Method::GET => Ok(upload_status(&t, uuid, size, StatusCode::NO_CONTENT)),
@@ -368,7 +372,7 @@ async fn handle(
             manifest_put(app, &t, r, headers, body).await
         }
         (Op::Manifest(r), Method::DELETE) => {
-            t.need(true)?;
+            t.need_manage()?;
             let repo = t.repo_id(app, false).await?;
             let found = if r.contains(':') {
                 sqlx::query("DELETE FROM registry_manifests WHERE repository_id = ? AND digest = ?")
@@ -413,12 +417,22 @@ struct Target {
     repo: String,
     pull: bool,
     push: bool,
+    /// Delete tags and manifests, as in the REST API: Maintainer.
+    manage: bool,
     anonymous: bool,
 }
 
 impl Target {
     fn need(&self, push: bool) -> Result<(), RegError> {
-        if if push { self.push } else { self.pull } {
+        self.allow(if push { self.push } else { self.pull })
+    }
+
+    fn need_manage(&self) -> Result<(), RegError> {
+        self.allow(self.manage)
+    }
+
+    fn allow(&self, ok: bool) -> Result<(), RegError> {
+        if ok {
             Ok(())
         } else if self.anonymous {
             Err(unauthorized())
@@ -496,6 +510,7 @@ async fn target(app: &App, ident: GitIdentity, name: &str) -> Result<Target, Reg
         repo,
         pull: false,
         push: false,
+        manage: false,
         anonymous,
     };
     let (user, scopes) = match ident {
@@ -531,6 +546,7 @@ async fn target(app: &App, ident: GitIdentity, name: &str) -> Result<Target, Reg
     let has = |set: &[&str]| scopes.iter().any(|s| set.contains(&s.as_str()));
     t.pull = has(READ_SCOPES) && (access >= REPORTER || project.visibility != "private");
     t.push = user.is_some() && has(WRITE_SCOPES) && access >= DEVELOPER;
+    t.manage = t.push && access >= MAINTAINER;
     Ok(t)
 }
 
@@ -595,6 +611,33 @@ async fn session(app: &App, repo: i64, uuid: &str) -> Result<u64, RegError> {
         .await
         .map_err(|_| upload_unknown())?
         .len())
+}
+
+/// The upload sessions a request is writing to.
+static WRITERS: std::sync::Mutex<BTreeSet<String>> = std::sync::Mutex::new(BTreeSet::new());
+
+/// The one request that may change an upload session: the size, the digest and the file of a blob
+/// must come from the same bytes.
+struct Writer(String);
+
+impl Writer {
+    fn of(uuid: &str) -> Result<Writer, RegError> {
+        if WRITERS.lock().unwrap().insert(uuid.to_string()) {
+            Ok(Writer(uuid.to_string()))
+        } else {
+            Err(oci(
+                StatusCode::CONFLICT,
+                "BLOB_UPLOAD_INVALID",
+                "another request is writing to this upload",
+            ))
+        }
+    }
+}
+
+impl Drop for Writer {
+    fn drop(&mut self) {
+        WRITERS.lock().unwrap().remove(&self.0);
+    }
 }
 
 async fn cancel(app: &App, uuid: &str) {
@@ -666,8 +709,18 @@ async fn append(app: &App, project_id: i64, uuid: &str, body: Body) -> Result<u6
         .await?;
     let mut n = f.metadata().await?.len();
     let mut checked = n;
+    let mut first = true;
     let mut stream = body.into_data_stream();
     while let Some(chunk) = stream.next().await {
+        // An upload comes in as many requests as its client likes: each one that brings data is
+        // checked, not only every ROOM_STEP.
+        if std::mem::take(&mut first)
+            && let Err(e) = check_room(app, project_id).await
+        {
+            drop(f);
+            cancel(app, uuid).await;
+            return Err(e);
+        }
         let chunk = chunk.map_err(|e| {
             oci(
                 StatusCode::BAD_REQUEST,
@@ -718,13 +771,13 @@ async fn upload_finish(
             "only sha256 digests are supported",
         ));
     }
-    let size = append(app, t.project_id, uuid, body).await?;
+    append(app, t.project_id, uuid, body).await?;
     let tmp = uploads_dir(app).join(uuid);
     let path = tmp.clone();
-    let got = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+    let (got, size) = tokio::task::spawn_blocking(move || -> std::io::Result<(String, u64)> {
         let mut h = Sha256::new();
-        std::io::copy(&mut std::fs::File::open(path)?, &mut h)?;
-        Ok(format!("sha256:{}", hex::encode(h.finalize())))
+        let n = std::io::copy(&mut std::fs::File::open(path)?, &mut h)?;
+        Ok((format!("sha256:{}", hex::encode(h.finalize())), n))
     })
     .await
     .map_err(std::io::Error::other)??;
@@ -742,7 +795,7 @@ async fn upload_finish(
     let _lock = STORE.lock().await;
     // Same digest, same bytes: overwriting is harmless and repairs a missing file.
     tokio::fs::rename(&tmp, &dest).await?;
-    sqlx::query("INSERT INTO registry_blobs (digest, size, created_at) VALUES (?,?,?) ON CONFLICT(digest) DO UPDATE SET unreferenced_since = NULL")
+    sqlx::query("INSERT INTO registry_blobs (digest, size, created_at) VALUES (?,?,?) ON CONFLICT(digest) DO UPDATE SET size = excluded.size, unreferenced_since = NULL")
         .bind(digest)
         .bind(size as i64)
         .bind(db::now())
@@ -1914,6 +1967,99 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn one_request_at_a_time_writes_to_an_upload() {
+        let e = env().await;
+        let pid = project(&e, &e.alice, "private", false).await;
+        let name = path_of(&e, pid).await;
+        let t = token(&e.app, &e.alice, "[\"api\"]").await;
+        let uploads = format!("/v2/{name}/blobs/uploads/");
+        let r = req(&e.app, Some(&t), Method::POST, &uploads, b"", "").await;
+        let session = r.header("location").to_string();
+        let data = b"the bytes of a layer".to_vec();
+        // The closing request stays open while another one tries to write.
+        let go = std::sync::Arc::new(tokio::sync::Notify::new());
+        let (wait, bytes) = (go.clone(), data.clone());
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            wait.notified().await;
+            Ok::<_, std::io::Error>(bytes)
+        }));
+        let basic =
+            base64::Engine::encode(&base64::engine::general_purpose::STANDARD, format!("u:{t}"));
+        let put = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("{session}?digest={}", digest(&data)))
+            .header("authorization", format!("Basic {basic}"))
+            .body(body)
+            .unwrap();
+        let put = tokio::spawn(crate::server::router(e.app.clone()).oneshot(put));
+        while super::WRITERS.lock().unwrap().is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        for m in [Method::PATCH, Method::PUT, Method::DELETE] {
+            let r = req(&e.app, Some(&t), m, &session, b"other", "").await;
+            assert_eq!(r.status, StatusCode::CONFLICT);
+        }
+        go.notify_one();
+        assert_eq!(put.await.unwrap().unwrap().status(), StatusCode::CREATED);
+        let size: i64 = sqlx::query_scalar("SELECT size FROM registry_blobs")
+            .fetch_one(&e.app.db)
+            .await
+            .unwrap();
+        assert_eq!(size, data.len() as i64);
+        // A size recorded wrong by an older version is repaired by the next push.
+        sqlx::query("UPDATE registry_blobs SET size = 0")
+            .execute(&e.app.db)
+            .await
+            .unwrap();
+        let d = push_blob(&e.app, &t, &name, &data).await;
+        let blob = format!("/v2/{name}/blobs/{d}");
+        let r = req(&e.app, Some(&t), Method::GET, &blob, b"", "").await;
+        assert_eq!((r.body.len(), r.header("content-length")), (20, "20"));
+    }
+
+    #[tokio::test]
+    async fn deleting_images_needs_maintainer() {
+        let e = env().await;
+        let pid = project(&e, &e.alice, "private", false).await;
+        crate::api::tests::member(&e, &e.alice, pid, &e.bob, 30).await;
+        let name = path_of(&e, pid).await;
+        let (alice, bob) = (
+            token(&e.app, &e.alice, "[\"api\"]").await,
+            token(&e.app, &e.bob, "[\"api\"]").await,
+        );
+        push_blob(&e.app, &bob, &name, b"{}").await;
+        let m = image(b"{}", &[]);
+        put_manifest(&e.app, &bob, &name, "v1", &m).await;
+        for reference in ["v1".to_string(), digest(&m)] {
+            let uri = format!("/v2/{name}/manifests/{reference}");
+            let r = req(&e.app, Some(&bob), Method::DELETE, &uri, b"", "").await;
+            assert_eq!(r.status, StatusCode::FORBIDDEN);
+        }
+        // Its names carry the project's path, which does not change under them.
+        let one = format!("/api/v4/projects/{pid}");
+        let r = call(
+            &e.app,
+            &e.alice,
+            Method::PUT,
+            &one,
+            json!({"path": "moved"}),
+        )
+        .await;
+        assert_eq!(r.status, StatusCode::BAD_REQUEST);
+        let uri = format!("/v2/{name}/manifests/v1");
+        let r = req(&e.app, Some(&alice), Method::DELETE, &uri, b"", "").await;
+        assert_eq!(r.status, StatusCode::ACCEPTED);
+        ok(
+            &e.app,
+            &e.alice,
+            Method::PUT,
+            &one,
+            json!({"path": "moved"}),
+        )
+        .await;
+    }
+
+    #[tokio::test]
     async fn e6_5_size_limit_and_disabled() {
         let dir = std::env::temp_dir().join(format!("gitrs-reg-{}", crypto::random_alnum(12)));
         let instance = async |n: &str, extra: &str| {
@@ -1970,6 +2116,14 @@ mod tests {
             (r.status, r.code()),
             (StatusCode::PAYLOAD_TOO_LARGE, "DENIED".into())
         );
+        // Small requests are checked like large ones.
+        let (app, _, t) = instance("e", "[limits]\nmax_registry_project_size = 10\n").await;
+        let r = req(&app, Some(&t), Method::POST, uploads, b"", "").await;
+        let session = r.header("location").to_string();
+        for (data, status) in [(&b"123456789012"[..], 202), (b"3", 413)] {
+            let r = req(&app, Some(&t), Method::PATCH, &session, data, "").await;
+            assert_eq!(r.status, status);
+        }
         let (app, _, t) = instance("d", "").await;
         for _ in 0..=super::MAX_UPLOADS {
             let r = req(&app, Some(&t), Method::POST, uploads, b"", "").await;

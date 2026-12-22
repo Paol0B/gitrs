@@ -68,6 +68,17 @@ fn reference(from: &Project, to: &Project, iid: i64) -> String {
     }
 }
 
+/// `reference` for a note on an issue of `from`, whose readers may not see `to`.
+fn note_reference(from: &Project, to: &Project, iid: i64) -> String {
+    let seen =
+        to.visibility == "public" || (to.visibility == "internal" && from.visibility != "public");
+    if from.id == to.id || seen {
+        reference(from, to, iid)
+    } else {
+        "an issue in another project".into()
+    }
+}
+
 /// Link type as seen from `issue_id`.
 fn seen_from(l: &LinkRow, issue_id: i64) -> &'static str {
     match (l.link_type.as_str(), l.source_id == issue_id) {
@@ -134,7 +145,7 @@ pub async fn link(
         user.id,
         &format!(
             "marked this issue as {fwd} {}",
-            reference(sp, tp, target.iid)
+            note_reference(sp, tp, target.iid)
         ),
     )
     .await?;
@@ -146,7 +157,7 @@ pub async fn link(
         user.id,
         &format!(
             "marked this issue as {back} {}",
-            reference(tp, sp, source.iid)
+            note_reference(tp, sp, source.iid)
         ),
     )
     .await?;
@@ -173,7 +184,10 @@ pub async fn unlink(app: &App, ctx: &ProjectCtx, user: &User, link_id: i64) -> A
         "Issue",
         si.id,
         user.id,
-        &format!("removed the relation with {}", reference(&sp, &tp, ti.iid)),
+        &format!(
+            "removed the relation with {}",
+            note_reference(&sp, &tp, ti.iid)
+        ),
     )
     .await?;
     system_note(
@@ -182,7 +196,10 @@ pub async fn unlink(app: &App, ctx: &ProjectCtx, user: &User, link_id: i64) -> A
         "Issue",
         ti.id,
         user.id,
-        &format!("removed the relation with {}", reference(&tp, &sp, si.iid)),
+        &format!(
+            "removed the relation with {}",
+            note_reference(&tp, &sp, si.iid)
+        ),
     )
     .await?;
     Ok(())
@@ -317,6 +334,15 @@ async fn remove(
     let user = ctx.user()?.clone();
     let (me, l) = find(&app, &ctx, iid, link_id).await?;
     let v = link_json(&app, &auth, &l, me.id).await?;
+    let other = if l.source_id == me.id {
+        l.target_id
+    } else {
+        l.source_id
+    };
+    let (p, _) = issue_by_id(&app, other).await?;
+    perm::ctx_for(&app, &auth, p)
+        .await?
+        .require(crate::models::GUEST)?;
     unlink(&app, &ctx, &user, l.id).await?;
     Ok(Json(v))
 }

@@ -22,7 +22,7 @@ async fn status(e: &Env, u: &User, method: Method, uri: &str, body: Value) -> u1
 }
 
 /// A request with its own headers only (no `Auth` extension).
-async fn raw(
+pub(super) async fn raw(
     app: &AppState,
     method: Method,
     uri: &str,
@@ -81,7 +81,7 @@ async fn branch(e: &Env, u: &User, pid: i64, name: &str) {
 }
 
 /// A running job of `user`, with its token.
-async fn running_job(e: &Env, pid: i64, user: &User) -> (i64, String) {
+pub(super) async fn running_job(e: &Env, pid: i64, user: &User) -> (i64, String) {
     let t = crypto::new_token("glcbt-");
     let now = crate::db::now();
     let iid = count(
@@ -1361,7 +1361,7 @@ async fn lfs_objects_are_linked_only_for_readers() {
 
 // ---- Accounts ----
 
-mod opaque {
+pub(super) mod opaque {
     use opaque_ke::{
         ClientLogin, ClientLoginFinishParameters, ClientRegistration,
         ClientRegistrationFinishParameters, CredentialResponse, RegistrationResponse,
@@ -1419,7 +1419,7 @@ mod opaque {
     }
 }
 
-async fn set_password(e: &Env, u: &User, password: &str) {
+pub(super) async fn set_password(e: &Env, u: &User, password: &str) {
     sqlx::query(
         "INSERT OR REPLACE INTO opaque_records (user_id, record, created_at) VALUES (?, ?, '')",
     )
@@ -1431,7 +1431,7 @@ async fn set_password(e: &Env, u: &User, password: &str) {
 }
 
 /// The first step of a sign-in: (login id, finish message).
-async fn login_start(e: &Env, u: &User, password: &str) -> (Value, String) {
+pub(super) async fn login_start(e: &Env, u: &User, password: &str) -> (Value, String) {
     let (l, m) = opaque::start(password);
     let (s, _, v) = raw(
         &e.app,
@@ -1447,7 +1447,7 @@ async fn login_start(e: &Env, u: &User, password: &str) -> (Value, String) {
 }
 
 /// Cookie and CSRF headers of a new session of `u`.
-async fn session(e: &Env, u: &User, stage: &str) -> Vec<(&'static str, String)> {
+pub(super) async fn session(e: &Env, u: &User, stage: &str) -> Vec<(&'static str, String)> {
     let t = crate::auth::create_session(&e.app, u.id, stage, [127, 0, 0, 1].into(), None)
         .await
         .unwrap();

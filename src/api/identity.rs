@@ -130,10 +130,12 @@ async fn drop_rival_claims(app: &App, uid: i64) -> ApiResult<()> {
 pub async fn confirm_from_oidc(app: &App, uid: i64) -> ApiResult<()> {
     let n = sqlx::query(
         "UPDATE OR IGNORE user_emails SET confirmed_at = ?2 WHERE user_id = ?1 AND confirmed_at IS NULL \
-         AND email IN (SELECT email FROM oidc_identities WHERE user_id = ?1 AND email IS NOT NULL)",
+         AND email IN (SELECT email FROM oidc_identities WHERE user_id = ?1 AND email IS NOT NULL) \
+         AND lower(substr(email, -length(?3))) != ?3",
     )
     .bind(uid)
     .bind(db::now())
+    .bind(entities::noreply_suffix(app))
     .execute(&app.db)
     .await?;
     if n.rows_affected() > 0 {
@@ -148,6 +150,9 @@ async fn add_email(State(app): State<AppState>, auth: Auth, p: Params) -> ApiRes
     let email = p.req("email")?.trim().to_string();
     if !email.contains('@') || email.len() > 255 || email.chars().any(char::is_whitespace) {
         return Err(ApiError::validation("email", "is invalid"));
+    }
+    if entities::is_noreply(&app, &email) {
+        return Err(ApiError::validation("email", "is reserved"));
     }
     let confirmed = app.cfg.auto_confirm_emails.then(db::now);
     // Only a confirmed address is taken: anyone may claim one, whoever confirms it has it. Adding an
@@ -214,6 +219,7 @@ async fn admin_emails(
     auth: Auth,
     Path(id): Path<i64>,
 ) -> ApiResult<Json<Value>> {
+    crate::internal::session_only(&auth)?;
     auth.admin()?;
     Ok(Json(Value::Array(
         emails_of(&app, id).await?.iter().map(email_json).collect(),
@@ -223,10 +229,19 @@ async fn admin_emails(
 /// `POST /-/admin/users/:id/emails/:email_id/confirm`: an administrator vouches for the address.
 async fn admin_confirm(
     State(app): State<AppState>,
-    auth: Auth,
+    headers: axum::http::HeaderMap,
     Path((uid, eid)): Path<(i64, i64)>,
 ) -> ApiResult<Json<Value>> {
-    auth.admin()?;
+    crate::internal::admin_session(&app, &headers).await?;
+    let claimed: Option<String> =
+        sqlx::query_scalar("SELECT email FROM user_emails WHERE id = ? AND user_id = ?")
+            .bind(eid)
+            .bind(uid)
+            .fetch_optional(&app.db)
+            .await?;
+    if claimed.is_some_and(|e| entities::is_noreply(&app, &e)) {
+        return Err(ApiError::validation("email", "is reserved"));
+    }
     let n = sqlx::query("UPDATE user_emails SET confirmed_at = COALESCE(confirmed_at, ?) WHERE id = ? AND user_id = ?")
         .bind(db::now())
         .bind(eid)
@@ -260,6 +275,7 @@ pub async fn own_emails(app: &App, u: &User) -> ApiResult<Vec<String>> {
     .bind(u.id)
     .fetch_all(&app.db)
     .await?;
+    v.retain(|e| !entities::is_noreply(app, e));
     v.push(format!("{}@users.noreply.{}", u.username, app.cfg.host).to_lowercase());
     Ok(v)
 }
@@ -477,9 +493,26 @@ async fn add_gpg_key(State(app): State<AppState>, auth: Auth, p: Params) -> ApiR
     let info = crate::git::signature::gpg_key_info(&text)
         .ok_or_else(|| ApiError::validation("key", "is invalid"))?;
     let mut tx = app.db.begin().await?;
+    // A newer block of a stored key replaces it (new end date, subkey or revocation), but never
+    // takes a revocation back.
+    let stored: Option<String> =
+        sqlx::query_scalar("SELECT key FROM user_gpg_keys WHERE user_id = ? AND fingerprint = ?")
+            .bind(u.id)
+            .bind(&info.fingerprint)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if let Some(s) = &stored
+        && (s == text.trim()
+            || (crate::git::signature::gpg_key_info(s).is_some_and(|o| o.revoked) && !info.revoked))
+    {
+        return Err(ApiError::validation(
+            "fingerprint",
+            "has already been taken",
+        ));
+    }
     let id: Option<i64> = sqlx::query_scalar(
         "INSERT INTO user_gpg_keys (user_id, key, primary_keyid, fingerprint, emails, created_at) VALUES (?,?,?,?,?,?) \
-         ON CONFLICT DO NOTHING RETURNING id",
+         ON CONFLICT (fingerprint, user_id) DO UPDATE SET key = excluded.key, emails = excluded.emails RETURNING id",
     )
     .bind(u.id)
     .bind(text.trim())
@@ -490,6 +523,10 @@ async fn add_gpg_key(State(app): State<AppState>, auth: Auth, p: Params) -> ApiR
     .fetch_optional(&mut *tx)
     .await?;
     let id = id.ok_or_else(|| ApiError::validation("fingerprint", "has already been taken"))?;
+    sqlx::query("DELETE FROM gpg_key_ids WHERE gpg_key_id = ?")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     for (kid, sub) in std::iter::once((info.primary_keyid.clone(), false))
         .chain(info.subkeys.iter().map(|s| (s.clone(), true)))
     {
@@ -546,7 +583,7 @@ struct SigRow {
 /// `ORDER BY` for the keys (`k`) that could have made a signature: several users may have registered
 /// the same public key, so the one whose email the commit carries comes first. Binds ?1 (the
 /// committer's email) and ?2 (the noreply suffix).
-const OWNER_FIRST: &str = "(EXISTS (SELECT 1 FROM user_emails e WHERE e.user_id = k.user_id AND e.confirmed_at IS NOT NULL AND e.email = ?1) \
+const OWNER_FIRST: &str = "(EXISTS (SELECT 1 FROM user_emails e WHERE e.user_id = k.user_id AND e.confirmed_at IS NOT NULL AND e.email = ?1 AND substr(?1, -length(?2)) != ?2) \
     OR EXISTS (SELECT 1 FROM users u WHERE u.id = k.user_id AND lower(u.username) || ?2 = ?1)) DESC, k.id";
 
 /// The verification result of a commit (None: unsigned), cached in `commit_signatures`.
@@ -582,7 +619,7 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
         return Ok(None);
     };
     let now = db::now();
-    let noreply = format!("@users.noreply.{}", app.cfg.host.to_lowercase());
+    let noreply = entities::noreply_suffix(app);
     let mut row = SigRow {
         signature_type: parsed.kind().into(),
         verification_status: "unverified".into(),
@@ -651,12 +688,15 @@ async fn verify(app: &App, project_id: i64, sha: &str) -> ApiResult<Option<SigRo
                     row.gpg_key_id = Some(k.id);
                     row.key_id = Some(kid);
                     let (key, sig, payload) = (k.key.clone(), sig.clone(), parsed.payload.clone());
-                    let ok = tokio::task::spawn_blocking(move || {
+                    let end = tokio::task::spawn_blocking(move || {
                         crate::git::signature::verify_pgp(&key, &sig, &payload)
                     })
                     .await
-                    .unwrap_or(false);
-                    if ok {
+                    .unwrap_or(None);
+                    if let Some(end) = end {
+                        row.valid_until = end
+                            .and_then(|e| chrono::DateTime::from_timestamp(e, 0))
+                            .map(db::fmt_time);
                         let emails: Vec<String> =
                             serde_json::from_str(&k.emails).unwrap_or_default();
                         signer = crate::auth::user_by_id(app, k.user_id)

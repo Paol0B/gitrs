@@ -93,6 +93,9 @@ pub async fn security_headers(
 ) -> Response {
     let mut r = next.run(req).await;
     let h = r.headers_mut();
+    // Answers depend on who asks: no shared cache may keep one that does not say otherwise.
+    h.entry(header::CACHE_CONTROL)
+        .or_insert(HeaderValue::from_static("private, no-cache"));
     h.entry("x-content-type-options")
         .or_insert(HeaderValue::from_static("nosniff"));
     h.entry("x-frame-options")

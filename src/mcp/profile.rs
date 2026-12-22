@@ -75,11 +75,14 @@ async fn tools(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<Value>
     )))
 }
 
-async fn token_json(app: &App, t: &TokenRow) -> ApiResult<Value> {
-    let projects: Vec<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT p.id, n.full_path, p.path, p.visibility FROM mcp_token_projects tp JOIN projects p ON p.id = tp.project_id \
-         JOIN namespaces n ON n.id = p.namespace_id WHERE tp.token_id = ? ORDER BY n.full_path, p.path",
-    )
+async fn token_json(app: &App, u: &User, t: &TokenRow) -> ApiResult<Value> {
+    // A project the user no longer sees stays in the list, by id only.
+    let projects: Vec<(i64, Option<String>, Option<String>)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "SELECT tp.project_id, n.full_path || '/' || p.path AS shown_path, p.visibility FROM mcp_token_projects tp \
+         LEFT JOIN projects p ON p.id = tp.project_id AND {} \
+         LEFT JOIN namespaces n ON n.id = p.namespace_id WHERE tp.token_id = ? ORDER BY shown_path IS NULL, shown_path, tp.project_id",
+        crate::perm::visibility_filter(Some(u))
+    )))
     .bind(t.id)
     .fetch_all(&app.db)
     .await?;
@@ -92,7 +95,7 @@ async fn token_json(app: &App, t: &TokenRow) -> ApiResult<Value> {
     Ok(json!({
         "id": t.id, "name": t.name, "level": Level::from_i64(t.level).map(Level::name), "toolsets": t.toolsets(),
         "all_projects": t.all_projects,
-        "projects": projects.iter().map(|p| json!({"id": p.0, "path": format!("{}/{}", p.1, p.2), "visibility": p.3})).collect::<Vec<_>>(),
+        "projects": projects.iter().map(|p| json!({"id": p.0, "path": p.1, "visibility": p.2})).collect::<Vec<_>>(),
         "branch_patterns": t.patterns(), "state": t.state(), "paused": t.paused, "revoked": t.revoked,
         "expires_at": t.expires_at, "created_at": t.created_at, "last_used_at": t.last_used_at,
         "last_client": t.last_client, "calls_24h": calls, "throttled_count": t.throttled_count,
@@ -121,7 +124,7 @@ async fn list(State(app): State<AppState>, auth: Auth) -> ApiResult<Json<Value>>
     .await?;
     let mut out = vec![];
     for r in &rows {
-        out.push(token_json(&app, r).await?);
+        out.push(token_json(&app, &u, r).await?);
     }
     Ok(Json(json!(out)))
 }
@@ -295,7 +298,7 @@ async fn create(
     }
     tx.commit().await?;
     let row = load(&app, &u, id).await?;
-    let mut v = token_json(&app, &row).await?;
+    let mut v = token_json(&app, &u, &row).await?;
     v["token"] = json!(secret);
     Ok((StatusCode::CREATED, Json(v)).into_response())
 }
@@ -349,7 +352,7 @@ async fn update(
     set_projects(&mut tx, id, if all { &[] } else { &projects }).await?;
     tx.commit().await?;
     let row = load(&app, &u, id).await?;
-    Ok(Json(token_json(&app, &row).await?))
+    Ok(Json(token_json(&app, &u, &row).await?))
 }
 
 async fn revoke(
@@ -455,9 +458,10 @@ async fn calls(State(app): State<AppState>, auth: Auth, p: Params) -> ApiResult<
     let limit = p.i64("limit")?.unwrap_or(50).clamp(1, 100);
     let q = format!(
         "SELECT c.id, c.token_id, t.name AS token_name, c.project_id, \
-         (SELECT n.full_path || '/' || pr.path FROM projects pr JOIN namespaces n ON n.id = pr.namespace_id WHERE pr.id = c.project_id) AS project_path, \
+         (SELECT n.full_path || '/' || p.path FROM projects p JOIN namespaces n ON n.id = p.namespace_id WHERE p.id = c.project_id AND {}) AS project_path, \
          c.tool, c.level, c.args, c.outcome, c.error_code, c.result, c.duration_ms, c.response_bytes, c.client, c.ip, c.created_at \
          FROM mcp_calls c JOIN mcp_tokens t ON t.id = c.token_id WHERE {} ORDER BY c.id DESC LIMIT ?",
+        crate::perm::visibility_filter(Some(&u)),
         sql.join(" AND ")
     );
     let mut query = sqlx::query_as::<_, CallRow>(sqlx::AssertSqlSafe(q));

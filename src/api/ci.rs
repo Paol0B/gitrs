@@ -329,10 +329,25 @@ async fn remove(
         let _ = tokio::fs::remove_file(pipeline::artifact_path(&app, j.project_id, j.id)).await;
         let _ = tokio::fs::remove_file(pipeline::junit_path(&app, j.project_id, j.id)).await;
     }
-    sqlx::query("DELETE FROM pipelines WHERE id = ?")
-        .bind(pl.id)
-        .execute(&app.db)
-        .await?;
+    // Trigger jobs that wait for this pipeline would wait forever.
+    let waiting: Vec<JobRow> = sqlx::query_as(
+        "SELECT * FROM jobs WHERE downstream_pipeline_id = ? AND pipeline_id IS ? AND status = 'running'",
+    )
+    .bind(pl.id)
+    .bind(pl.parent_pipeline_id)
+    .fetch_all(&app.db)
+    .await?;
+    let mut tx = app.db.begin().await?;
+    for sql in [
+        "UPDATE jobs SET downstream_pipeline_id = NULL WHERE downstream_pipeline_id = ?",
+        "DELETE FROM pipelines WHERE id = ?",
+    ] {
+        sqlx::query(sql).bind(pl.id).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
+    for j in &waiting {
+        pipeline::finish_job(&app, j, "canceled", None, None).await?;
+    }
     Ok(no_content())
 }
 
@@ -371,6 +386,7 @@ async fn cancel(
     let c = perm::project_ctx(&app, &auth, &id).await?;
     c.require(DEVELOPER)?;
     let pl = load_pipeline(&app, &c, pid).await?;
+    require_run(&app, &c, pl.id).await?;
     pipeline::cancel_pipeline(&app, pl.id).await?;
     let pl = load_pipeline(&app, &c, pid).await?;
     Ok(created(
@@ -560,6 +576,7 @@ async fn cancel_job(
     let c = perm::project_ctx(&app, &auth, &id).await?;
     c.require(DEVELOPER)?;
     let j = load_job(&app, &c, jid).await?;
+    require_run(&app, &c, j.pipeline_id).await?;
     pipeline::cancel_job(&app, &j).await?;
     let j = load_job(&app, &c, jid).await?;
     Ok(created(pipeline::job_json(&app, &c, &j, None, true).await?))

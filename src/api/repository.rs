@@ -69,6 +69,7 @@ pub fn router() -> Router<AppState> {
 /// `git check-ref-format`-like validation for branch and tag names.
 pub fn valid_ref_name(n: &str) -> bool {
     !n.is_empty()
+        && !n.starts_with("refs/")
         && n.len() <= 255
         && n != "HEAD"
         && !n.starts_with(['-', '/', '.'])

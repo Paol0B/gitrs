@@ -288,6 +288,9 @@ async fn latest_file(
         .ok_or_else(|| ApiError::not_found("Package file"))
 }
 
+/// The metadata of one version: anyone who sees the project may ask for that of every version.
+const MAX_MANIFEST: usize = 1 << 20;
+
 /// Stores a received file: the package row (a version that exists is a 409, except generic
 /// packages, which get one more file), the file row, the file itself. Returns (package, file) ids.
 #[allow(clippy::too_many_arguments)]
@@ -342,6 +345,9 @@ async fn save(
     .bind(&now)
     .fetch_one(&mut *tx)
     .await?;
+    if kind == "npm" {
+        npm::check_owner(&mut *tx, &ctx.project, name).await?;
+    }
     let dest = file_path(app, ctx.id(), file_id);
     tokio::fs::create_dir_all(dest.parent().expect("parent")).await?;
     tokio::fs::rename(&up.tmp, &dest).await?;

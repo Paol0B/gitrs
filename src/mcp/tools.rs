@@ -1000,6 +1000,16 @@ fn check_obj(prefix: &str, ps: &[P], o: &Map<String, Value>) -> Result<(), ToolE
         match o.get(p.name) {
             None if p.req => return Err(inv(&f, format!("Missing required argument {f}"))),
             None => {}
+            // The v4 API reads a blank string as "not given": it must not stand for a user, a branch
+            // or the commit to compare with. The value of a variable may be empty.
+            Some(Value::String(s))
+                if s.trim().is_empty()
+                    && matches!(p.ty, Ty::Str)
+                    && (p.req || p.name == "last_commit_id")
+                    && p.name != "value" =>
+            {
+                return Err(inv(&f, format!("{f} must not be blank")));
+            }
             Some(v) => check(&f, p.ty, v)?,
         }
     }
@@ -1326,11 +1336,14 @@ impl Call {
         };
         let mut req = b.body(body).map_err(internal)?;
         req.extensions_mut().insert(self.auth.clone());
-        crate::api::router()
-            .with_state(self.app.clone())
-            .oneshot(req)
-            .await
-            .map_err(internal)
+        super::within(
+            self.token.projects.clone(),
+            crate::api::router()
+                .with_state(self.app.clone())
+                .oneshot(req),
+        )
+        .await
+        .map_err(internal)
     }
 
     async fn v4(
@@ -1451,7 +1464,13 @@ impl Call {
             .get("/api/v4/users", &[("username", username.to_string())])
             .await?;
         v.as_array()
-            .and_then(|a| a.first())
+            .and_then(|a| {
+                a.iter().find(|u| {
+                    u["username"]
+                        .as_str()
+                        .is_some_and(|n| n.eq_ignore_ascii_case(username))
+                })
+            })
             .and_then(|u| u["id"].as_i64())
             .ok_or_else(|| inv(field, format!("No user named `{username}`")))
     }
@@ -1916,8 +1935,9 @@ async fn whoami(c: Arc<Call>) -> R {
         Some(ids) => {
             let mut out = vec![];
             for id in ids.iter() {
-                if let Ok(Some(p)) = crate::perm::find_project(&c.app, &id.to_string()).await {
-                    out.push(json!(p.full_path()));
+                // Not those the user no longer sees.
+                if let Ok(x) = crate::perm::project_ctx(&c.app, &c.auth, &id.to_string()).await {
+                    out.push(json!(x.project.full_path()));
                 }
             }
             json!(out)

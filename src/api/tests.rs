@@ -1410,6 +1410,7 @@ async fn e1_13_snooze_marked_and_build_failed() {
         finished_at: None,
         committed_at: None,
         parent_pipeline_id: None,
+        mcp_projects: None,
     };
     crate::api::mrs::pipeline_failed(&e.app, &pl).await.unwrap();
     let (_, _, v) = todos(&e, &e.alice).await;
@@ -1615,14 +1616,10 @@ async fn e2_1_only_confirmed_emails_attribute_commits() {
         "unconfirmed email must not attribute"
     );
     let root = admin(&e, &e.carol).await;
-    ok(
-        &e.app,
-        &root,
-        Method::POST,
-        &format!("/-/admin/users/{}/emails/{}/confirm", e.alice.id, em["id"]),
-        Value::Null,
-    )
-    .await;
+    let uri = format!("/-/admin/users/{}/emails/{}/confirm", e.alice.id, em["id"]);
+    let h = super::security_tests::session(&e, &root, "full").await;
+    let r = super::security_tests::raw(&e.app, Method::POST, &uri, &h, Value::Null).await;
+    assert_eq!(r.0, 200, "{}", r.2);
     assert_eq!(
         commit("alice@work.example").await["author"]["username"],
         "alice"

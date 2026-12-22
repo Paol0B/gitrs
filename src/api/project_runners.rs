@@ -78,37 +78,50 @@ async fn enable(
     let rid = p
         .i64("runner_id")?
         .ok_or_else(|| ApiError::param("runner_id is missing"))?;
-    let kind: Option<String> = sqlx::query_scalar("SELECT runner_type FROM runners WHERE id = ?")
-        .bind(rid)
-        .fetch_optional(&app.db)
-        .await?;
-    if kind.as_deref() != Some("project_type") {
-        return Err(ApiError::not_found("Runner"));
-    }
-    let served: Vec<i64> =
-        sqlx::query_scalar("SELECT project_id FROM runner_projects WHERE runner_id = ?")
+    let found: Option<(String, bool, Option<i64>)> =
+        sqlx::query_as("SELECT runner_type, locked, created_by_id FROM runners WHERE id = ?")
             .bind(rid)
-            .fetch_all(&app.db)
+            .fetch_optional(&app.db)
             .await?;
+    let Some((_, locked, holder)) = found.filter(|(k, _, _)| k == "project_type") else {
+        return Err(ApiError::not_found("Runner"));
+    };
+    let served: Vec<i64> = sqlx::query_scalar(
+        "SELECT project_id FROM runner_projects WHERE runner_id = ? ORDER BY created_at, rowid",
+    )
+    .bind(rid)
+    .fetch_all(&app.db)
+    .await?;
     let mut allowed = auth.user.as_ref().is_some_and(|u| u.is_admin);
+    if locked && !allowed && !served.contains(&ctx.id()) {
+        return Err(ApiError::forbidden_msg(
+            "The runner is locked to its projects",
+        ));
+    }
+    // The project through which the caller has the runner; best one where its holder has a role too.
+    let mut via = None;
     for pid in served {
         if let Ok(c) = perm::project_ctx(&app, &auth, &pid.to_string()).await
             && c.access >= MAINTAINER
         {
             allowed = true;
+            if crate::ci::runner::maintains(&app, holder, pid).await? {
+                via = via.or(Some(pid));
+            }
         }
     }
     if !allowed {
         return Err(ApiError::forbidden());
     }
     sqlx::query(
-        "INSERT INTO runner_projects (runner_id, project_id, created_at, created_by_id) VALUES (?,?,?,?) \
-         ON CONFLICT (runner_id, project_id) DO UPDATE SET created_by_id = excluded.created_by_id",
+        "INSERT INTO runner_projects (runner_id, project_id, created_at, created_by_id, via_project_id) VALUES (?,?,?,?,?) \
+         ON CONFLICT (runner_id, project_id) DO UPDATE SET created_by_id = excluded.created_by_id, via_project_id = excluded.via_project_id",
     )
     .bind(rid)
     .bind(ctx.id())
     .bind(db::now())
     .bind(ctx.user()?.id)
+    .bind(via)
     .execute(&app.db)
     .await?;
     Ok(super::created(row(&app, rid).await?))
