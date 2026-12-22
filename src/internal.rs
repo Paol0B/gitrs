@@ -73,7 +73,7 @@ pub fn router() -> Router<AppState> {
 }
 
 /// GET endpoints accept the session cookie without CSRF (via the normal Auth extractor).
-fn session_only(auth: &Auth) -> ApiResult<&User> {
+pub(crate) fn session_only(auth: &Auth) -> ApiResult<&User> {
     match auth.via {
         crate::auth::Via::Session => auth.user(),
         _ => Err(ApiError::forbidden_msg(
@@ -651,7 +651,7 @@ async fn admin_users(State(app): State<AppState>, auth: Auth, p: Params) -> ApiR
 }
 
 /// Administration needs a recent sign-in too: a reset link replaces anyone's credentials.
-async fn admin_session(app: &App, headers: &HeaderMap) -> ApiResult<User> {
+pub(crate) async fn admin_session(app: &App, headers: &HeaderMap) -> ApiResult<User> {
     let (_, u) = sudo_user(app, headers).await?;
     if !u.is_admin {
         return Err(ApiError::forbidden());
@@ -785,13 +785,20 @@ async fn admin_delete_user(
         .execute(&app.db)
         .await?;
     crate::ci::pipeline::cancel_user_jobs(&app, id).await?;
-    let res = sqlx::query("DELETE FROM users WHERE id = ?")
-        .bind(id)
-        .execute(&app.db)
+    let mut tx = app.db.begin().await?;
+    let name: Option<String> =
+        sqlx::query_scalar("DELETE FROM users WHERE id = ? RETURNING username")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    let name = name.ok_or_else(|| ApiError::not_found("User"))?;
+    // Web commits name their author by username: a stranger who signs up must not inherit them.
+    sqlx::query("INSERT OR IGNORE INTO deleted_usernames (username, deleted_at) VALUES (?,?)")
+        .bind(name)
+        .bind(db::now())
+        .execute(&mut *tx)
         .await?;
-    if res.rows_affected() == 0 {
-        return Err(ApiError::not_found("User"));
-    }
+    tx.commit().await?;
     crate::api::identity::drop_signature_cache(&app).await?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
@@ -967,7 +974,7 @@ async fn test_hook(
     crate::queue::enqueue(
         &app,
         "webhook",
-        json!({"hook_id": hook_id, "event": event, "body": body}),
+        json!({"hook_id": hook_id, "project_id": ctx.id(), "event": event, "body": body}),
         0,
     )
     .await?;

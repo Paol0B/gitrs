@@ -217,7 +217,16 @@ export default {
       const body = { should_remove_source_branch: this.removeSource, squash: this.project.squash_option === 'never' ? false : this.squash };
       if (this.editMessage && this.project.merge_method !== 'ff') body.merge_commit_message = this.message;
       if (auto) body.auto_merge = true;
-      await this.act(() => api.put(`${this.base}/merge`, body), 'merging');
+      // Only what this page shows: the server refuses if the source branch moved since.
+      if (this.mr.sha) body.sha = this.mr.sha;
+      await this.act(async () => {
+        try {
+          await api.put(`${this.base}/merge`, body);
+        } catch (e) {
+          if (!e.message.includes('SHA does not match')) throw e;
+          throw new Error('The source branch has new commits. Reload the page and review them before merging.');
+        }
+      }, 'merging');
     },
     cancelAutoMerge() {
       return this.act(() => api.post(`${this.base}/cancel_merge_when_pipeline_succeeds`), 'merging');

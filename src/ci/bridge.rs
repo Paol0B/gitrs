@@ -6,7 +6,7 @@
 use serde_json::{Value, json};
 
 use super::pipeline::{self, CreateError, JobRow};
-use crate::auth::{Auth, Via};
+use crate::auth::Auth;
 use crate::db;
 use crate::error::{ApiError, ApiResult};
 use crate::state::App;
@@ -111,13 +111,7 @@ async fn forwarded(app: &App, j: &JobRow, def: &Value) -> ApiResult<Vec<(String,
         }
     }
     if fwd["pipeline_variables"].as_bool().unwrap_or(false) {
-        let rows: Vec<(String, String, String)> = sqlx::query_as(
-            "SELECT key, value, variable_type FROM pipeline_variables WHERE pipeline_id = ?",
-        )
-        .bind(j.pipeline_id)
-        .fetch_all(&app.db)
-        .await?;
-        for (k, v, t) in rows {
+        for (k, v, t) in pipeline::variables(app, j.pipeline_id).await? {
             put(&k, &v, &t);
         }
     }
@@ -135,7 +129,7 @@ async fn run(app: &App, job_id: i64) -> ApiResult<()> {
     let Some(j) = pipeline::job(app, job_id).await? else {
         return Ok(());
     };
-    if j.status != "running" || j.downstream_pipeline_id.is_some() {
+    if j.status != "running" || j.downstream_pipeline_id.is_some() || !is_bridge(&j.def()) {
         return Ok(());
     }
     let def = j.def();
@@ -198,7 +192,10 @@ async fn run(app: &App, job_id: i64) -> ApiResult<()> {
         let path = trig["project"].as_str().unwrap_or_default();
         let auth = Auth {
             user: Some(user.clone()),
-            via: Via::Session,
+            via: crate::mcp::via(crate::mcp::narrow(
+                crate::mcp::perimeter(),
+                crate::mcp::stored_perimeter(up.mcp_projects.as_deref()),
+            )),
         };
         let Ok(ctx) = crate::perm::project_ctx(app, &auth, path).await else {
             return fail(
@@ -298,9 +295,10 @@ async fn downstream_done(app: &App, pipeline_id: i64) -> ApiResult<()> {
         return Ok(());
     }
     let bridges: Vec<JobRow> = sqlx::query_as(
-        "SELECT * FROM jobs WHERE downstream_pipeline_id = ? AND status = 'running'",
+        "SELECT * FROM jobs WHERE downstream_pipeline_id = ? AND pipeline_id = ? AND status = 'running'",
     )
     .bind(pipeline_id)
+    .bind(down.parent_pipeline_id)
     .fetch_all(&app.db)
     .await?;
     for b in bridges {

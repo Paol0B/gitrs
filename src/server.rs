@@ -17,6 +17,7 @@ pub(crate) async fn open_app(cfg: Config) -> Result<AppState, String> {
     }
     let key = crate::crypto::MasterKey::load_or_create(&cfg.data_dir.join("master.key"))?;
     let db = crate::db::open(&cfg.data_dir.join("gitrs.db")).await?;
+    crate::ci::pipeline::encrypt_variables(&db, &key).await?;
     let opaque = crate::auth::opaque::OpaqueServer::load(&db, &key).await?;
     let webauthn = crate::auth::webauthn::build(&cfg)?;
     let http = reqwest::Client::builder()

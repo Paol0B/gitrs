@@ -40,8 +40,8 @@
         <span class="gl-inline-flex gl-gap-1">
           <gl-button size="small" icon="play" :aria-label="`Run ${item.description || 'schedule'} now`" title="Run pipeline schedule" @click="play(item)" />
           <gl-button v-if="level >= 40 && !isOwner(item)" size="small" @click="takeOwnership(item)">Take ownership</gl-button>
-          <template v-if="canEdit(item)">
-            <gl-button size="small" icon="pencil" :aria-label="`Edit ${item.description || 'schedule'}`" title="Edit" :to="url(`/-/pipeline_schedules/${item.id}/edit`)" />
+          <template v-if="canDelete(item)">
+            <gl-button v-if="isOwner(item)" size="small" icon="pencil" :aria-label="`Edit ${item.description || 'schedule'}`" title="Edit" :to="url(`/-/pipeline_schedules/${item.id}/edit`)" />
             <gl-button size="small" icon="remove" variant="danger" category="secondary" :aria-label="`Delete ${item.description || 'schedule'}`" title="Delete" @click="remove(item)" />
           </template>
         </span>
@@ -64,7 +64,8 @@ import UserLink from '../../components/UserLink.vue';
 import { session } from '../../session';
 import { accessLevel, ACCESS, projectApi, projectUrl, refUrl } from '../../utils';
 
-// Pipeline schedules (Developer+). Only the owner or a Maintainer may edit a schedule.
+// Pipeline schedules (Developer+). Only the owner edits a schedule; a Maintainer may delete it or
+// take it over.
 export default {
   name: 'ProjectPipelineSchedules',
   components: { EmptyState, GlAlert, GlBadge, GlButton, GlIcon, GlLoadingIcon, GlTable, PageHeader, Pager, StatusBadge, TimeAgo, UserLink },
@@ -99,7 +100,7 @@ export default {
     isOwner(s) {
       return Boolean(session.user && s.owner && s.owner.id === session.user.id);
     },
-    canEdit(s) {
+    canDelete(s) {
       return this.level >= ACCESS.MAINTAINER || this.isOwner(s);
     },
     async load() {

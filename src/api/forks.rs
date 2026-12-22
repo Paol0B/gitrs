@@ -117,6 +117,27 @@ pub async fn fork_job(app: &App, payload: &Value) -> Result<(), String> {
             .map(|_| ())
             .map_err(|e| e.to_string())
     };
+    // The origin is read for whoever asked for the fork, with the access they have now.
+    let e = |e: ApiError| format!("{:?}", e.body);
+    let fork = crate::events::load_project(app, pid).await.map_err(e)?;
+    let user = match fork.and_then(|f| f.created_by_id) {
+        Some(u) => crate::auth::user_by_id(app, u).await.map_err(e)?,
+        None => None,
+    };
+    let readable: bool = match user.filter(|u| u.active()) {
+        Some(u) => sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXISTS (SELECT 1 FROM projects p WHERE p.id = ? AND {})",
+            perm::code_filter(Some(&u))
+        )))
+        .bind(sid)
+        .fetch_one(&app.db)
+        .await
+        .map_err(|e| e.to_string())?,
+        None => false,
+    };
+    if !readable {
+        return set("failed", Some("The origin is no longer accessible".into())).await;
+    }
     set("started", None).await?;
     let src = app.cfg.repo_path(sid).display().to_string();
     let res = cmd::run(

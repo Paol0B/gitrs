@@ -1099,3 +1099,122 @@ async fn an_npm_name_belongs_to_the_project_that_published_it() {
     .await;
     assert_eq!(r.status, 400);
 }
+
+/// A request body that ends once `go` is notified.
+fn held(data: Vec<u8>, go: std::sync::Arc<tokio::sync::Notify>) -> Body {
+    let half = data.len() / 2;
+    let (a, b) = (data[..half].to_vec(), data[half..].to_vec());
+    Body::from_stream(futures_util::stream::unfold(
+        (Some(a), Some(b), go),
+        |(a, b, go)| async move {
+            if let Some(a) = a {
+                return Some((Ok::<_, std::io::Error>(a), (None, b, go)));
+            }
+            let b = b?;
+            go.notified().await;
+            Some((Ok(b), (None, None, go)))
+        },
+    ))
+}
+
+#[tokio::test]
+async fn an_npm_name_is_claimed_when_the_package_is_stored() {
+    let e = env().await;
+    let first = project(&e, &e.alice, "public", false).await;
+    let other = project(&e, &e.alice, "public", false).await;
+    let t = pat(&e, &e.alice, r#"["api"]"#).await;
+    let uri = |pid: i64| format!("/api/v4/projects/{pid}/packages/npm/@alice%2flib");
+    let go = std::sync::Arc::new(tokio::sync::Notify::new());
+    let early = Request::builder()
+        .method(Method::PUT)
+        .uri(uri(other))
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {t}"))
+        .body(held(npm_body("@alice/lib", "9.9.9", b"other"), go.clone()))
+        .unwrap();
+    let early = tokio::spawn(crate::server::router(e.app.clone()).oneshot(early));
+    // It is past its first checks once its temporary file is there.
+    let tmp = e.app.cfg.data_dir.join("packages/tmp");
+    while std::fs::read_dir(&tmp).map_or(0, |d| d.count()) == 0 {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let auth = Some(("authorization", format!("Bearer {t}")));
+    let body = npm_body("@alice/lib", "1.0.0", b"first");
+    let (s, _, _) = raw(&e, Method::PUT, &uri(first), auth, "application/json", body).await;
+    assert_eq!(s, StatusCode::OK);
+    go.notify_one();
+    assert_eq!(early.await.unwrap().unwrap().status(), StatusCode::CONFLICT);
+    let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM packages")
+        .fetch_one(&e.app.db)
+        .await
+        .unwrap();
+    assert_eq!(left, 1);
+}
+
+#[tokio::test]
+async fn a_group_keeps_its_path_while_packages_carry_it() {
+    let e = env().await;
+    let b = json!({"name": "team", "path": "team"});
+    let g = ok(&e.app, &e.alice, Method::POST, "/api/v4/groups", b).await;
+    let b = json!({"name": "p", "namespace_id": g["id"]});
+    let p = ok(&e.app, &e.alice, Method::POST, "/api/v4/projects", b).await;
+    let t = pat(&e, &e.alice, r#"["api"]"#).await;
+    let uri = format!("/api/v4/projects/{}/packages/npm/@team%2flib", p["id"]);
+    let auth = Some(("authorization", format!("Bearer {t}")));
+    let body = npm_body("@team/lib", "1.0.0", b"x");
+    let (s, _, _) = raw(&e, Method::PUT, &uri, auth, "application/json", body).await;
+    assert_eq!(s, StatusCode::OK);
+    let one = format!("/api/v4/groups/{}", g["id"]);
+    let rename = async |path: &str| {
+        let b = json!({"path": path, "name": "new name"});
+        call(&e.app, &e.alice, Method::PUT, &one, b).await.status
+    };
+    assert_eq!(rename("crew").await, StatusCode::BAD_REQUEST);
+    assert_eq!(rename("team").await, StatusCode::OK, "the name only");
+    sqlx::query("DELETE FROM packages")
+        .execute(&e.app.db)
+        .await
+        .unwrap();
+    assert_eq!(rename("crew").await, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn the_manifest_of_one_version_is_limited() {
+    let e = env().await;
+    let pid = project(&e, &e.alice, "public", false).await;
+    let t = pat(&e, &e.alice, r#"["api"]"#).await;
+    let uri = format!("/api/v4/projects/{pid}/packages/npm/lib");
+    let put = async |version: &str, extra: Value| {
+        let mut b: Value = serde_json::from_slice(&npm_body("lib", version, b"x")).unwrap();
+        b["versions"][version]["extra"] = extra;
+        let auth = Some(("authorization", format!("Bearer {t}")));
+        raw(
+            &e,
+            Method::PUT,
+            &uri,
+            auth,
+            "application/json",
+            b.to_string().into_bytes(),
+        )
+        .await
+        .0
+    };
+    let zeros = json!(vec![0; 600_000]);
+    assert_eq!(put("1.0.0", zeros).await, StatusCode::PAYLOAD_TOO_LARGE);
+    for v in ["1.0.0", "1.1.0", "1.2.0"] {
+        assert_eq!(put(v, json!({"a": [1, "\"b\\"]})).await, StatusCode::OK);
+    }
+    let (s, h, b) = raw(&e, Method::GET, &uri, None, "", vec![]).await;
+    assert_eq!(
+        (s, &h["content-type"]),
+        (StatusCode::OK, &"application/json".parse().unwrap())
+    );
+    let v: Value = serde_json::from_slice(&b).unwrap();
+    assert_eq!(v["versions"].as_object().unwrap().len(), 3);
+    let one = &v["versions"]["1.1.0"];
+    assert_eq!(one["extra"], json!({"a": [1, "\"b\\"]}));
+    let url =
+        format!("https://git.example.test/api/v4/projects/{pid}/packages/npm/lib/-/lib-1.1.0.tgz");
+    assert_eq!(one["dist"]["tarball"], url);
+    assert!(one["dist"]["integrity"].is_string());
+}

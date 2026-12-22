@@ -31,7 +31,7 @@
         <span v-if="note.updated_at && note.updated_at !== note.created_at" class="gl-text-sm gl-text-subtle">(edited)</span>
         <div class="gl-grow"></div>
         <span v-if="apiBase && !editing" class="gl-flex gl-shrink-0">
-          <gl-button v-if="mine" icon="pencil" size="small" category="tertiary" aria-label="Edit comment" title="Edit" @click="startEdit" />
+          <gl-button v-if="canEdit" icon="pencil" size="small" category="tertiary" aria-label="Edit comment" title="Edit" @click="startEdit" />
           <gl-button v-if="mine || canDelete" icon="remove" size="small" category="tertiary" aria-label="Delete comment" title="Delete" @click="remove" />
         </span>
       </div>
@@ -94,6 +94,10 @@ export default {
   computed: {
     mine() {
       return Boolean(session.user && this.note.author && session.user.id === this.note.author.id);
+    },
+    // Not on a locked discussion, unless the user may still comment there.
+    canEdit() {
+      return this.mine && (!this.issuable || this.issuable.canAward);
     },
     canDelete() {
       return accessLevel(this.project) >= ACCESS.MAINTAINER;

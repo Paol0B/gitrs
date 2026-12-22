@@ -464,12 +464,18 @@ async fn add_note(
             "internal notes are not supported by gitrs",
         ));
     }
-    if p.has("merge_request_diff_head_sha") {
-        // accepted and ignored by GitLab for non-quick-action notes; nothing to do
-    }
     let (body, cmds) = quick_split(app, &ctx, kind, nid, &p.req("body")?).await?;
     if !cmds.is_empty() && body.trim().is_empty() {
-        let (changes, summary) = super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        let (changes, summary) = super::quick::apply(
+            app,
+            auth,
+            &ctx,
+            kind,
+            iid,
+            &cmds,
+            p.str("merge_request_diff_head_sha").as_deref(),
+        )
+        .await?;
         return Ok(commands_only(changes, summary));
     }
     let note_id = insert_note(
@@ -489,9 +495,17 @@ async fn add_note(
     let n = load_note(app, nid, kind, note_id).await?;
     let mut v = note_json(app, &n, iid).await?;
     if !cmds.is_empty() {
-        v["commands_changes"] = super::quick::apply(app, auth, &ctx, kind, iid, &cmds)
-            .await?
-            .0;
+        v["commands_changes"] = super::quick::apply(
+            app,
+            auth,
+            &ctx,
+            kind,
+            iid,
+            &cmds,
+            p.str("merge_request_diff_head_sha").as_deref(),
+        )
+        .await?
+        .0;
     }
     Ok(created(v))
 }
@@ -524,6 +538,9 @@ async fn edit_note(
     let n = load_note(app, nid, kind, note_id).await?;
     if n.system || n.author_id != user.id {
         return Err(ApiError::forbidden());
+    }
+    if p.has("body") && locked(app, kind, nid).await? && !ctx.is_reporter() {
+        return Err(ApiError::forbidden_msg("This discussion is locked"));
     }
     if let Some(body) = p.str("body") {
         if body.trim().is_empty() {
@@ -833,7 +850,16 @@ async fn new_discussion(
     }
     let (body, cmds) = quick_split(app, &ctx, kind, nid, &p.req("body")?).await?;
     if !cmds.is_empty() && body.trim().is_empty() {
-        let (changes, summary) = super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        let (changes, summary) = super::quick::apply(
+            app,
+            auth,
+            &ctx,
+            kind,
+            iid,
+            &cmds,
+            p.str("merge_request_diff_head_sha").as_deref(),
+        )
+        .await?;
         return Ok(commands_only(changes, summary));
     }
     if p.has("commit_id") {
@@ -873,7 +899,16 @@ async fn new_discussion(
     .await?;
     after_comment(app, &ctx, kind, nid, note_id, &user, &body).await?;
     if !cmds.is_empty() {
-        super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        super::quick::apply(
+            app,
+            auth,
+            &ctx,
+            kind,
+            iid,
+            &cmds,
+            p.str("merge_request_diff_head_sha").as_deref(),
+        )
+        .await?;
     }
     Ok(created(discussion_json(app, &did, iid).await?))
 }
@@ -972,7 +1007,16 @@ async fn reply(
     }
     let (body, cmds) = quick_split(app, &ctx, kind, nid, &p.req("body")?).await?;
     if !cmds.is_empty() && body.trim().is_empty() {
-        let (changes, summary) = super::quick::apply(app, auth, &ctx, kind, iid, &cmds).await?;
+        let (changes, summary) = super::quick::apply(
+            app,
+            auth,
+            &ctx,
+            kind,
+            iid,
+            &cmds,
+            p.str("merge_request_diff_head_sha").as_deref(),
+        )
+        .await?;
         return Ok(commands_only(changes, summary));
     }
     let first: NoteRow =
@@ -1017,9 +1061,17 @@ async fn reply(
     let n = load_note(app, nid, kind, note_id).await?;
     let mut v = note_json(app, &n, iid).await?;
     if !cmds.is_empty() {
-        v["commands_changes"] = super::quick::apply(app, auth, &ctx, kind, iid, &cmds)
-            .await?
-            .0;
+        v["commands_changes"] = super::quick::apply(
+            app,
+            auth,
+            &ctx,
+            kind,
+            iid,
+            &cmds,
+            p.str("merge_request_diff_head_sha").as_deref(),
+        )
+        .await?
+        .0;
     }
     Ok(created(v))
 }

@@ -457,11 +457,16 @@ async fn mr_test_reports(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require_code()?;
     let mr = crate::api::mrs::load(&app, &ctx, iid).await?;
+    let source = crate::api::mrs::source_project_id(&mr);
+    let source = match crate::events::load_project(&app, source).await? {
+        Some(p) if p.id == ctx.id() || pipeline::reads_code(&app, &ctx, &p).await? => p.id,
+        _ => ctx.id(),
+    };
     let head: Option<i64> = sqlx::query_scalar(
         "SELECT p.id FROM pipelines p WHERE p.project_id IN (?, ?) AND p.sha = ? AND EXISTS (SELECT 1 FROM jobs j JOIN job_test_summaries s ON s.job_id = j.id WHERE j.pipeline_id = p.id) ORDER BY p.id DESC LIMIT 1",
     )
     .bind(ctx.id())
-    .bind(crate::api::mrs::source_project_id(&mr))
+    .bind(source)
     .bind(&mr.head_sha)
     .fetch_optional(&app.db)
     .await?;

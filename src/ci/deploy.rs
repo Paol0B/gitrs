@@ -228,9 +228,12 @@ pub async fn job_status(app: &App, j: &JobRow, status: &str) -> ApiResult<()> {
             .and_then(super::config::parse_duration)
             .map(|s| db::in_secs(s as i64));
         sqlx::query(
-            "UPDATE environments SET state = 'available', external_url = COALESCE(?, external_url), auto_stop_at = ?, updated_at = ? WHERE project_id = ? AND name = ?",
+            "UPDATE environments SET state = 'available', external_url = COALESCE(?, external_url), \
+             auto_stop_at = CASE WHEN EXISTS (SELECT 1 FROM deployments d WHERE d.environment_id = environments.id AND d.status = 'success' \
+               AND d.id > (SELECT id FROM deployments WHERE job_id = ?)) THEN auto_stop_at ELSE ? END, updated_at = ? WHERE project_id = ? AND name = ?",
         )
         .bind(env.get("url").and_then(Value::as_str))
+        .bind(j.id)
         .bind(stop_at)
         .bind(&now)
         .bind(j.project_id)
@@ -275,7 +278,7 @@ async fn may_start(app: &App, j: &JobRow, user_id: Option<i64>) -> ApiResult<boo
 
 /// Stops an environment: runs the last deployment's `on_stop` job when there is one (the
 /// environment is `stopping` until it ends), otherwise marks it stopped. The job runs as `user_id`,
-/// else as whoever deployed; 403 if that user may not run it.
+/// else as whoever started the pipeline that deployed; 403 if that user may not run it.
 pub async fn stop(app: &App, env: &EnvRow, user_id: Option<i64>, force: bool) -> ApiResult<()> {
     let now = db::now();
     let stop_job: Option<JobRow> = match (force, last_deployment(app, env.id).await?) {
@@ -298,11 +301,18 @@ pub async fn stop(app: &App, env: &EnvRow, user_id: Option<i64>, force: bool) ->
             .await?;
         return Ok(());
     };
+    // Not the job's current user, which is whoever ran it last.
+    let user_id = match user_id {
+        Some(id) => Some(id),
+        None => pipeline::pipeline(app, sj.pipeline_id)
+            .await?
+            .and_then(|p| p.user_id),
+    };
     let idle = matches!(
         sj.status.as_str(),
         "manual" | "success" | "failed" | "canceled" | "skipped"
     );
-    if idle && !may_start(app, &sj, user_id.or(sj.user_id)).await? {
+    if idle && !may_start(app, &sj, user_id).await? {
         return Err(ApiError::forbidden_msg(
             "You do not have permission to run the stop job of this environment",
         ));
@@ -329,30 +339,26 @@ pub async fn stop(app: &App, env: &EnvRow, user_id: Option<i64>, force: bool) ->
 
 /// `stop` without anyone asking for it now: when nobody may run the stop job any more (its user was
 /// removed or blocked), the environment is only marked stopped.
-async fn stop_unattended(app: &App, env: &EnvRow, user_id: Option<i64>) -> ApiResult<()> {
-    match stop(app, env, user_id, false).await {
+async fn stop_unattended(app: &App, env: &EnvRow) -> ApiResult<()> {
+    match stop(app, env, None, false).await {
         Err(e) if e.status == axum::http::StatusCode::FORBIDDEN => stop(app, env, None, true).await,
         r => r,
     }
 }
 
-/// Deleting a branch stops the environments whose last deployment came from it.
-pub async fn stop_for_branch(
-    app: &App,
-    project_id: i64,
-    branch: &str,
-    user_id: Option<i64>,
-) -> ApiResult<()> {
+/// Deleting a branch stops the environments whose last deployment came from it. The stop job never
+/// runs as whoever deletes or merges the branch: the branch's author wrote it.
+pub async fn stop_for_branch(app: &App, project_id: i64, branch: &str) -> ApiResult<()> {
     let envs: Vec<EnvRow> = sqlx::query_as(
         "SELECT e.* FROM environments e WHERE e.project_id = ? AND e.state = 'available' \
-         AND (SELECT d.ref FROM deployments d WHERE d.environment_id = e.id ORDER BY d.id DESC LIMIT 1) = ?",
+         AND (SELECT d.ref FROM deployments d WHERE d.environment_id = e.id ORDER BY d.status = 'success' DESC, d.id DESC LIMIT 1) = ?",
     )
     .bind(project_id)
     .bind(branch)
     .fetch_all(&app.db)
     .await?;
     for e in envs {
-        stop_unattended(app, &e, user_id).await?;
+        stop_unattended(app, &e).await?;
     }
     Ok(())
 }
@@ -364,7 +370,7 @@ pub async fn auto_stop(app: &App) -> ApiResult<()> {
         .fetch_all(&app.db)
         .await?;
     for e in envs {
-        stop_unattended(app, &e, None).await?;
+        stop_unattended(app, &e).await?;
     }
     Ok(())
 }

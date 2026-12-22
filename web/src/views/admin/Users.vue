@@ -132,7 +132,7 @@ export default {
       }
     },
     async resetLink(u) {
-      if (!(await confirmAction({ title: 'Create reset link', body: `Create a one-time link for ${u.username}? When used, it replaces their current password.`, ok: 'Create link', danger: false }))) return;
+      if (!(await confirmAction({ title: 'Create reset link', body: `Create a one-time link for ${u.username}? When used, it replaces their current password and removes their sessions, tokens, passkeys, authenticator app, recovery codes and linked sign-in providers.`, ok: 'Create link', danger: false }))) return;
       try {
         const r = await api.post(`/-/admin/users/${u.id}/reset_link`);
         this.link = { title: `Password reset link for ${u.username}`, url: r.enroll_url };

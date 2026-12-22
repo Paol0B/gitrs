@@ -258,7 +258,9 @@ async fn login_start(
     if username.len() > 255 {
         return Err(login_failed());
     }
-    if app.limiter.exhausted(ip, Guess::Password(&username)) || !app.limiter.start(ip) {
+    // The answer already tells the client whether the password is right: the guess counts here, and
+    // finishing the sign-in takes it back.
+    if !app.limiter.start(ip) || !app.limiter.attempt(ip, Guess::Password(&username)) {
         return Err(ApiError::too_many());
     }
     let user = user_by_username(&app, &username)
@@ -317,9 +319,6 @@ pub async fn check_password(
         .take(&login_id.to_string())
         .ok_or_else(login_failed)?;
     let guess = Guess::Password(&pending.username);
-    if !app.limiter.attempt(ip, guess) {
-        return Err(ApiError::too_many());
-    }
     let key = OpaqueServer::login_finish(pending.state, finish);
     let (Ok(key), Some((uid, record))) = (key, pending.user) else {
         return Err(login_failed());
@@ -481,11 +480,17 @@ async fn register_finish(
     .execute(&mut *tx)
     .await?;
     if link.purpose == "reset" {
-        // A reset takes back every access obtained before it: sessions and tokens.
-        sqlx::query("DELETE FROM sessions WHERE user_id = ?")
-            .bind(user.id)
-            .execute(&mut *tx)
-            .await?;
+        // A reset takes back every access obtained before it: sessions, tokens and every other way
+        // to sign in, which whoever had the account may have added. The owner sets them up again.
+        for sql in [
+            "DELETE FROM sessions WHERE user_id = ?",
+            "DELETE FROM webauthn_credentials WHERE user_id = ?",
+            "DELETE FROM totp_secrets WHERE user_id = ?",
+            "DELETE FROM recovery_codes WHERE user_id = ?",
+            "DELETE FROM oidc_identities WHERE user_id = ?",
+        ] {
+            sqlx::query(sql).bind(user.id).execute(&mut *tx).await?;
+        }
         revoke_tokens(&mut tx, user.id).await?;
     }
     tx.commit().await?;
@@ -530,6 +535,16 @@ pub fn enroll_url(app: &App, token: &str) -> String {
 }
 
 /// Inserts a user row (state `pending` until credentials are enrolled, unless `active`).
+/// Did an account with this name exist? Only an administrator gives such a name out again: the web
+/// commits of the deleted account carry it.
+async fn name_retired(app: &App, username: &str) -> ApiResult<bool> {
+    let n: Option<i64> = sqlx::query_scalar("SELECT 1 FROM deleted_usernames WHERE username = ?")
+        .bind(username)
+        .fetch_optional(&app.db)
+        .await?;
+    Ok(n.is_some())
+}
+
 pub async fn insert_user(
     app: &App,
     username: &str,
@@ -622,6 +637,9 @@ async fn signup(
         return Err(ApiError::too_many());
     }
     app.limiter.fail(ip); // counts sign-ups per IP
+    if name_retired(&app, b.username.trim()).await? {
+        return Err(ApiError::validation("username", "has already been taken"));
+    }
     let user = insert_user(&app, b.username.trim(), &b.name, false, "pending").await?;
     let token = new_enrollment_link(&app, user.id, "signup").await?;
     Ok(Json(json!({"enroll_token": token})))
@@ -981,6 +999,9 @@ async fn oidc_complete(
                 } else {
                     format!("{base}{i}")
                 };
+                if name_retired(app, &candidate).await? {
+                    continue;
+                }
                 match insert_user(
                     app,
                     &candidate,

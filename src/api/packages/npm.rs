@@ -2,7 +2,7 @@
 //! instance level (`/packages/npm/@scope/name`), where the scope is the root namespace that holds
 //! the project with the package.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, State};
@@ -12,10 +12,11 @@ use axum::{Json, Router};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 use futures_util::StreamExt;
+use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha512};
 
-use super::{Upload, bad, client_ctx, require_publish, save, serve};
+use super::{MAX_MANIFEST, Upload, bad, client_ctx, require_publish, save, serve};
 use crate::auth::{Auth, Via};
 use crate::error::{ApiError, ApiResult};
 use crate::perm::ProjectCtx;
@@ -62,7 +63,7 @@ fn valid_version(v: &str) -> bool {
 
 /// The projects of the scope's root namespace that have the package, the one that published it first
 /// (and so owns the name) first.
-async fn publishers(app: &App, name: &str) -> ApiResult<Vec<i64>> {
+async fn publishers(db: impl sqlx::SqliteExecutor<'_>, name: &str) -> ApiResult<Vec<i64>> {
     let root = name
         .strip_prefix('@')
         .and_then(|s| s.split_once('/'))
@@ -75,8 +76,27 @@ async fn publishers(app: &App, name: &str) -> ApiResult<Vec<i64>> {
     )
     .bind(root)
     .bind(name)
-    .fetch_all(&app.db)
+    .fetch_all(db)
     .await?)
+}
+
+/// At instance level `@root/name` means one package: no project of the root namespace may put its
+/// own in place of another's. Checked before the upload, to refuse it early, and again in the
+/// transaction that stores it.
+pub(super) async fn check_owner(
+    db: impl sqlx::SqliteExecutor<'_>,
+    project: &crate::models::Project,
+    name: &str,
+) -> ApiResult<()> {
+    if in_scope(project, name)
+        && let Some(owner) = publishers(db, name).await?.first()
+        && *owner != project.id
+    {
+        return Err(ApiError::conflict(format!(
+            "{name} is already published by another project of this namespace"
+        )));
+    }
+    Ok(())
 }
 
 /// The project of a request: `:id`, or at instance level the owner of the package's name.
@@ -84,7 +104,7 @@ async fn resolve(app: &App, auth: &Auth, p: &HashMap<String, String>) -> ApiResu
     if let Some(id) = p.get("id") {
         return client_ctx(app, auth, id).await;
     }
-    for id in publishers(app, &p["name"]).await? {
+    for id in publishers(&app.db, &p["name"]).await? {
         if let Ok(c) = super::ctx(app, auth, &id.to_string()).await {
             return Ok(c);
         }
@@ -122,36 +142,70 @@ async fn dist_tags(app: &App, project_id: i64, name: &str) -> ApiResult<Value> {
     ))
 }
 
-/// `GET …/npm/:name`: the packument, the stored version manifests with tarball URLs here.
+/// A stored version manifest with its tarball URL. Only the members of the manifest and of `dist`
+/// are told apart: their values are copied as text, whatever they hold.
+fn with_tarball(meta: &str, url: &str) -> Option<String> {
+    let mut m: BTreeMap<String, &RawValue> = serde_json::from_str(meta).ok()?;
+    let mut dist: BTreeMap<String, &RawValue> = m
+        .get("dist")
+        .and_then(|d| serde_json::from_str(d.get()).ok())
+        .unwrap_or_default();
+    let url = serde_json::value::to_raw_value(url).ok()?;
+    dist.insert("tarball".into(), &url);
+    let dist = serde_json::value::to_raw_value(&dist).ok()?;
+    m.insert("dist".into(), &dist);
+    serde_json::to_string(&m).ok()
+}
+
+/// `GET …/npm/:name`: the packument, the stored version manifests with tarball URLs here. Read and
+/// sent one version at a time: anyone who sees the project may ask for it.
 async fn packument(
     State(app): State<AppState>,
     auth: Auth,
     Path(p): Path<HashMap<String, String>>,
-) -> ApiResult<Json<Value>> {
+) -> ApiResult<Response> {
     let ctx = resolve(&app, &auth, &p).await?;
-    let name = &p["name"];
-    let rows: Vec<(String, String, Option<String>)> = sqlx::query_as(
-        "SELECT k.version, k.metadata, (SELECT file_name FROM package_files f WHERE f.package_id = k.id ORDER BY f.id DESC LIMIT 1) \
-         FROM packages k WHERE k.project_id = ? AND k.package_type = 'npm' AND k.name = ? ORDER BY k.id",
+    let name = p["name"].clone();
+    // A version whose file a Maintainer deleted cannot be installed: left out.
+    let versions: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT * FROM (SELECT k.id, k.version, (SELECT file_name FROM package_files f WHERE f.package_id = k.id ORDER BY f.id DESC LIMIT 1) AS file \
+         FROM packages k WHERE k.project_id = ? AND k.package_type = 'npm' AND k.name = ?) WHERE file IS NOT NULL ORDER BY id",
     )
     .bind(ctx.id())
-    .bind(name)
+    .bind(&name)
     .fetch_all(&app.db)
     .await?;
-    // A version whose file a Maintainer deleted cannot be installed: left out.
-    let mut versions = serde_json::Map::new();
-    for (v, meta, file) in rows {
-        let Some(file) = file else { continue };
-        let mut m: Value = serde_json::from_str(&meta).unwrap_or_else(|_| json!({}));
-        m["dist"]["tarball"] = json!(tarball_url(&app, &p, name, &file));
-        versions.insert(v, m);
-    }
     if versions.is_empty() {
         return Err(ApiError::not_found("Package"));
     }
-    Ok(Json(
-        json!({"name": name, "versions": versions, "dist-tags": dist_tags(&app, ctx.id(), name).await?}),
-    ))
+    let head = format!(r#"{{"name":{},"versions":{{"#, json!(name));
+    let tail = format!(
+        r#"}},"dist-tags":{}}}"#,
+        dist_tags(&app, ctx.id(), &name).await?
+    );
+    let parts = futures_util::stream::iter(versions.into_iter().enumerate()).then(
+        move |(n, (id, version, file))| {
+            let (app, url) = (app.clone(), tarball_url(&app, &p, &name, &file));
+            async move {
+                let meta: Option<String> =
+                    sqlx::query_scalar("SELECT metadata FROM packages WHERE id = ?")
+                        .bind(id)
+                        .fetch_optional(&app.db)
+                        .await
+                        .map_err(std::io::Error::other)?;
+                let manifest = with_tarball(meta.as_deref().unwrap_or("{}"), &url)
+                    .unwrap_or_else(|| json!({"dist": {"tarball": url}}).to_string());
+                let comma = if n == 0 { "" } else { "," };
+                Ok::<_, std::io::Error>(format!("{comma}{}:{manifest}", json!(version)))
+            }
+        },
+    );
+    let one = |s: String| futures_util::stream::once(async move { Ok(s) });
+    Ok((
+        [(axum::http::header::CONTENT_TYPE, "application/json")],
+        Body::from_stream(one(head).chain(parts).chain(one(tail))),
+    )
+        .into_response())
 }
 
 /// `GET …/npm/:name/-/:file`.
@@ -190,17 +244,7 @@ async fn publish(
     if !valid_name(name) {
         return Err(ApiError::bad_request("invalid package name"));
     }
-    // At instance level `@root/name` means one package: no project of the root namespace may put its
-    // own in place of another's.
-    if let (Some(owner), true) = (
-        publishers(&app, name).await?.first(),
-        in_scope(&ctx.project, name),
-    ) && *owner != ctx.id()
-    {
-        return Err(ApiError::conflict(format!(
-            "{name} is already published by another project of this namespace"
-        )));
-    }
+    check_owner(&app.db, &ctx.project, name).await?;
     let mut split = Splitter::default();
     let mut sha512 = Sha512::new();
     let mut up = Upload::new(&app).await?;
@@ -254,6 +298,9 @@ async fn publish(
     }
     dist["integrity"] = json!(integrity);
     dist["shasum"] = json!(shasum);
+    if manifest.to_string().len() > MAX_MANIFEST {
+        return Err(ApiError::too_large("The package manifest is too large"));
+    }
     let file = format!("{}-{version}.tgz", name.rsplit('/').next().unwrap_or(name));
     let (package_id, _) = save(&app, &ctx, "npm", name, version, &manifest, &file, up).await?;
     for (tag, v) in doc["dist-tags"].as_object().into_iter().flatten() {
@@ -288,7 +335,7 @@ pub(in crate::api) async fn name_clash(
     .fetch_all(&app.db)
     .await?;
     for name in names {
-        if publishers(app, &name)
+        if publishers(&app.db, &name)
             .await?
             .iter()
             .any(|p| *p != project_id)

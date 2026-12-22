@@ -232,6 +232,9 @@ async fn add(
 ) -> ApiResult<Response> {
     let t = target(&app, &auth, &uri, &path).await?;
     t.ctx.require_participate()?;
+    if super::notes::locked(&app, t.kind, t.nid).await? && !t.ctx.is_reporter() {
+        return Err(ApiError::forbidden_msg("This discussion is locked"));
+    }
     let user = t.ctx.user()?.clone();
     let name = p.req("name")?;
     let v = award(

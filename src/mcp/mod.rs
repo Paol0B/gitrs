@@ -53,6 +53,48 @@ tokio::task_local! {
     static READ_ONLY: bool;
 }
 
+tokio::task_local! {
+    static PERIMETER: Perimeter;
+}
+
+/// The projects a limited token reaches; `None` = no limit.
+pub type Perimeter = Option<Arc<[i64]>>;
+
+/// Runs `f` with the perimeter of the token behind it. Pipelines and queued jobs made meanwhile
+/// keep it: `include:project` and multi-project triggers reach no further than the token.
+pub async fn within<F: Future>(p: Perimeter, f: F) -> F::Output {
+    PERIMETER.scope(p, f).await
+}
+
+pub fn perimeter() -> Perimeter {
+    PERIMETER.try_with(Clone::clone).ok().flatten()
+}
+
+/// The projects in both perimeters.
+pub fn narrow(a: Perimeter, b: Perimeter) -> Perimeter {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(a.iter().filter(|x| b.contains(x)).copied().collect()),
+        (a, b) => a.or(b),
+    }
+}
+
+/// A perimeter as stored (JSON array). One that cannot be read reaches nothing.
+pub fn stored_perimeter(s: Option<&str>) -> Perimeter {
+    s.map(|s| {
+        serde_json::from_str::<Vec<i64>>(s)
+            .unwrap_or_default()
+            .into()
+    })
+}
+
+/// How background work acts for a user: like their session, within the perimeter.
+pub fn via(projects: Perimeter) -> Via {
+    match projects {
+        Some(_) => Via::Mcp { projects },
+        None => Via::Session,
+    }
+}
+
 /// True while a `read` tool runs: v4 handlers skip their cache writes (rule 7.6).
 pub fn read_only() -> bool {
     READ_ONLY.try_with(|r| *r).unwrap_or(false)
@@ -419,8 +461,50 @@ pub async fn handle(State(app): State<AppState>, req: Request) -> Response {
         );
     }
 
+    let request = Rpc {
+        id: id.clone(),
+        method: method.to_string(),
+        params,
+        modern: modern.is_some(),
+        client,
+        ip: ip.to_string(),
+    };
+    // On a task of its own: a client that goes away must not stop a call between its effect and its
+    // log row.
+    tokio::spawn(answer(app, token, user, request))
+        .await
+        .unwrap_or_else(|_| {
+            http_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &id,
+                -32603,
+                "Internal error",
+            )
+        })
+}
+
+/// A valid request, ready to run.
+struct Rpc {
+    id: Value,
+    method: String,
+    params: serde_json::Map<String, Value>,
+    modern: bool,
+    client: Option<String>,
+    ip: String,
+}
+
+/// Runs a request, logs it (§7.12) and builds the answer.
+async fn answer(app: AppState, token: Token, user: User, rpc: Rpc) -> Response {
+    let Rpc {
+        id,
+        method,
+        params,
+        modern,
+        mut client,
+        ip,
+    } = rpc;
     let mut record = None;
-    let result: Result<Value, (i64, String)> = match (method, modern.is_some()) {
+    let result: Result<Value, (i64, String)> = match (method.as_str(), modern) {
         ("server/discover", true) => Ok(json!({
             "supportedVersions": SUPPORTED, "capabilities": {"tools": {"listChanged": false}},
             "instructions": INSTRUCTIONS, "ttlMs": 60000, "cacheScope": "private",
@@ -445,7 +529,7 @@ pub async fn handle(State(app): State<AppState>, req: Request) -> Response {
                 ))
             } else {
                 let mut r = json!({"tools": tools::list_json(token.level, &token.toolsets)});
-                if modern.is_some() {
+                if modern {
                     r["ttlMs"] = json!(60000);
                     r["cacheScope"] = json!("private");
                 }
@@ -456,7 +540,7 @@ pub async fn handle(State(app): State<AppState>, req: Request) -> Response {
             let name = params.get("name").and_then(Value::as_str).unwrap_or("");
             let args = params.get("arguments").cloned().unwrap_or(json!({}));
             let client = client.clone().or(token.row.last_client.clone());
-            let (r, rec) = call_tool(&app, &token, &user, name, args, client, ip.to_string()).await;
+            let (r, rec) = call_tool(&app, &token, &user, name, args, client, ip).await;
             record = rec;
             r
         }
@@ -465,7 +549,7 @@ pub async fn handle(State(app): State<AppState>, req: Request) -> Response {
     touch(&app, &token.row, client.as_deref()).await;
     let body = match result {
         Ok(mut r) => {
-            if modern.is_some() {
+            if modern {
                 r["resultType"] = json!("complete");
                 r["_meta"] = json!({ META_SERVER: server_info() });
             }

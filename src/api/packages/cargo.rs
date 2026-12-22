@@ -197,6 +197,10 @@ async fn publish(
             return Err(ApiError::bad_request("the crate is truncated"));
         }
         let line = index_line(&meta, &up.sha256());
+        // Kept and sent with every request for the crate's index.
+        if line.to_string().len() > super::MAX_MANIFEST {
+            return Err(ApiError::too_large("The crate metadata is too large"));
+        }
         save(
             &app,
             &ctx,

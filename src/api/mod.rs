@@ -8,6 +8,10 @@ pub mod code;
 mod files;
 pub mod forks;
 pub mod groups;
+#[cfg(test)]
+mod hardening_ci_tests;
+#[cfg(test)]
+mod hardening_tests;
 pub mod identity;
 pub mod issuable;
 pub mod issues;
@@ -350,6 +354,14 @@ pub async fn project_list(
         let ids: Vec<String> = ids.iter().map(i64::to_string).collect();
         filter.push(format!("p.id IN ({})", ids.join(",")));
     }
+    // A job acts for the user who started it, whose other projects are none of its business.
+    let user = match auth.via {
+        Via::Job { project_id, .. } => {
+            filter.push(format!("p.id = {project_id}"));
+            None
+        }
+        _ => user,
+    };
     let mut binds: Vec<String> = vec![];
     if let Some(o) = owner {
         filter.push(format!(
@@ -462,7 +474,8 @@ pub async fn project_list(
             Some(u) => perm::member_level(app, pr, u.id).await?,
             None => None,
         };
-        let x = entities::project_extras(app, pr, level, true).await?;
+        let mut x = entities::project_extras(app, pr, level, true).await?;
+        projects::hide_origin(app, user, &mut x).await?;
         items.push(entities::project(app, pr, &x));
     }
     Ok(paginated(
@@ -533,7 +546,7 @@ async fn list_namespaces(
     let total = cq.fetch_one(&app.db).await?;
     let mut items = vec![];
     for n in &rows {
-        items.push(namespace_full(&app, n).await?);
+        items.push(namespace_full(&app, u, n).await?);
     }
     Ok(paginated(
         &app.cfg.external_url,
@@ -555,10 +568,13 @@ pub async fn namespace_avatar(app: &App, n: &Namespace) -> ApiResult<Value> {
     })
 }
 
-async fn namespace_full(app: &App, n: &Namespace) -> ApiResult<Value> {
+async fn namespace_full(app: &App, me: &User, n: &Namespace) -> ApiResult<Value> {
     let mut v = entities::namespace_json(app, n, namespace_avatar(app, n).await?);
     let members: i64 = if n.is_group() {
-        sqlx::query_scalar("SELECT COUNT(DISTINCT gm.user_id) FROM group_members gm JOIN namespaces x ON x.id = gm.namespace_id WHERE x.traversal LIKE ?")
+        sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT COUNT(DISTINCT m.user_id) FROM group_members m JOIN namespaces g ON g.id = m.namespace_id WHERE g.traversal LIKE ? AND {}",
+            perm::group_visibility_filter(Some(me))
+        )))
             .bind(format!("{}%", n.traversal))
             .fetch_one(&app.db)
             .await?
@@ -588,11 +604,14 @@ async fn get_namespace(
     if !visible {
         return Err(ApiError::not_found("Namespace"));
     }
-    let mut v = namespace_full(&app, &n).await?;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM projects WHERE namespace_id = ?")
-        .bind(n.id)
-        .fetch_one(&app.db)
-        .await?;
+    let mut v = namespace_full(&app, me, &n).await?;
+    let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "SELECT COUNT(*) FROM projects p WHERE p.namespace_id = ? AND {}",
+        perm::visibility_filter(Some(me))
+    )))
+    .bind(n.id)
+    .fetch_one(&app.db)
+    .await?;
     v["projects_count"] = json!(count);
     Ok(Json(v))
 }

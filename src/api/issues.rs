@@ -857,7 +857,7 @@ async fn create(
     .await?;
     crate::webhooks::issue_event(&app, &ctx.project, issue_id, Some(&user), "open").await?;
     if !cmds.is_empty() {
-        super::quick::apply(&app, &auth, &ctx, "Issue", iid, &cmds).await?;
+        super::quick::apply(&app, &auth, &ctx, "Issue", iid, &cmds, None).await?;
     }
     Ok(created(issue_json(&app, &ctx, iid).await?))
 }
@@ -1154,7 +1154,10 @@ async fn update(
         None => i.title.clone(),
     };
     let (description, cmds) = match p.str("description") {
-        Some(d) => super::quick::extract(&d, "Issue", &ctx, i.author_id),
+        Some(d) => {
+            let (text, cmds) = super::quick::extract(&d, "Issue", &ctx, i.author_id);
+            (text, if user.id == i.author_id { cmds } else { vec![] })
+        }
         None => (i.description.clone(), vec![]),
     };
     let due = if manage && p.has("due_date") {
@@ -1339,7 +1342,7 @@ async fn update(
     }
     crate::webhooks::issue_event(&app, &ctx.project, i.id, Some(&user), action).await?;
     if !cmds.is_empty() {
-        super::quick::apply(&app, &auth, &ctx, "Issue", iid, &cmds).await?;
+        super::quick::apply(&app, &auth, &ctx, "Issue", iid, &cmds, None).await?;
     }
     Ok(Json(issue_json(&app, &ctx, iid).await?))
 }

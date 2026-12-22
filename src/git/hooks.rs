@@ -374,6 +374,14 @@ pub async fn pre_receive(app: &App, ctx: &PushCtx, updates: &[RefUpdate]) -> Res
             .map_err(|e| e.to_string())?
             .flatten();
     for u in updates {
+        // A branch called `refs/heads/main` reads like the full name of `main`.
+        let short = u
+            .refname
+            .strip_prefix("refs/heads/")
+            .or(u.refname.strip_prefix("refs/tags/"));
+        if u.new != ZERO_SHA && short.is_some_and(|n| n.starts_with("refs/")) {
+            return Err(format!("{} is not a valid name.", u.refname));
+        }
         if let Some(branch) = u.refname.strip_prefix("refs/heads/") {
             let deleting = u.new == ZERO_SHA;
             if deleting && default_branch.as_deref() == Some(branch) {

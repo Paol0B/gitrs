@@ -301,7 +301,7 @@ async fn request_job(
 }
 
 /// Is the user active, and a Maintainer of the project?
-async fn maintains(app: &App, user_id: Option<i64>, project_id: i64) -> ApiResult<bool> {
+pub(crate) async fn maintains(app: &App, user_id: Option<i64>, project_id: i64) -> ApiResult<bool> {
     let Some(id) = user_id else {
         return Ok(false);
     };
@@ -329,20 +329,20 @@ async fn vouched_for(app: &App, r: &Runner, project_id: i64) -> ApiResult<bool> 
     let Some(p) = crate::events::load_project(app, project_id).await? else {
         return Ok(false);
     };
-    // Who registered a project runner holds its token: it stops with them too, once they are a
-    // Maintainer of none of its projects.
-    if r.runner_type == "project_type" {
-        let served: Vec<i64> =
-            sqlx::query_scalar("SELECT project_id FROM runner_projects WHERE runner_id = ?")
-                .bind(r.id)
-                .fetch_all(&app.db)
-                .await?;
-        let mut holds = false;
-        for id in served {
-            holds = holds || maintains(app, r.created_by_id, id).await?;
-        }
-        if !holds {
-            return Ok(false);
+    // Who registered a project runner holds its token. It serves a project with their role there, or
+    // in the project through which someone else enabled it: a role anywhere else does not count.
+    if r.runner_type == "project_type" && !maintains(app, r.created_by_id, project_id).await? {
+        let via: Option<i64> = sqlx::query_scalar(
+            "SELECT via_project_id FROM runner_projects WHERE runner_id = ? AND project_id = ?",
+        )
+        .bind(r.id)
+        .bind(project_id)
+        .fetch_optional(&app.db)
+        .await?
+        .flatten();
+        match via {
+            Some(v) if maintains(app, r.created_by_id, v).await? => {}
+            _ => return Ok(false),
         }
     }
     // (user, group) of each link that covers the project.
@@ -389,6 +389,47 @@ async fn vouched_for(app: &App, r: &Runner, project_id: i64) -> ApiResult<bool> 
         }
     }
     Ok(false)
+}
+
+/// `vouched_for`, by id.
+pub async fn still_serves(app: &App, runner_id: i64, project_id: i64) -> ApiResult<bool> {
+    let r = load_runner(app, runner_id).await?;
+    vouched_for(app, &r, project_id).await
+}
+
+/// Housekeeping: ends the jobs whose runner nobody answers for any more.
+pub async fn end_revoked(app: &App) -> ApiResult<()> {
+    let held: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT DISTINCT runner_id, project_id FROM jobs WHERE runner_id IS NOT NULL AND status IN ('running','canceling')",
+    )
+    .fetch_all(&app.db)
+    .await?;
+    for (runner, project) in held {
+        if !still_serves(app, runner, project).await? {
+            end_jobs(app, runner, Some(project)).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Ends the jobs a runner holds, and their tokens.
+async fn end_jobs(app: &App, runner_id: i64, project_id: Option<i64>) -> ApiResult<()> {
+    let jobs: Vec<JobRow> = sqlx::query_as(
+        "SELECT * FROM jobs WHERE runner_id = ?1 AND (?2 IS NULL OR project_id = ?2) AND status IN ('running','canceling')",
+    )
+    .bind(runner_id)
+    .bind(project_id)
+    .fetch_all(&app.db)
+    .await?;
+    for j in jobs {
+        let status = if j.status == "canceling" {
+            "canceled"
+        } else {
+            "failed"
+        };
+        pipeline::finish_job(app, &j, status, Some("runner_system_failure"), None).await?;
+    }
+    Ok(())
 }
 
 /// The job's caches, with keys of their own for protected refs (GitLab's suffixes): a job of any
@@ -519,13 +560,7 @@ async fn job_payload(app: &App, j: &JobRow, token: &str, r: &Runner) -> ApiResul
     for (k, v, file, masked, raw) in pipeline::project_variables(app, p.id, pl.protected).await? {
         vars.push(json!({"key": k, "value": v, "public": false, "masked": masked, "file": file, "raw": raw}));
     }
-    let pvars: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT key, value, variable_type FROM pipeline_variables WHERE pipeline_id = ?",
-    )
-    .bind(pl.id)
-    .fetch_all(&app.db)
-    .await?;
-    for (k, v, t) in pvars {
+    for (k, v, t) in pipeline::variables(app, pl.id).await? {
         vars.push(json!({"key": k, "value": v, "public": false, "masked": false, "file": t == "file", "raw": false}));
     }
     let lines = |k: &str| def[k].as_array().cloned().unwrap_or_default();
@@ -1172,6 +1207,7 @@ async fn reset_token(
             .await?;
     }
     tx.commit().await?;
+    end_jobs(&app, id, None).await?;
     Ok((
         StatusCode::CREATED,
         Json(json!({"token": token, "token_expires_at": null})),
@@ -1221,6 +1257,7 @@ async fn admin_delete(
     Path(id): Path<i64>,
 ) -> ApiResult<Response> {
     managed_runner(&app, &auth, id).await?;
+    end_jobs(&app, id, None).await?;
     sqlx::query("DELETE FROM runners WHERE id = ?")
         .bind(id)
         .execute(&app.db)
@@ -1278,7 +1315,7 @@ async fn admin_create(State(app): State<AppState>, auth: Auth, p: Params) -> Api
     .await?;
     if let Some(pid) = project {
         sqlx::query(
-            "INSERT INTO runner_projects (runner_id, project_id, created_at, created_by_id) VALUES (?,?,?,?)",
+            "INSERT INTO runner_projects (runner_id, project_id, created_at, created_by_id, via_project_id) VALUES (?1,?2,?3,?4,?2)",
         )
         .bind(id)
         .bind(pid)

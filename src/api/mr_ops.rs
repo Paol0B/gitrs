@@ -128,6 +128,7 @@ pub async fn source_ctx(
         };
         if !can_push(app, &ctx, &mr.source_branch).await?
             && mr.allow_collaboration
+            && mr.state == "opened"
             && super::mrs::can_merge_target(app, target, &mr.target_branch).await?
         {
             ctx.access = ctx.access.max(DEVELOPER);
@@ -696,6 +697,11 @@ async fn resolve_conflicts(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     let user = ctx.user()?.clone();
     let mr = load(&app, &ctx, iid).await?;
+    if mr.state != "opened" {
+        return Err(ApiError::method_not_allowed(
+            "405 Method Not Allowed".to_string(),
+        ));
+    }
     let src = source_ctx(&app, &auth, &ctx, &mr).await?.ok_or_else(|| {
         ApiError::forbidden_msg("You are not allowed to push into the source branch")
     })?;

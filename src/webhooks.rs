@@ -74,7 +74,7 @@ pub async fn trigger(
         crate::queue::enqueue(
             app,
             "webhook",
-            json!({"hook_id": id, "event": event, "body": body}),
+            json!({"hook_id": id, "project_id": project_id, "event": event, "body": body}),
             0,
         )
         .await?;
@@ -567,6 +567,15 @@ pub async fn check_target(
     if !matches!(url.scheme(), "http" | "https") {
         return Err("only http and https URLs are allowed".into());
     }
+    // The host ends up in `host:port:address` entries of libcurl, where a leading sign has a meaning.
+    if let Some(url::Host::Domain(d)) = url.host()
+        && (d.starts_with('-')
+            || !d
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_')))
+    {
+        return Err("the host name is not valid".into());
+    }
     let host = url
         .host_str()
         .ok_or("URL has no host")?
@@ -646,6 +655,7 @@ pub fn blocked_ip(ip: IpAddr, allow_local: bool) -> Result<(), String> {
 /// Performs one delivery (called by the queue). Errors make the queue retry.
 pub async fn deliver(app: &App, job: &Value, attempt: i64) -> Result<(), String> {
     let hook_id = job["hook_id"].as_i64().ok_or("bad payload")?;
+    let project_id = job["project_id"].as_i64();
     let event = job["event"].as_str().unwrap_or("").to_string();
     let body = job["body"].to_string();
     #[derive(sqlx::FromRow)]
@@ -654,12 +664,14 @@ pub async fn deliver(app: &App, job: &Value, attempt: i64) -> Result<(), String>
         token_enc: Option<Vec<u8>>,
         enable_ssl_verification: bool,
     }
-    let hook: Option<H> =
-        sqlx::query_as("SELECT url, token_enc, enable_ssl_verification FROM webhooks WHERE id = ?")
-            .bind(hook_id)
-            .fetch_optional(&app.db)
-            .await
-            .map_err(|e| e.to_string())?;
+    let hook: Option<H> = sqlx::query_as(
+        "SELECT url, token_enc, enable_ssl_verification FROM webhooks WHERE id = ? AND project_id = ?",
+    )
+    .bind(hook_id)
+    .bind(project_id)
+    .fetch_optional(&app.db)
+    .await
+    .map_err(|e| e.to_string())?;
     let Some(hook) = hook else { return Ok(()) };
     let started = Instant::now();
     let result = send(

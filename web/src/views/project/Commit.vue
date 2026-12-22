@@ -7,7 +7,13 @@
         <span>Commit <code>{{ commit.short_id }}</code></span>
         <gl-clipboard-button :text="commit.id" title="Copy commit SHA" size="small" category="tertiary" />
         <signature-badge v-if="signature" :signature="signature" />
-        <span class="gl-text-subtle">authored <time-ago :date="commit.authored_date" /> by <commit-author :commit="commit" /></span>
+        <span class="gl-text-subtle">authored <time-ago :date="commit.authored_date" /> by <commit-author :commit="commit" />
+          <!-- The signature badge vouches for the committer. -->
+          <template v-if="commit.committer_name && commit.committer_name !== commit.author_name">
+            · <router-link v-if="commit.committer" :to="`/${commit.committer.username}`" class="gl-font-bold gl-text-default">{{ commit.committer_name }}</router-link>
+            <span v-else class="gl-font-bold">{{ commit.committer_name }}</span> committed
+          </template>
+        </span>
         <div class="gl-grow"></div>
         <status-badge v-if="commit.last_pipeline" :status="commit.last_pipeline.status" :to="url(`/-/pipelines/${commit.last_pipeline.id}`)" />
         <template v-if="canPush">

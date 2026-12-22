@@ -164,8 +164,7 @@ pub async fn on_push_opts(
         if u.new == ZERO_SHA {
             crate::webhooks::push_event(app, &project, user.as_ref(), u).await?;
             if let Some(b) = u.refname.strip_prefix("refs/heads/") {
-                crate::ci::deploy::stop_for_branch(app, project.id, b, user.as_ref().map(|u| u.id))
-                    .await?;
+                crate::ci::deploy::stop_for_branch(app, project.id, b).await?;
             }
             continue;
         }

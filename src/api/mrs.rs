@@ -377,11 +377,13 @@ async fn detailed_status(
     if p.only_allow_merge_if_all_discussions_are_resolved && unresolved(app, mr.id).await? > 0 {
         return Ok(("discussions_not_resolved", merge_status, conflict));
     }
-    if super::approvals::rules_for(app, p, mr)
-        .await?
-        .iter()
-        .any(|r| !r.approved())
-    {
+    let approved = match super::approvals::rules_for(app, p, mr).await {
+        Ok(rules) => rules.iter().all(|r| r.approved()),
+        // Unknown code owners block this merge request, not the lists that show it.
+        Err(e) if e.status.is_client_error() => false,
+        Err(e) => return Err(e),
+    };
+    if !approved {
         return Ok(("not_approved", merge_status, conflict));
     }
     match conflict {
@@ -920,7 +922,12 @@ async fn create(
     let mr = load(&app, &ctx, iid).await?;
     mr_pipeline(&app, &ctx.project, &mr, &user).await?;
     // Approvers a rule requires get an `approval_required` todo (E1.13).
-    for r in super::approvals::rules_for(&app, &ctx.project, &mr).await? {
+    let rules = match super::approvals::rules_for(&app, &ctx.project, &mr).await {
+        // The merge request is stored already: this blocks its merge, not its creation.
+        Err(e) if e.status.is_client_error() => vec![],
+        r => r?,
+    };
+    for r in rules {
         if r.required > 0 && r.rule_type != "any_approver" {
             let ids: Vec<i64> = r
                 .eligible
@@ -943,7 +950,7 @@ async fn create(
         }
     }
     if !cmds.is_empty() {
-        super::quick::apply(&app, &auth, &ctx, "MergeRequest", iid, &cmds).await?;
+        super::quick::apply(&app, &auth, &ctx, "MergeRequest", iid, &cmds, None).await?;
     }
     Ok(created(mr_json(&app, &ctx, iid, true).await?))
 }
@@ -982,7 +989,18 @@ async fn update(
         };
     }
     let (description, cmds) = match p.str("description") {
-        Some(d) => super::quick::extract(&d, "MergeRequest", &ctx, mr.author_id),
+        Some(d) => {
+            let (text, cmds) = super::quick::extract(&d, "MergeRequest", &ctx, mr.author_id);
+            // In somebody else's description the commands go away without running.
+            (
+                text,
+                if user.id == mr.author_id {
+                    cmds
+                } else {
+                    vec![]
+                },
+            )
+        }
         None => (mr.description.clone(), vec![]),
     };
     let mut target = mr.target_branch.clone();
@@ -1042,6 +1060,23 @@ async fn update(
     ) {
         return Err(ApiError::param("state_event does not have a valid value"));
     }
+    // Reopening fetches the fork's branch, and so does every later push to it.
+    if p.str("state_event").as_deref() == Some("reopen")
+        && mr.state == "closed"
+        && source_project_id(&mr) != ctx.id()
+    {
+        let fork = crate::events::load_project(&app, source_project_id(&mr))
+            .await?
+            .ok_or_else(|| ApiError::bad_request("The source project no longer exists"))?;
+        perm::ctx_for(&app, &auth, fork)
+            .await
+            .and_then(|c| c.require_code())
+            .map_err(|_| ApiError::forbidden_msg("You cannot read the source project"))?;
+    }
+    // The author may withdraw the write access to the fork.
+    let withdrawn = mr.author_id == user.id
+        && (p.bool("allow_collaboration")? == Some(false)
+            || p.bool("allow_maintainer_to_push")? == Some(false));
     let mut tx = app.db.begin().await?;
     if draft != mr.draft {
         system_note_tx(
@@ -1156,7 +1191,7 @@ async fn update(
     let now = db::now();
     sqlx::query(
         "UPDATE merge_requests SET title = ?, description = ?, draft = ?, target_branch = ?, milestone_id = ?, squash = ?, \
-         should_remove_source_branch = ?, discussion_locked = ?, merge_status_key = CASE WHEN ? != target_branch THEN NULL ELSE merge_status_key END, updated_at = ? WHERE id = ?",
+         should_remove_source_branch = ?, discussion_locked = ?, allow_collaboration = allow_collaboration AND NOT ?, merge_status_key = CASE WHEN ? != target_branch THEN NULL ELSE merge_status_key END, updated_at = ? WHERE id = ?",
     )
     .bind(&title)
     .bind(&description)
@@ -1166,11 +1201,23 @@ async fn update(
     .bind(squash)
     .bind(remove_source)
     .bind(locked)
+    .bind(withdrawn)
     .bind(&target)
     .bind(&now)
     .bind(mr.id)
     .execute(&mut *tx)
     .await?;
+    // Whoever approved saw the changes against the old target.
+    if target != mr.target_branch && ctx.project.reset_approvals_on_push {
+        sqlx::query("DELETE FROM approvals WHERE merge_request_id = ?")
+            .bind(mr.id)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query("UPDATE mr_reviewers SET state = 'unreviewed' WHERE merge_request_id = ? AND state = 'approved'")
+            .bind(mr.id)
+            .execute(&mut *tx)
+            .await?;
+    }
     tx.commit().await?;
     // Whoever set the auto-merge agreed to merge into the old target.
     if target != mr.target_branch {
@@ -1261,7 +1308,7 @@ async fn update(
     }
     crate::webhooks::merge_request_event(&app, &ctx.project, mr.id, Some(&user), action).await?;
     if !cmds.is_empty() {
-        super::quick::apply(&app, &auth, &ctx, "MergeRequest", iid, &cmds).await?;
+        super::quick::apply(&app, &auth, &ctx, "MergeRequest", iid, &cmds, None).await?;
     }
     Ok(Json(mr_json(&app, &ctx, iid, true).await?))
 }
@@ -1614,6 +1661,9 @@ async fn merge(
 /// it against the token's patterns): the merge is refused if the target changed since.
 pub const AGREED_TARGET: &str = "__target_branch";
 
+/// The projects of the limited MCP token that set the auto-merge.
+const PERIMETER: &str = "__mcp_projects";
+
 /// `PUT MR/merge`, also run by the auto-merge job as the user who set it.
 pub async fn merge_mr(
     app: &App,
@@ -1638,6 +1688,13 @@ pub async fn merge_mr(
             .await?
             .is_some_and(|pl| crate::ci::pipeline::ACTIVE.contains(&pl.status.as_str()))
     {
+        if p.text("sha")
+            .is_some_and(|s| Some(&s) != mr.head_sha.as_ref())
+        {
+            return Err(ApiError::conflict(
+                "SHA does not match HEAD of source branch",
+            ));
+        }
         let mut opts = p.map.clone();
         opts.remove("merge_when_pipeline_succeeds");
         opts.remove("auto_merge");
@@ -1645,6 +1702,10 @@ pub async fn merge_mr(
             opts.insert("sha".into(), json!(h));
         }
         opts.insert(AGREED_TARGET.into(), json!(mr.target_branch));
+        opts.remove(PERIMETER);
+        if let Some(ids) = crate::mcp::perimeter() {
+            opts.insert(PERIMETER.into(), json!(ids));
+        }
         sqlx::query("UPDATE merge_requests SET merge_when_pipeline_succeeds = 1, merge_user_id = ?, merge_params = ?, updated_at = ? WHERE id = ?")
             .bind(user.id)
             .bind(Value::Object(opts).to_string())
@@ -1965,6 +2026,12 @@ pub async fn auto_merge_job(app: &App, payload: &Value) -> Result<(), String> {
         .await
         .map_err(|e| e.to_string())?;
     let Some(mr) = mr else { return Ok(()) };
+    let head = latest_pipeline(app, mr.project_id, &mr)
+        .await
+        .map_err(|e| format!("{:?}", e.body))?;
+    if head.is_none_or(|pl| pl.status != "success") {
+        return Ok(()); // the head's own pipeline queues it again
+    }
     let project = crate::events::load_project(app, mr.project_id)
         .await
         .map_err(|e| format!("{:?}", e.body))?
@@ -1986,21 +2053,27 @@ pub async fn auto_merge_job(app: &App, payload: &Value) -> Result<(), String> {
         .await
         .map_err(|e| format!("{:?}", e.body));
     };
-    let auth = Auth {
-        user: Some(user.clone()),
-        via: crate::auth::Via::Session,
-    };
     let opts: serde_json::Map<String, Value> = mr
         .merge_params
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or_default();
-    if let Err(e) = merge_mr(
-        app,
-        &auth,
-        &mr.project_id.to_string(),
-        mr.iid,
-        &Params::from_map(opts),
+    let perimeter = opts
+        .get(PERIMETER)
+        .and_then(|p| crate::mcp::stored_perimeter(Some(&p.to_string())));
+    let auth = Auth {
+        user: Some(user.clone()),
+        via: crate::mcp::via(perimeter.clone()),
+    };
+    if let Err(e) = crate::mcp::within(
+        perimeter,
+        merge_mr(
+            app,
+            &auth,
+            &mr.project_id.to_string(),
+            mr.iid,
+            &Params::from_map(opts),
+        ),
     )
     .await
     {

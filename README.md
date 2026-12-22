@@ -152,22 +152,32 @@ twice the limit (at least 64 MiB), so a proxy shows the real error instead of a 
 - **Runners**: create one in Admin → Runners, a group's or a project's CI/CD settings, or with
   `POST /api/v4/user/runners`, then `gitlab-runner register --url https://git.example.com --token glrt-…`.
   A group or project runner works while whoever registered it (and, for a project, whoever enabled it
-  there) is an Owner of the group or a Maintainer of the project; another one takes it over by resetting
-  its token there. Mirrors likewise stop with the role of the Maintainer who set them up, until another
-  one saves them again.
+  there) is an Owner of the group or a Maintainer of the project, or of the one through which it was enabled
+  there; another one takes it over by resetting its token. Jobs it already holds end with it. Mirrors likewise stop with the
+  role of the Maintainer who set them up, until another one saves them again.
+- **Schedules**: a scheduled pipeline runs as the owner of the schedule, with what the owner may read
+  (`include:project`, multi-project triggers, images), and with the CI file of the branch. Only the owner
+  edits a schedule. Whoever can push to its branch decides what it runs, so give schedules of shared
+  branches to an account without access to unrelated private projects.
+- **Pipeline variables**: encrypted at rest; pipeline webhooks carry their names, not their values.
 - **Packages**: under `/api/v4/projects/<id>/packages/` (`generic`, `npm`, `nuget`, `cargo`); each
   package page shows the client setup. Cargo uses the sparse index
   `sparse+https://<host>/api/v4/projects/<id>/packages/cargo/` with `credential-provider = ["cargo:token"]`.
+  The manifest of one npm version, or the index line of one crate version, may take 1 MiB.
 - **Container images**: `docker login <host>` with a token that has `read_registry` or `write_registry`;
   images are `<host>/<project path>[/<name>]`, up to two levels below the project. Jobs get
-  `CI_REGISTRY`, `CI_REGISTRY_IMAGE`, `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`.
+  `CI_REGISTRY`, `CI_REGISTRY_IMAGE`, `CI_REGISTRY_USER` and `CI_REGISTRY_PASSWORD`. Deleting images
+  needs Maintainer. The path of a group or project does not change while images, or npm packages in the
+  scope of a top-level group, carry it.
 - **MCP**: set `mcp.enabled = true` and create a token in User settings → MCP. A token is limited by
   level (`read`, `write`, `destructive`), toolsets, projects and branch patterns (default `llm/*`), and
-  never exceeds your own permissions. Example:
+  never exceeds your own permissions; the pipelines it causes reach no other project either. Example:
   `claude mcp add --transport http gitrs https://git.example.com/mcp --header "Authorization: Bearer gmcp-…"`.
 - **Accounts**: changing credentials (password, second factors, passkeys, connected accounts, tokens)
   and administering users ask for a proof of identity if you signed in more than 15 minutes ago. A
-  reset link also revokes the user's access tokens; a password change does so if you ask for it.
+  reset link also revokes the user's access tokens and removes their passkeys, authenticator app, recovery
+  codes and connected accounts; a password change revokes the tokens if you ask for it. Only an
+  administrator gives out the username of a deleted account again.
 - **Upgrading from 2.0**: public emails carried over from 1.0 stop counting as confirmed (except those
   of administrators or verified by an OIDC provider) until an administrator confirms them in Admin →
   Users; CI caches start empty, because protected branches now have their own; a project runner that

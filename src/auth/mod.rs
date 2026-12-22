@@ -302,14 +302,20 @@ fn job_token_path(method: &Method, path: &str) -> bool {
 /// Validates a CI job token: only valid while the job is running and its user may run it (a job
 /// without a user is one of a deleted user).
 pub async fn job_token(app: &App, token: &str) -> ApiResult<Option<(i64, i64, Option<User>)>> {
-    let row: Option<(i64, i64, Option<i64>)> =
-        sqlx::query_as("SELECT id, project_id, user_id FROM jobs WHERE token_hash = ? AND status IN ('running','canceling')")
+    let row: Option<(i64, i64, Option<i64>, Option<i64>)> =
+        sqlx::query_as("SELECT id, project_id, user_id, runner_id FROM jobs WHERE token_hash = ? AND status IN ('running','canceling')")
             .bind(crypto::hash_token(token))
             .fetch_optional(&app.db)
             .await?;
-    let Some((job_id, project_id, user_id)) = row else {
+    let Some((job_id, project_id, user_id, runner_id)) = row else {
         return Ok(None);
     };
+    // The runner holds the token: it stops with whoever answers for the runner.
+    if let Some(r) = runner_id
+        && !crate::ci::runner::still_serves(app, r, project_id).await?
+    {
+        return Ok(None);
+    }
     let user = match user_id {
         Some(id) => user_by_id(app, id).await?,
         None => None,

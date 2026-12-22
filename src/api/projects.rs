@@ -89,17 +89,28 @@ pub async fn project_json(app: &App, ctx: &ProjectCtx) -> ApiResult<Value> {
             })
             .await?;
     }
-    // The fork's origin is named only to those who can see it.
+    // A job token reads its own project only.
+    let viewer = ctx.user.as_ref().filter(|_| ctx.job_id.is_none());
+    hide_origin(app, viewer, &mut x).await?;
+    Ok(entities::project(app, &ctx.project, &x))
+}
+
+/// The fork's origin is named only to those who can see it.
+pub async fn hide_origin(
+    app: &App,
+    user: Option<&User>,
+    x: &mut entities::ProjectExtras,
+) -> ApiResult<()> {
     if let Some(f) = &x.forked_from {
-        let member = match &ctx.user {
+        let member = match user {
             Some(u) => perm::member_level(app, f, u.id).await?,
             None => None,
         };
-        if !perm::visible(f, ctx.user.as_ref(), member) {
+        if !perm::visible(f, user, member) {
             x.forked_from = None;
         }
     }
-    Ok(entities::project(app, &ctx.project, &x))
+    Ok(())
 }
 
 /// GitLab's `GET /projects/:id/languages`: each language's share of the default branch, in percent.
@@ -333,6 +344,9 @@ pub async fn create_project(
     if !crate::api::repository::valid_ref_name(branch) {
         return Err(ApiError::validation("default_branch", "is invalid"));
     }
+    if !valid_path(path) {
+        return Err(ApiError::validation("path", "is invalid"));
+    }
     check_subgroup_path(app, ns.id, path).await?;
     let id: i64 = sqlx::query_scalar(
         "INSERT INTO projects (namespace_id, path, name, description, visibility, default_branch, created_by_id, created_at, updated_at, last_activity_at) \
@@ -556,9 +570,26 @@ async fn update(
             .await?
             .ok_or_else(|| ApiError::not_found("Namespace"))?;
         check_group_visibility(&ns, v)?;
+        if let Some(f) = pr.forked_from_id
+            && let Some(origin) = crate::events::load_project(&app, f).await?
+            && visibility_rank(v)
+                > visibility_rank(&origin.visibility).max(visibility_rank(&pr.visibility))
+        {
+            return Err(ApiError::validation(
+                "visibility_level",
+                "can not be more permissive than the source project",
+            ));
+        }
     }
     if let Some(pa) = path.as_ref().filter(|x| **x != pr.path) {
         check_subgroup_path(&app, pr.namespace_id, pa).await?;
+        if !pa.eq_ignore_ascii_case(&pr.path)
+            && super::groups::has_images(&app, Some(pr.id), "").await?
+        {
+            return Err(ApiError::bad_request(
+                "The project has container images: delete them before changing its path",
+            ));
+        }
     }
     if let Some(b) = p.text("default_branch")
         && Some(&b) != pr.default_branch.as_ref()
@@ -940,6 +971,18 @@ fn check_level(ctx: &ProjectCtx, level: i64) -> ApiResult<()> {
     Ok(())
 }
 
+/// The end date of a membership, stored as YYYY-MM-DD: the queries compare it as text.
+pub fn member_expiry(p: &Params) -> ApiResult<Option<String>> {
+    let Some(e) = p.text("expires_at") else {
+        return Ok(None);
+    };
+    chrono::NaiveDate::parse_from_str(&e, "%Y-%m-%d")
+        .ok()
+        .or_else(|| db::parse_time(&e).map(|t| t.date_naive()))
+        .map(|d| Some(d.to_string()))
+        .ok_or_else(|| ApiError::param("expires_at is invalid"))
+}
+
 async fn add_member(
     State(app): State<AppState>,
     auth: Auth,
@@ -968,7 +1011,7 @@ async fn add_member(
         .bind(ctx.id())
         .bind(target.id)
         .bind(level)
-        .bind(p.text("expires_at"))
+        .bind(member_expiry(&p)?)
         .bind(auth.user_id())
         .bind(db::now())
         .execute(&app.db)
@@ -1006,7 +1049,7 @@ async fn update_member(
     }
     sqlx::query("UPDATE project_members SET access_level = ?, expires_at = ? WHERE project_id = ? AND user_id = ?")
         .bind(level)
-        .bind(if p.has("expires_at") { p.text("expires_at") } else { m.expires_at.clone() })
+        .bind(if p.has("expires_at") { member_expiry(&p)? } else { m.expires_at.clone() })
         .bind(ctx.id())
         .bind(uid)
         .execute(&app.db)

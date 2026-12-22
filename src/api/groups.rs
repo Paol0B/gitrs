@@ -407,6 +407,29 @@ async fn update(
         Some((parent, _)) => format!("{parent}/{path}"),
         None => path.clone(),
     };
+    if !new_full.eq_ignore_ascii_case(&g.full_path) {
+        // Whoever takes the old path next would publish under the names clients still use.
+        let used: Option<i64> = sqlx::query_scalar(
+            "SELECT 1 FROM packages k JOIN projects p ON p.id = k.project_id JOIN namespaces n ON n.id = p.namespace_id \
+             WHERE ?1 AND n.traversal LIKE ?2 AND k.package_type = 'npm' AND instr(lower(k.name), '@' || lower(?3) || '/') = 1 LIMIT 1",
+        )
+        .bind(g.parent_id.is_none())
+        .bind(format!("{}%", g.traversal))
+        .bind(&g.path)
+        .fetch_optional(&app.db)
+        .await?;
+        if used.is_some() {
+            return Err(ApiError::bad_request(format!(
+                "The group has npm packages named @{}/…: delete them before changing its path",
+                g.path
+            )));
+        }
+        if has_images(&app, None, &g.traversal).await? {
+            return Err(ApiError::bad_request(
+                "The group has container images: delete them before changing its path",
+            ));
+        }
+    }
     let mut tx = app.db.begin().await?;
     sqlx::query("UPDATE namespaces SET name = ?, path = ?, description = ?, visibility = ?, updated_at = ? WHERE id = ?")
         .bind(p.text("name").unwrap_or(g.name.clone()))
@@ -730,7 +753,7 @@ async fn add_member(
         .bind(ctx.id())
         .bind(uid)
         .bind(level)
-        .bind(p.text("expires_at"))
+        .bind(super::projects::member_expiry(&p)?)
         .bind(me.id)
         .bind(db::now())
         .execute(&app.db)
@@ -774,7 +797,7 @@ async fn update_member(
     }
     sqlx::query("UPDATE group_members SET access_level = ?, expires_at = ? WHERE namespace_id = ? AND user_id = ?")
         .bind(level)
-        .bind(if p.has("expires_at") { p.text("expires_at") } else { cur.expires_at.clone() })
+        .bind(if p.has("expires_at") { super::projects::member_expiry(&p)? } else { cur.expires_at.clone() })
         .bind(ctx.id())
         .bind(uid)
         .execute(&app.db)
@@ -1443,11 +1466,7 @@ async fn transfer(
             "The npm package {name} already exists in another project of {root}"
         )));
     }
-    let tags: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM registry_tags t JOIN registry_repositories r ON r.id = t.repository_id WHERE r.project_id = ?")
-        .bind(ctx.id())
-        .fetch_one(&app.db)
-        .await?;
-    if tags > 0 {
+    if has_images(&app, Some(ctx.id()), "").await? {
         return Err(ApiError::bad_request(
             "The project has container images: delete them before transferring it",
         ));
@@ -1463,6 +1482,24 @@ async fn transfer(
         .ok_or_else(|| ApiError::not_found("Project"))?;
     let ctx = perm::ctx_for(&app, &auth, project).await?;
     Ok(Json(super::projects::project_json(&app, &ctx).await?))
+}
+
+/// Does the project, or any below a group (its traversal), have tagged images? Their names contain
+/// the path.
+pub(super) async fn has_images(
+    app: &crate::state::App,
+    project_id: Option<i64>,
+    traversal: &str,
+) -> ApiResult<bool> {
+    let n: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM registry_tags t JOIN registry_repositories r ON r.id = t.repository_id JOIN projects p ON p.id = r.project_id \
+         JOIN namespaces n ON n.id = p.namespace_id WHERE CASE WHEN ?1 IS NULL THEN n.traversal LIKE ?2 || '%' ELSE p.id = ?1 END LIMIT 1",
+    )
+    .bind(project_id)
+    .bind(traversal)
+    .fetch_optional(&app.db)
+    .await?;
+    Ok(n.is_some())
 }
 
 /// `GET /-/namespaces/resolve?path=a/b`: what a path without `/-/` is (user, group or project),

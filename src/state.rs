@@ -207,6 +207,7 @@ impl RateLimiter {
         }
     }
     /// Would `attempt` be refused right now?
+    #[cfg(test)]
     pub fn exhausted(&self, ip: IpAddr, guess: Guess) -> bool {
         let ip = client_net(ip);
         let m = self.hits.lock().unwrap();

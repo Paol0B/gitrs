@@ -99,9 +99,10 @@ async fn schedule_json(
         None => None,
     };
     let last: Option<(i64, String, String, String)> = sqlx::query_as(
-        "SELECT id, sha, ref, status FROM pipelines WHERE schedule_id = ? ORDER BY id DESC LIMIT 1",
+        "SELECT id, sha, ref, status FROM pipelines WHERE schedule_id = ? AND project_id = ? ORDER BY id DESC LIMIT 1",
     )
     .bind(s.id)
+    .bind(ctx.id())
     .fetch_optional(&app.db)
     .await?;
     let mut v = json!({
@@ -271,6 +272,18 @@ async fn create(
     Ok(super::created(schedule_json(&app, &ctx, &s, true).await?))
 }
 
+/// Its pipelines run as the owner, with what the owner reads: only they decide what runs. A
+/// Maintainer takes the ownership first.
+fn owns(ctx: &ProjectCtx, s: &ScheduleRow) -> ApiResult<()> {
+    match (&ctx.user, s.owner_id) {
+        (Some(u), Some(o)) if u.id == o => Ok(()),
+        _ => Err(ApiError::forbidden_msg(
+            "Only the owner of a schedule can change it: take ownership first",
+        )),
+    }
+}
+
+/// A Maintainer may also turn a schedule off or delete it.
 fn may_edit(ctx: &ProjectCtx, s: &ScheduleRow) -> ApiResult<()> {
     if ctx.access >= MAINTAINER || ctx.user.as_ref().map(|u| u.id) == s.owner_id {
         Ok(())
@@ -289,6 +302,13 @@ async fn update(
     ctx.require(DEVELOPER)?;
     let s = find(&app, ctx.id(), sid).await?;
     may_edit(&ctx, &s)?;
+    if ["ref", "cron", "cron_timezone", "description"]
+        .iter()
+        .any(|k| p.has(k))
+        || p.bool("active")? == Some(true)
+    {
+        owns(&ctx, &s)?;
+    }
     let cron = p.text("cron").unwrap_or(s.cron.clone());
     let tz = p.text("cron_timezone").unwrap_or(s.cron_timezone.clone());
     validate(&cron, &tz)?;
@@ -321,10 +341,14 @@ async fn remove(
     ctx.require(DEVELOPER)?;
     let s = find(&app, ctx.id(), sid).await?;
     may_edit(&ctx, &s)?;
-    sqlx::query("DELETE FROM pipeline_schedules WHERE id = ?")
-        .bind(sid)
-        .execute(&app.db)
-        .await?;
+    let mut tx = app.db.begin().await?;
+    for sql in [
+        "UPDATE pipelines SET schedule_id = NULL WHERE schedule_id = ?",
+        "DELETE FROM pipeline_schedules WHERE id = ?",
+    ] {
+        sqlx::query(sql).bind(sid).execute(&mut *tx).await?;
+    }
+    tx.commit().await?;
     Ok(super::no_content())
 }
 
@@ -339,9 +363,10 @@ async fn pipelines(
     find(&app, ctx.id(), sid).await?;
     let page = p.page()?;
     let rows: Vec<crate::ci::pipeline::PipelineRow> = sqlx::query_as(
-        "SELECT * FROM pipelines WHERE schedule_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
+        "SELECT * FROM pipelines WHERE schedule_id = ? AND project_id = ? ORDER BY id DESC LIMIT ? OFFSET ?",
     )
     .bind(sid)
+    .bind(ctx.id())
     .bind(page.limit())
     .bind(page.offset())
     .fetch_all(&app.db)
@@ -420,7 +445,7 @@ async fn add_var(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(DEVELOPER)?;
     let s = find(&app, ctx.id(), sid).await?;
-    may_edit(&ctx, &s)?;
+    owns(&ctx, &s)?;
     let key = p.req("key")?;
     if !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || key.len() > 255 {
         return Err(ApiError::validation(
@@ -474,7 +499,7 @@ async fn update_var(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(DEVELOPER)?;
     let s = find(&app, ctx.id(), sid).await?;
-    may_edit(&ctx, &s)?;
+    owns(&ctx, &s)?;
     let value = p.str("value").unwrap_or_default();
     let t = var_type(&p)?;
     let n = sqlx::query("UPDATE pipeline_schedule_variables SET value_enc = ?, variable_type = ? WHERE schedule_id = ? AND key = ?")
@@ -501,7 +526,7 @@ async fn delete_var(
     let ctx = perm::project_ctx(&app, &auth, &id).await?;
     ctx.require(DEVELOPER)?;
     let s = find(&app, ctx.id(), sid).await?;
-    may_edit(&ctx, &s)?;
+    owns(&ctx, &s)?;
     let row: Option<(Vec<u8>, String)> = sqlx::query_as("DELETE FROM pipeline_schedule_variables WHERE schedule_id = ? AND key = ? RETURNING value_enc, variable_type")
         .bind(sid)
         .bind(&key)
