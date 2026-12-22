@@ -228,7 +228,11 @@ async fn a_merge_keeps_to_the_head_it_was_asked_for() {
     assert_eq!(v["merge_when_pipeline_succeeds"], false);
     // The /merge command follows the head its author saw.
     let b = json!({"body": "/merge", "merge_request_diff_head_sha": reviewed});
-    send(&e, &e.alice, Method::POST, &format!("{one}/notes"), b).await;
+    let (_, v) = send(&e, &e.alice, Method::POST, &format!("{one}/notes"), b).await;
+    assert_eq!(
+        v,
+        json!({"commands_changes": {}, "summary": ["Did not merge: SHA does not match HEAD of source branch."]})
+    );
     let v = get(&e, &e.alice, &one).await.1;
     assert_eq!(
         (&v["state"], &v["merge_when_pipeline_succeeds"]),

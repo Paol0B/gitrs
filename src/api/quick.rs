@@ -503,17 +503,20 @@ pub async fn apply(
                     .0,
                 "Unapproved the current merge request.".into(),
             ),
-            "merge" => (
-                api.call(
-                    Method::PUT,
-                    &format!("{base}/merge"),
-                    json!({"auto_merge": true, "sha": head}),
+            "merge" => {
+                let body = json!({"auto_merge": true, "sha": head});
+                let (ok, v) = api.call(Method::PUT, &format!("{base}/merge"), body).await;
+                if !ok {
+                    // Whoever asked must not take it for merged.
+                    let why = v["message"].as_str().unwrap_or("the request was refused");
+                    summary.push(format!("Did not merge: {why}."));
+                }
+                (
+                    ok,
+                    "Merged this merge request, or scheduled it to merge when the pipeline succeeds."
+                        .into(),
                 )
-                .await
-                .0,
-                "Merged this merge request, or scheduled it to merge when the pipeline succeeds."
-                    .into(),
-            ),
+            }
             "rebase" => (
                 api.call(Method::PUT, &format!("{base}/rebase"), json!({}))
                     .await

@@ -219,7 +219,14 @@ export default {
       if (auto) body.auto_merge = true;
       // Only what this page shows: the server refuses if the source branch moved since.
       if (this.mr.sha) body.sha = this.mr.sha;
-      await this.act(() => api.put(`${this.base}/merge`, body), 'merging');
+      await this.act(async () => {
+        try {
+          await api.put(`${this.base}/merge`, body);
+        } catch (e) {
+          if (!e.message.includes('SHA does not match')) throw e;
+          throw new Error('The source branch has new commits. Reload the page and review them before merging.');
+        }
+      }, 'merging');
     },
     cancelAutoMerge() {
       return this.act(() => api.post(`${this.base}/cancel_merge_when_pipeline_succeeds`), 'merging');
