@@ -217,6 +217,8 @@ export default {
       const body = { should_remove_source_branch: this.removeSource, squash: this.project.squash_option === 'never' ? false : this.squash };
       if (this.editMessage && this.project.merge_method !== 'ff') body.merge_commit_message = this.message;
       if (auto) body.auto_merge = true;
+      // Only what this page shows: the server refuses if the source branch moved since.
+      if (this.mr.sha) body.sha = this.mr.sha;
       await this.act(() => api.put(`${this.base}/merge`, body), 'merging');
     },
     cancelAutoMerge() {

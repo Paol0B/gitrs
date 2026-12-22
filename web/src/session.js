@@ -16,16 +16,17 @@ export const session = reactive({
   mcpEnabled: false,
 });
 
-// Texts kept in localStorage (drafts, recent searches) belong to who wrote them: the keys carry the
-// user's id, another user signing in on this browser removes them, and so does signing out.
+// What localStorage keeps of a user (drafts, recent searches, files viewed) belongs to them: the keys
+// carry the user's id, another user signing in on this browser removes it, and so does signing out.
 export const DRAFTS = 'gitrs-draft:';
 export const RECENT = 'gitrs:recent:';
+export const VIEWED = 'gitrs-viewed:';
 export const privateKey = (prefix, key) => `${prefix}u${session.user ? session.user.id : 0}:${key}`;
 
 export function dropPrivate(keepUser = null) {
   try {
     for (const key of Object.keys(localStorage)) {
-      const prefix = [DRAFTS, RECENT].find((p) => key.startsWith(p));
+      const prefix = [DRAFTS, RECENT, VIEWED].find((p) => key.startsWith(p));
       if (prefix && !(keepUser && key.startsWith(`${prefix}u${keepUser.id}:`))) localStorage.removeItem(key);
     }
   } catch {

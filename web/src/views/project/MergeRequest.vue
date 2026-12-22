@@ -240,8 +240,8 @@ import RefSelector from '../../components/RefSelector.vue';
 import StatusBadge from '../../components/StatusBadge.vue';
 import TimeAgo from '../../components/TimeAgo.vue';
 import UserLink from '../../components/UserLink.vue';
-import { setViewed, viewedCount, viewedFileKey, viewedStorageKey } from '../../review';
-import { session } from '../../session';
+import { setViewed, viewedCount, viewedFileKey } from '../../review';
+import { privateKey, session, VIEWED } from '../../session';
 import { accessLevel, ACCESS, canParticipate, compact, isActive, projectApi, projectUrl, refUrl } from '../../utils';
 
 const DRAFT = /^\s*(\[draft\]|\(draft\)|draft:|draft\s-\s|\[wip\]|wip:)\s*/i;
@@ -520,9 +520,12 @@ export default {
     viewedKey(file) {
       return viewedFileKey(file, this.mr.diff_refs ? this.mr.diff_refs.head_sha : '');
     },
+    viewedStorageKey() {
+      return privateKey(VIEWED, `${this.project.id}:${this.iid}`);
+    },
     readViewed() {
       try {
-        return JSON.parse(localStorage.getItem(viewedStorageKey(this.project.id, this.iid)) || '[]');
+        return JSON.parse(localStorage.getItem(this.viewedStorageKey()) || '[]');
       } catch {
         return []; // storage disabled or corrupt
       }
@@ -530,7 +533,7 @@ export default {
     markViewed(file, on) {
       this.viewed = setViewed(this.viewed, this.viewedKey(file), on, this.diffs.map(this.viewedKey));
       try {
-        localStorage.setItem(viewedStorageKey(this.project.id, this.iid), JSON.stringify(this.viewed));
+        localStorage.setItem(this.viewedStorageKey(), JSON.stringify(this.viewed));
       } catch {
         // storage full or disabled: kept until reload
       }
@@ -562,7 +565,7 @@ export default {
       this.posting = true;
       try {
         const body = this.comment;
-        const res = await api.post(`${this.apiBase}/${thread ? 'discussions' : 'notes'}`, { body });
+        const res = await api.post(`${this.apiBase}/${thread ? 'discussions' : 'notes'}`, { body, merge_request_diff_head_sha: this.mr.sha });
         this.comment = '';
         this.$refs.commentEditor.clearDraft();
         this.recheckTodos();

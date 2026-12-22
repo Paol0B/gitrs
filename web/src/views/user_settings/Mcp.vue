@@ -25,7 +25,7 @@
       <gl-table v-else :items="tokens" :fields="tokenFields" show-empty empty-text="No MCP tokens yet." stacked="md">
         <template #cell(level)="{ item }"><gl-badge :variant="badge(item.level)">{{ item.level }}</gl-badge></template>
         <template #cell(toolsets)="{ item }">{{ item.toolsets.join(', ') || '—' }}</template>
-        <template #cell(projects)="{ item }">{{ item.all_projects ? 'All' : item.projects.map((p) => p.path).join(', ') }}</template>
+        <template #cell(projects)="{ item }">{{ item.all_projects ? 'All' : item.projects.map((p) => p.path || `#${p.id}`).join(', ') }}</template>
         <template #cell(branch_patterns)="{ item }"><code v-if="item.level !== 'read'">{{ item.branch_patterns.join(' ') || '—' }}</code><span v-else>—</span></template>
         <template #cell(state)="{ item }"><gl-badge :variant="stateBadge(item.state)">{{ item.state }}</gl-badge></template>
         <template #cell(last_used_at)="{ item }">

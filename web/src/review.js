@@ -53,8 +53,6 @@ export function suggestionBlocker(s, { open, canApply }) {
 
 // ---- Viewed files (E3.2) ----
 
-export const viewedStorageKey = (projectId, iid) => `gitrs-viewed:${projectId}:${iid}`;
-
 // A file's identity for "Viewed": its blob id when the diff has one, else path at the head commit
 // (then any push to the MR resets it).
 export const viewedFileKey = (file, headSha) => file.new_blob_id || `${file.new_path}@${headSha}`;

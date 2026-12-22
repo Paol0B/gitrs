@@ -14,6 +14,11 @@
             <signature-badge v-if="signatures[c.id]" :signature="signatures[c.id]" class="gl-ml-2" />
             <div class="gl-text-sm gl-text-subtle">
               <commit-author :commit="c" /> authored <time-ago :date="c.authored_date" />
+              <!-- The signature badge vouches for the committer. -->
+              <template v-if="c.committer_name && c.committer_name !== c.author_name">
+                · <router-link v-if="c.committer" :to="`/${c.committer.username}`" class="gl-font-bold gl-text-default">{{ c.committer_name }}</router-link>
+                <span v-else class="gl-font-bold">{{ c.committer_name }}</span> committed
+              </template>
             </div>
           </div>
           <code class="gl-text-sm">{{ c.short_id }}</code>
