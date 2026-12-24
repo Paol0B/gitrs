@@ -2,14 +2,14 @@
 # the final image has the binary and git, nothing else (spec §13).
 
 # The UI is architecture independent: build it natively even for foreign targets.
-FROM --platform=$BUILDPLATFORM docker.io/library/node:22.22-alpine3.24 AS web
+FROM --platform=$BUILDPLATFORM docker.io/library/node:26.15-alpine3.25 AS web
 WORKDIR /src/web
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --no-audit --no-fund
 COPY web/ ./
 RUN npm run check-licenses && npm test && npm run build
 
-FROM docker.io/library/rust:1.100-alpine3.24 AS build
+FROM docker.io/library/rust:1.100-alpine3.25 AS build
 RUN apk add --no-cache musl-dev gcc g++ make cmake perl
 WORKDIR /src
 # Dependencies first, in their own layer: source changes then rebuild only gitrs itself.
@@ -26,11 +26,11 @@ RUN find src -type f -exec touch {} + \
  && cargo build --release --locked \
  && target/release/gitrs --version | grep -q '^gitrs '
 
-FROM docker.io/library/alpine:3.24.4
+FROM docker.io/library/alpine:3.25.1
 LABEL org.opencontainers.image.title="gitrs" \
       org.opencontainers.image.description="Self-hosted git provider in one Rust binary: SQLite, GitLab API v4, gitlab-runner CI" \
       org.opencontainers.image.licenses="GPL-3.0-or-later" \
-      org.opencontainers.image.version="2.1.4" \
+      org.opencontainers.image.version="2.1.5" \
       org.opencontainers.image.source="https://github.com/Paol0B/gitrs"
 RUN apk add --no-cache git ca-certificates \
  && adduser -D -H -h /data -u 10001 gitrs \

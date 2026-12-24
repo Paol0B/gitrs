@@ -1,52 +1,52 @@
 [package]
 name = "gitrs"
-version = "2.1.4"
+version = "2.1.5"
 edition = "2024"
 license = "GPL-3.0-or-later"
 description = "Self-hosted git provider compatible with the GitLab API, for personal use"
-rust-version = "1.95"
+rust-version = "1.100"
 
 [dependencies]
 axum = { version = "0.8.9", features = ["multipart"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "process", "net", "fs", "io-util", "signal", "sync", "time"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "process", "net", "fs", "io-util", "signal", "sync", "time"] }
 tower-http = { version = "0.7.1", features = ["decompression-gzip", "set-header", "limit"] }
 tower = "0.5"
 sqlx = { version = "0.9.1", default-features = false, features = ["sqlite", "runtime-tokio", "migrate", "macros"] }
 gix = { version = "0.91.0", default-features = false, features = ["revision", "blob-diff", "sha1", "parallel"] }
 opaque-ke = { version = "=4.0.1", features = ["ristretto255"] }
-webauthn-rs = { version = "0.6.2", features = ["conditional-ui"] }
+webauthn-rs = { version = "0.6.3", features = ["conditional-ui"] }
 openidconnect = { version = "4.1.0", default-features = false }
 totp-rs = "6.0.0"
-comrak = { version = "1.2.0", default-features = false, features = ["shortcodes"] }
+comrak = { version = "1.4.0", default-features = false, features = ["shortcodes"] }
 # Same crate comrak uses for `:shortcode:`, for validating reaction names (SPEC-EVOLUTIVA §3).
 emojis = "0.9.1"
-serde-saphyr = "2.2.0"
+serde-saphyr = "3.1.0"
 chacha20poly1305 = "0.11.0"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "json", "stream"] }
 # Only to enable the feature: outbound TLS offers hybrid X25519MLKEM768 first instead of last.
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 rust-embed = "8.14.0"
 # Commit signature verification in-process (SPEC-EVOLUTIVA E2.3): SSHSIG and OpenPGP.
-ssh-key = { version = "0.7.0", default-features = false, features = ["std", "crypto"] }
-pgp = { version = "0.22.0", default-features = false }
+ssh-key = { version = "0.7.1", default-features = false, features = ["std", "crypto"] }
+pgp = { version = "0.23.1", default-features = false }
 # CI/CD (SPEC-EVOLUTIVA §10): schedules, JUnit reports, artifact browsing.
-croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
+croner = { version = "5.1.2", default-features = false, features = ["std", "jiff"] }
 # Time zones of schedules (chrono-tz is unmaintained, RUSTSEC-2026-0555); the tz database is
 # bundled because the image has no /usr/share/zoneinfo.
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-bundle-always"] }
-quick-xml = "0.42.0"
-zip = { version = "9.9.0", default-features = false, features = ["deflate-flate2"] }
+quick-xml = "0.43.0"
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 flate2 = "1"
 clap = { version = "4.6.10", features = ["derive", "env"] }
-tracing = "0.1.44"
+tracing = "0.1.45"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order", "raw_value"] }
-toml = "0.9"
+toml = "1"
 sha2 = "0.10"
 hmac = "0.12"
 rand = "0.8"
-base64 = "0.22"
+base64 = "0.23"
 hex = "0.4"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
 futures-util = "0.3"

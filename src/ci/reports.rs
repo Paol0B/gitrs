@@ -22,7 +22,7 @@ use serde_json::{Value, json};
 
 use super::pipeline::{self, JobRow, PipelineRow};
 use crate::auth::Auth;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, with_causes};
 use crate::params::Params;
 use crate::perm::{self, ProjectCtx};
 use crate::state::{App, AppState};
@@ -197,7 +197,7 @@ pub fn parse_junit<R: BufRead>(
         left.set(MAX_XML_EVENT);
         let event = r
             .read_event_into(&mut buf)
-            .map_err(|e| format!("invalid XML: {e}"))?;
+            .map_err(|e| format!("invalid XML: {}", with_causes(&e)))?;
         match &event {
             Event::Start(_) if depth == MAX_XML_DEPTH => {
                 return Err("the report is nested too deeply".into());

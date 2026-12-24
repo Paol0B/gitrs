@@ -12,6 +12,12 @@ pub struct ApiError {
 
 pub type ApiResult<T> = Result<T, ApiError>;
 
+/// An error and its causes: some libraries leave the cause out of their own message.
+pub fn with_causes(e: &dyn std::error::Error) -> String {
+    std::iter::successors(e.source(), |e| e.source())
+        .fold(e.to_string(), |msg, cause| format!("{msg}: {cause}"))
+}
+
 impl ApiError {
     pub fn new(status: StatusCode, message: impl Into<Value>) -> Self {
         Self {

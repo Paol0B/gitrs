@@ -711,6 +711,7 @@ fn load(src: &str, file: &str) -> Result<Obj, String> {
         alias_limits: serde_saphyr::alias_limits! { max_total_replayed_events: 100_000 },
         duplicate_keys: serde_saphyr::options::DuplicateKeyPolicy::LastWins,
         leading_zero_numbers_as_strings: true,
+        lowercase_radix_prefixes_only: true,
         reject_unsupported_tags: true,
     };
     let docs: Vec<Value> = serde_saphyr::from_multiple_with_options(src, opts).map_err(|e| {

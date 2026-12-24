@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use super::{Upload, bad, client_ctx, require_publish, save, serve};
 use crate::auth::Auth;
-use crate::error::{ApiError, ApiResult};
+use crate::error::{ApiError, ApiResult, with_causes};
 use crate::state::{App, AppState};
 
 pub fn router() -> Router<AppState> {
@@ -211,7 +211,7 @@ fn parse_nuspec(xml: &[u8]) -> Result<Value, String> {
     loop {
         let ev = r
             .read_event_into(&mut buf)
-            .map_err(|e| format!("invalid .nuspec: {e}"))?;
+            .map_err(|e| format!("invalid .nuspec: {}", with_causes(&e)))?;
         match &ev {
             Event::Start(e) | Event::Empty(e) => {
                 let tag = e.local_name().as_ref().to_string();

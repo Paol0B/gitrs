@@ -94,32 +94,32 @@ Il TLS è terminato da un reverse proxy esterno (Caddy, Traefik, nginx). WebAuth
 
 ## 5. Stack e librerie
 
-Versioni e licenze lette da crates.io e npm il 2026-12-02.
+Versioni e licenze lette da crates.io e npm il 2026-12-24.
 
 | Area | Libreria | Versione | Licenza |
 |---|---|---|---|
-| HTTP server | `axum`, `tokio`, `tower-http` | 0.8.9, 1.54.1, 0.7.1 | MIT |
+| HTTP server | `axum`, `tokio`, `tower-http` | 0.8.9, 1.55.0, 0.7.1 | MIT |
 | Database | `sqlx` (driver SQLite, pool, migrazioni) | 0.9.1 | MIT OR Apache-2.0 |
 | Git, lettura | `gix` | 0.91.0 | MIT OR Apache-2.0 |
 | Git, trasporto e merge | binario `git` ≥ 2.40 | — | GPL-2.0, processo separato |
 | OPAQUE, server | `opaque-ke` | 4.0.1 | Apache-2.0 OR MIT |
 | OPAQUE, browser | `@serenity-kit/opaque` (WASM dello stesso `opaque-ke` 4.0) | 1.1.0 | MIT |
-| WebAuthn | `webauthn-rs` | 0.6.2 | MPL-2.0 |
+| WebAuthn | `webauthn-rs` | 0.6.3 | MPL-2.0 |
 | OIDC client | `openidconnect` | 4.1.0 | MIT |
 | TOTP | `totp-rs` | 6.0.0 | MIT |
-| Markdown | `comrak` (GFM) | 1.2.0 | BSD-2-Clause |
-| YAML per la CI | `serde-saphyr` | 2.2.0 | MIT OR Apache-2.0 |
-| Pianificazioni CI (1.5) | `croner` (cron), `jiff` (fusi IANA, database tz incorporato) | 5.0.1, 1.1.0 | MIT; Unlicense OR MIT |
-| Report JUnit e artefatti (1.5) | `quick-xml`, `zip`, `flate2` | 0.42.0, 9.9.0, 1.1.11 | MIT; MIT; MIT OR Apache-2.0 |
+| Markdown | `comrak` (GFM) | 1.4.0 | BSD-2-Clause |
+| YAML per la CI | `serde-saphyr` | 3.1.0 | MIT OR Apache-2.0 |
+| Pianificazioni CI (1.5) | `croner` (cron), `jiff` (fusi IANA, database tz incorporato) | 5.1.2, 1.1.1 | MIT; Unlicense OR MIT |
+| Report JUnit e artefatti (1.5) | `quick-xml`, `zip`, `flate2` | 0.43.0, 9.10.1, 1.1.11 | MIT; MIT; MIT OR Apache-2.0 |
 | Cifratura a riposo | `chacha20poly1305` | 0.11.0 | Apache-2.0 OR MIT |
-| HTTP client (webhook, OIDC) | `reqwest` con `rustls` e backend di default `aws-lc-rs` | 0.13.5, 0.23.46 | MIT OR Apache-2.0; `aws-lc-sys` in parte Apache-2.0 |
+| HTTP client (webhook, OIDC) | `reqwest` con `rustls` e backend di default `aws-lc-rs` | 0.13.5, 0.23.49 | MIT OR Apache-2.0; `aws-lc-sys` in parte Apache-2.0 |
 | Asset incorporati | `rust-embed` | 8.14.0 | MIT |
 | CLI | `clap` | 4.6.10 | MIT OR Apache-2.0 |
-| Log | `tracing` | 0.1.44 | MIT |
-| UI | `vue` 2.7, `vue-router` 3, `@gitlab/ui`, `@gitlab/svgs`, Tailwind 3 | 143.1.0, 3.175.0 | MIT |
+| Log | `tracing` | 0.1.45 | MIT |
+| UI | `vue` 2.7, `vue-router` 3, `@gitlab/ui`, `@gitlab/svgs`, Tailwind 3 | 147.1.1, 3.177.0 | MIT |
 | Build UI | `vite` + `@vitejs/plugin-vue2` | 2.3.4 | MIT |
-| Evidenziazione sintassi | `highlight.js`, nel browser | 11.12.0 | BSD-3-Clause |
-| Editor di codice | CodeMirror 6 (`@codemirror/view`, `@codemirror/state`, linguaggi `@codemirror/lang-*` e `@codemirror/legacy-modes`), chunk caricati solo dove c'è l'editor | 6.44.3, 6.7.6 | MIT |
+| Evidenziazione sintassi | `highlight.js`, nel browser | 11.13.0 | BSD-3-Clause |
+| Editor di codice | CodeMirror 6 (`@codemirror/view`, `@codemirror/state`, linguaggi `@codemirror/lang-*` e `@codemirror/legacy-modes`), chunk caricati solo dove c'è l'editor | 6.44.5, 6.7.6 | MIT |
 
 Per i fusi orari delle pianificazioni la specifica evolutiva indicava `chrono-tz`: è stato
 sostituito da `jiff` perché l'advisory RUSTSEC-2026-0555 segnala `chrono-tz` come non più

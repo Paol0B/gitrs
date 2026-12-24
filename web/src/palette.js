@@ -1,6 +1,6 @@
 // Color math and theme palettes. Pure module (no DOM), shared by theme.js and the contrast test.
 //
-// The default theme follows @gitlab/ui 143.1.0: the `ui-neutral` neutral scale (dist/index.css) and
+// The default theme follows @gitlab/ui 147.1.1: the `ui-neutral` neutral scale (dist/index.css) and
 // the design tokens in dist/tokens/build/js/tokens{,.dark}.js. scripts/contrast.mjs checks that
 // NEUTRAL below still matches the installed package.
 
